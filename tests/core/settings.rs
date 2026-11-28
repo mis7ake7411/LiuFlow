@@ -21,10 +21,12 @@ fn missing_optional_fields_use_the_documented_defaults() {
     assert!(settings.allow_width_switch);
     assert_eq!(settings.candidate_opacity_percent, 100);
     assert!(!settings.typing_sound_enabled);
-    assert!(settings
-        .to_json_string()
-        .expect("default settings should serialize")
-        .contains("\"compatibility_input\": false"));
+    assert!(
+        settings
+            .to_json_string()
+            .expect("default settings should serialize")
+            .contains("\"compatibility_input\": false")
+    );
     assert_eq!(settings.typing_sound_volume_percent, 30);
     assert!(settings.excluded_process_patterns.is_empty());
     assert!(settings.excluded_window_title_patterns.is_empty());
