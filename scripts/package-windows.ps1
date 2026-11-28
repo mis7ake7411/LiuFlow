@@ -61,6 +61,59 @@ function Assert-SafeDirectChildPath {
     }
 }
 
+function Get-ValidatedLicenseSources {
+    param([Parameter(Mandatory = $true)][string]$SourceRoot)
+
+    $fullSourceRoot = Get-NormalizedFullPath $SourceRoot
+    $licenseDirectory = Join-Path $fullSourceRoot 'licenses'
+    if (-not (Test-Path -LiteralPath $licenseDirectory -PathType Container)) {
+        throw "Required license source directory is missing or is not a directory: $licenseDirectory"
+    }
+    Assert-SafeDirectChildPath -Path $licenseDirectory -Parent $fullSourceRoot -Description 'License source directory' -ExpectedKind Directory
+
+    $noticesPath = Join-Path $licenseDirectory 'THIRD_PARTY_NOTICES.md'
+    $apacheLicensePath = Join-Path $licenseDirectory 'Apache-2.0.txt'
+    foreach ($sourcePath in @($noticesPath, $apacheLicensePath)) {
+        if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+            throw "Required license source file is missing or is not a file: $sourcePath"
+        }
+        Assert-SafeDirectChildPath -Path $sourcePath -Parent $licenseDirectory -Description 'License source file' -ExpectedKind File
+    }
+
+    return [pscustomobject]@{
+        NoticesPath = (Resolve-Path -LiteralPath $noticesPath -ErrorAction Stop).ProviderPath
+        ApacheLicensePath = (Resolve-Path -LiteralPath $apacheLicensePath -ErrorAction Stop).ProviderPath
+    }
+}
+
+function Assert-LicenseDirectoryContents {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Parent,
+        [Parameter(Mandatory = $true)][bool]$RequireComplete
+    )
+
+    Assert-SafeDirectChildPath -Path $Path -Parent $Parent -Description 'Portable licenses directory' -ExpectedKind Directory
+    $entries = @(Get-ChildItem -LiteralPath $Path -Force)
+    $expectedNames = @('THIRD_PARTY_NOTICES.md', 'Apache-2.0.txt')
+    if ($RequireComplete -and
+        ($entries.Count -ne $expectedNames.Count -or
+            -not ($entries.Name -ccontains 'THIRD_PARTY_NOTICES.md') -or
+            -not ($entries.Name -ccontains 'Apache-2.0.txt'))) {
+        $entryNames = ($entries | ForEach-Object { $_.Name }) -join ', '
+        throw "Portable licenses directory must contain THIRD_PARTY_NOTICES.md and Apache-2.0.txt only; found: $entryNames"
+    }
+
+    foreach ($entry in $entries) {
+        if ($entry.PSIsContainer -or
+            (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or
+            -not ($expectedNames -ccontains $entry.Name)) {
+            throw "Portable licenses directory has an unexpected entry and was preserved: $($entry.FullName)"
+        }
+        Assert-SafeDirectChildPath -Path $entry.FullName -Parent $Path -Description 'Portable license file' -ExpectedKind File
+    }
+}
+
 function Assert-PortableContents {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -74,6 +127,7 @@ function Assert-PortableContents {
     if ($IncludePinyin) {
         $expectedNames += 'pinyi.txt'
     }
+    $expectedNames += 'licenses'
 
     if ($RequireComplete -and
         ($entries.Count -lt 2 -or $entries.Count -gt $expectedNames.Count -or
@@ -84,12 +138,22 @@ function Assert-PortableContents {
     }
 
     foreach ($entry in $entries) {
-        if ($entry.PSIsContainer -or
-            (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or
-            -not ($expectedNames -ccontains $entry.Name)) {
+        if (-not ($expectedNames -ccontains $entry.Name)) {
             throw "Existing portable package has an unexpected entry and was preserved: $($entry.FullName)"
         }
 
+        if ($entry.Name -ceq 'licenses') {
+            if (-not $entry.PSIsContainer) {
+                throw "Existing portable licenses entry is not a directory and was preserved: $($entry.FullName)"
+            }
+            Assert-LicenseDirectoryContents -Path $entry.FullName -Parent $Path -RequireComplete $RequireComplete
+            continue
+        }
+
+        if ($entry.PSIsContainer -or
+            (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Existing portable package has an unexpected entry and was preserved: $($entry.FullName)"
+        }
         Assert-SafeDirectChildPath -Path $entry.FullName -Parent $Path -Description 'Portable package file' -ExpectedKind File
     }
 }
@@ -119,6 +183,7 @@ try {
         }
         $pinyinFullPath = (Resolve-Path -LiteralPath $PinyinPath -ErrorAction Stop).ProviderPath
     }
+    $licenseSources = Get-ValidatedLicenseSources -SourceRoot $projectRoot
     $rustSetupScript = Join-Path $projectRoot 'scripts\use-rust.ps1'
     if (-not (Test-Path -LiteralPath $rustSetupScript -PathType Leaf)) {
         throw "Project-local Rust setup script was not found: $rustSetupScript"
@@ -166,6 +231,11 @@ try {
     if ($pinyinFullPath) {
         Copy-Item -LiteralPath $pinyinFullPath -Destination (Join-Path $stagingDirectory 'pinyi.txt') -ErrorAction Stop
     }
+    $stagingLicensesPath = Join-Path $stagingDirectory 'licenses'
+    Assert-SafeDirectChildPath -Path $stagingLicensesPath -Parent $stagingDirectory -Description 'Staged licenses directory' -ExpectedKind Directory
+    New-Item -ItemType Directory -Path $stagingLicensesPath -ErrorAction Stop | Out-Null
+    Copy-Item -LiteralPath $licenseSources.NoticesPath -Destination (Join-Path $stagingLicensesPath 'THIRD_PARTY_NOTICES.md') -ErrorAction Stop
+    Copy-Item -LiteralPath $licenseSources.ApacheLicensePath -Destination (Join-Path $stagingLicensesPath 'Apache-2.0.txt') -ErrorAction Stop
 
     if (-not (Test-Path -LiteralPath (Join-Path $stagingDirectory 'liuflow.exe') -PathType Leaf) -or
         -not (Test-Path -LiteralPath (Join-Path $stagingDirectory 'liu.json') -PathType Leaf)) {
@@ -174,6 +244,7 @@ try {
     if ($pinyinFullPath -and -not (Test-Path -LiteralPath (Join-Path $stagingDirectory 'pinyi.txt') -PathType Leaf)) {
         throw 'The staged package is missing the explicitly requested pinyi.txt.'
     }
+    Assert-PortableContents -Path $stagingDirectory -RequireComplete $true -IncludePinyin ([bool]$pinyinFullPath)
 
     Assert-SafeDirectChildPath -Path $portableDirectory -Parent $releaseDirectory -Description 'Portable package directory' -ExpectedKind Directory
     if (Test-Path -LiteralPath $portableDirectory) {
