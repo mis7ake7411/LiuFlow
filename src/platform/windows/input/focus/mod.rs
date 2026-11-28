@@ -7,8 +7,8 @@ use windows_sys::Win32::{
     Foundation::HWND,
     System::Threading::GetCurrentProcessId,
     UI::WindowsAndMessaging::{
-        GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
-        GetWindowLongW, GetWindowThreadProcessId,
+        GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW,
+        GetWindowThreadProcessId, SendMessageTimeoutW, GUITHREADINFO, GWL_STYLE, SMTO_ABORTIFHUNG,
     },
 };
 
@@ -179,6 +179,7 @@ pub(in crate::platform::windows) fn focus_observation_matches(
 enum Win32EditRoute {
     Editable,
     Ineligible,
+    Scintilla,
     UseUia,
     Unavailable,
 }
@@ -187,6 +188,9 @@ fn classify_win32_edit_route(class_name: Option<&str>, style: Option<u32>) -> Wi
     let Some(class_name) = class_name else {
         return Win32EditRoute::Unavailable;
     };
+    if class_name == "Scintilla" {
+        return Win32EditRoute::Scintilla;
+    }
     if matches!(
         class_name,
         "Edit" | "RichEdit20W" | "RICHEDIT50W" | "RichEditD2DPT"
@@ -200,6 +204,17 @@ fn classify_win32_edit_route(class_name: Option<&str>, style: Option<u32>) -> Wi
         Win32EditRoute::UseUia
     }
 }
+
+fn classify_scintilla_read_only(read_only: Option<usize>) -> Win32EditRoute {
+    match read_only {
+        Some(0) => Win32EditRoute::Editable,
+        Some(_) => Win32EditRoute::Ineligible,
+        None => Win32EditRoute::Unavailable,
+    }
+}
+
+const SCI_GETREADONLY: u32 = 2140;
+const SCINTILLA_PROBE_TIMEOUT_MS: u32 = 10;
 
 static UIA_READY: AtomicBool = AtomicBool::new(false);
 
@@ -266,6 +281,37 @@ pub(in crate::platform::windows) fn current_focus_observation() -> FocusObservat
                 information.hwndFocus,
                 process_id,
             )),
+            Win32EditRoute::Scintilla => {
+                let mut read_only = 0usize;
+                let result = SendMessageTimeoutW(
+                    information.hwndFocus,
+                    SCI_GETREADONLY,
+                    0,
+                    0,
+                    SMTO_ABORTIFHUNG,
+                    SCINTILLA_PROBE_TIMEOUT_MS,
+                    &mut read_only,
+                );
+                if result == 0 {
+                    return FocusObservation::Unavailable { foreground };
+                }
+
+                match classify_scintilla_read_only(Some(read_only)) {
+                    Win32EditRoute::Editable => FocusObservation::Editable(FocusTarget::win32(
+                        foreground,
+                        information.hwndFocus,
+                        process_id,
+                    )),
+                    Win32EditRoute::Ineligible => FocusObservation::Ineligible(FocusTarget::win32(
+                        foreground,
+                        information.hwndFocus,
+                        process_id,
+                    )),
+                    Win32EditRoute::Scintilla
+                    | Win32EditRoute::UseUia
+                    | Win32EditRoute::Unavailable => FocusObservation::Unavailable { foreground },
+                }
+            }
             Win32EditRoute::Unavailable => FocusObservation::Unavailable { foreground },
             Win32EditRoute::UseUia => {
                 if !UIA_READY.load(Ordering::Acquire) {

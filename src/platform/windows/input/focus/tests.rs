@@ -11,6 +11,10 @@ fn rejects_zero_password_and_read_only_edit_styles() {
 #[test]
 fn standard_password_and_read_only_edits_never_fall_back_to_uia() {
     assert_eq!(
+        classify_win32_edit_route(Some("Edit"), Some(0x4000_0000)),
+        Win32EditRoute::Editable
+    );
+    assert_eq!(
         classify_win32_edit_route(Some("Edit"), Some(0x20)),
         Win32EditRoute::Ineligible
     );
@@ -25,6 +29,34 @@ fn standard_password_and_read_only_edits_never_fall_back_to_uia() {
     assert_eq!(
         classify_win32_edit_route(Some("Chrome_RenderWidgetHostHWND"), Some(0)),
         Win32EditRoute::UseUia
+    );
+}
+
+#[test]
+fn scintilla_class_is_exact_and_uses_its_own_win32_route() {
+    assert_eq!(
+        classify_win32_edit_route(Some("Scintilla"), Some(0)),
+        Win32EditRoute::Scintilla
+    );
+    assert_eq!(
+        classify_win32_edit_route(Some("scintilla"), Some(0)),
+        Win32EditRoute::UseUia
+    );
+}
+
+#[test]
+fn scintilla_requires_a_successful_read_only_query_to_be_editable() {
+    assert_eq!(
+        classify_scintilla_read_only(Some(0)),
+        Win32EditRoute::Editable
+    );
+    assert_eq!(
+        classify_scintilla_read_only(Some(1)),
+        Win32EditRoute::Ineligible
+    );
+    assert_eq!(
+        classify_scintilla_read_only(None),
+        Win32EditRoute::Unavailable
     );
 }
 
