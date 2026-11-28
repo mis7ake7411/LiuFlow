@@ -4,6 +4,7 @@ use liuflow::core::{
     engine::{Action, Key, Mode, OutputScript},
     pinyin::PinyinDictionary,
     settings::{ModeSwitchKey, Settings},
+    width::CharacterWidth,
 };
 use std::{
     fs,
@@ -20,6 +21,8 @@ fn test_runtime() -> Runtime {
         startup_mode: Mode::Chinese,
         display_options: candidate::DisplayOptions::default(),
         allow_width_switch: true,
+        character_width: CharacterWidth::Half,
+        full_width_keys: [false; 256],
         game_mode: false,
         game_mode_commands: GameModeCommandRecognizer::default(),
         main_window: 0,
@@ -618,12 +621,76 @@ fn candidate_hint_preferences_toggle_without_clearing_composition_or_queue() {
 }
 
 #[test]
+fn character_width_toggle_preserves_composition_page_target_queue_and_mode() {
+    let dictionary =
+        Dictionary::from_json_str(r#"{"chardefs":{"a":["啊","阿","吖","呵","錒","嗄","腌"]}}"#)
+            .expect("multi-page dictionary should be valid");
+    let mut runtime = test_runtime();
+    runtime.engine = Engine::new(dictionary);
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    assert_eq!(runtime.engine.candidate_page_info(), (0, 2));
+    assert_eq!(runtime.engine.process(Key::NextPage), Action::Updated);
+    assert_eq!(runtime.engine.candidate_page_info(), (1, 2));
+    let focus = FocusTarget::win32(7, 8, 9);
+    runtime.target = Some(focus);
+    let pending = PendingCommit {
+        target: focus,
+        text: "待送文字".to_owned(),
+    };
+    runtime
+        .pending_commits
+        .enqueue(pending, || Ok(()))
+        .expect("test commit should be queued");
+    let code = runtime.engine.code().map(str::to_owned);
+    let mode = runtime.engine.mode();
+
+    toggle_character_width_state(&mut runtime);
+
+    assert_eq!(runtime.character_width, CharacterWidth::Full);
+    assert!(runtime.engine.enabled());
+    assert_eq!(runtime.engine.mode(), mode);
+    assert_eq!(runtime.engine.code(), code.as_deref());
+    assert_eq!(runtime.engine.candidate_page_info(), (1, 2));
+    assert_eq!(runtime.target, Some(focus));
+    assert_eq!(
+        runtime.pending_commits.pop_front(),
+        Some(PendingCommit {
+            target: focus,
+            text: "待送文字".to_owned(),
+        })
+    );
+    assert_eq!(capture_preferences(&runtime), Settings::default());
+}
+
+#[test]
+fn width_shortcut_permission_persists_while_current_width_stays_session_only() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let loaded = super::super::settings_files::load(&executable);
+    let mut runtime = test_runtime();
+    runtime.settings_file = loaded.file;
+    runtime.saved_settings = loaded.settings.clone();
+    apply_startup_settings(&mut runtime, &loaded.settings);
+
+    runtime.character_width = CharacterWidth::Full;
+    toggle_width_shortcut_state(&mut runtime);
+    persist_preferences(&mut runtime);
+
+    let reloaded = super::super::settings_files::load(&executable);
+    assert!(!reloaded.settings.allow_width_switch);
+    assert_eq!(runtime.character_width, CharacterWidth::Full);
+    assert_eq!(runtime.saved_settings.allow_width_switch, false);
+    assert_eq!(capture_preferences(&runtime).allow_width_switch, false);
+}
+
+#[test]
 fn input_state_shows_current_script_and_fits_the_longest_combination() {
     let mut runtime = test_runtime();
 
     assert_eq!(
         format_input_state(&runtime),
-        "模式：中文｜輸出：繁體｜混合：關｜切換：Shift"
+        "模式：中文／半形｜繁體｜混合：關｜切換：Shift"
     );
     assert_eq!(
         output_script_status(runtime.engine.output_script()),
@@ -633,10 +700,11 @@ fn input_state_shows_current_script_and_fits_the_longest_combination() {
     runtime.engine.set_mixed_input(true);
     runtime.engine.set_output_script(OutputScript::Simplified);
     runtime.mode_switch = ModeSwitchShortcut::CtrlSpace;
+    runtime.character_width = CharacterWidth::Full;
     let longest_input_state = format_input_state(&runtime);
     assert_eq!(
         longest_input_state,
-        "模式：英文｜輸出：簡體｜混合：開｜切換：Ctrl+Space"
+        "模式：英文／全形｜簡體｜混合：開｜切換：Ctrl+Space"
     );
     assert_eq!(longest_input_state.chars().count(), 30);
     assert_eq!(

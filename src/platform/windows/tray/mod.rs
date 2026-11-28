@@ -16,6 +16,7 @@ use windows_sys::Win32::{
 };
 
 use liuflow::core::engine::{Mode, OutputScript};
+use liuflow::core::width::CharacterWidth;
 
 use super::runtime::WM_TRAY_CALLBACK;
 
@@ -33,6 +34,8 @@ const ID_OPEN_CUSTOM_DICTIONARY: u32 = 4010;
 const ID_TOGGLE_STARTUP_MODE: u32 = 4011;
 const ID_TOGGLE_SHORT_CODE: u32 = 4012;
 const ID_TOGGLE_PRONUNCIATION: u32 = 4013;
+const ID_TOGGLE_CHARACTER_WIDTH: u32 = 4014;
+const ID_TOGGLE_WIDTH_SHORTCUT: u32 = 4015;
 const TASKBAR_CREATED: &[u16] = &[
     84, 97, 115, 107, 98, 97, 114, 67, 114, 101, 97, 116, 101, 100, 0,
 ];
@@ -50,6 +53,8 @@ pub(super) enum TrayCommand {
     ToggleStartupMode,
     ToggleShortCode,
     TogglePronunciation,
+    ToggleCharacterWidth,
+    ToggleWidthShortcut,
     OpenCustomDictionary,
     Exit,
 }
@@ -63,6 +68,8 @@ pub(super) struct MenuState {
     pub(super) output_script: OutputScript,
     pub(super) startup_mode: Mode,
     pub(super) display_options: super::candidate::DisplayOptions,
+    pub(super) character_width: CharacterWidth,
+    pub(super) allow_width_switch: bool,
 }
 
 pub(super) struct TrayIcon {
@@ -193,6 +200,7 @@ pub(super) fn taskbar_created_message() -> u32 {
 pub(super) fn tooltip(
     enabled: bool,
     mode: Mode,
+    character_width: CharacterWidth,
     mixed_input: bool,
     output_script: OutputScript,
 ) -> String {
@@ -201,12 +209,18 @@ pub(super) fn tooltip(
         Mode::Chinese => "中文模式",
         Mode::English => "英文模式",
     };
+    let character_width = match character_width {
+        CharacterWidth::Half => "半形",
+        CharacterWidth::Full => "全形",
+    };
     let mixed_input = if mixed_input { "開啟" } else { "關閉" };
     let output_script = match output_script {
         OutputScript::Traditional => "繁體輸出",
         OutputScript::Simplified => "簡體輸出",
     };
-    format!("LiuFlow｜{enabled}｜{mode}｜混合輸入：{mixed_input}｜{output_script}")
+    format!(
+        "LiuFlow｜{enabled}｜{mode}｜{character_width}｜混合輸入：{mixed_input}｜{output_script}"
+    )
 }
 
 pub(super) fn is_context_menu_notification(lparam: isize) -> bool {
@@ -267,7 +281,7 @@ pub(super) fn show_context_menu(window: HWND, state: MenuState) -> Option<TrayCo
     command_from_menu_id(selected as u32)
 }
 
-fn menu_entries(state: MenuState) -> [MenuEntry; 15] {
+fn menu_entries(state: MenuState) -> [MenuEntry; 17] {
     let toggle_label = if state.enabled {
         "停用 LiuFlow"
     } else {
@@ -295,6 +309,16 @@ fn menu_entries(state: MenuState) -> [MenuEntry; 15] {
         MenuEntry::item(mixed_input_label, ID_TOGGLE_MIXED_INPUT, false),
         traditional_output,
         simplified_output,
+        MenuEntry::item(
+            "全形輸入",
+            ID_TOGGLE_CHARACTER_WIDTH,
+            state.character_width == CharacterWidth::Full,
+        ),
+        MenuEntry::item(
+            "允許 Shift+Space 切換全半形",
+            ID_TOGGLE_WIDTH_SHORTCUT,
+            state.allow_width_switch,
+        ),
         MenuEntry::item(
             "啟動時使用中文模式",
             ID_TOGGLE_STARTUP_MODE,
@@ -351,6 +375,8 @@ pub(super) fn command_from_menu_id(id: u32) -> Option<TrayCommand> {
         ID_TOGGLE_STARTUP_MODE => Some(TrayCommand::ToggleStartupMode),
         ID_TOGGLE_SHORT_CODE => Some(TrayCommand::ToggleShortCode),
         ID_TOGGLE_PRONUNCIATION => Some(TrayCommand::TogglePronunciation),
+        ID_TOGGLE_CHARACTER_WIDTH => Some(TrayCommand::ToggleCharacterWidth),
+        ID_TOGGLE_WIDTH_SHORTCUT => Some(TrayCommand::ToggleWidthShortcut),
         ID_OPEN_CUSTOM_DICTIONARY => Some(TrayCommand::OpenCustomDictionary),
         ID_EXIT => Some(TrayCommand::Exit),
         _ => None,

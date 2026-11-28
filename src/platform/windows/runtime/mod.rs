@@ -21,6 +21,7 @@ use liuflow::core::{
     dictionary::Dictionary,
     engine::{Command, Engine, Mode, OutputScript},
     settings::{ModeSwitchKey, Settings},
+    width::CharacterWidth,
 };
 
 use super::{
@@ -164,6 +165,8 @@ pub(super) struct Runtime {
     pub(super) startup_mode: Mode,
     pub(super) display_options: candidate::DisplayOptions,
     pub(super) allow_width_switch: bool,
+    pub(super) character_width: CharacterWidth,
+    pub(super) full_width_keys: [bool; 256],
     pub(super) game_mode: bool,
     pub(super) game_mode_commands: GameModeCommandRecognizer,
     pub(super) main_window: HWND,
@@ -420,6 +423,8 @@ pub fn run() {
             startup_mode: Mode::Chinese,
             display_options: candidate::DisplayOptions::default(),
             allow_width_switch: true,
+            character_width: CharacterWidth::Half,
+            full_width_keys: [false; 256],
             game_mode: false,
             game_mode_commands: GameModeCommandRecognizer::default(),
             main_window,
@@ -516,6 +521,7 @@ pub(super) fn refresh_window() {
         let tooltip = tray::tooltip(
             runtime.engine.enabled(),
             runtime.engine.mode(),
+            runtime.character_width,
             runtime.engine.mixed_input(),
             runtime.engine.output_script(),
         );
@@ -655,13 +661,17 @@ fn format_input_state(runtime: &Runtime) -> String {
         OutputScript::Traditional => "繁體",
         OutputScript::Simplified => "簡體",
     };
+    let character_width = match runtime.character_width {
+        CharacterWidth::Half => "半形",
+        CharacterWidth::Full => "全形",
+    };
     let mixed_input = if runtime.engine.mixed_input() {
         "開"
     } else {
         "關"
     };
     format!(
-        "模式：{mode}｜輸出：{output_script}｜混合：{mixed_input}｜切換：{}",
+        "模式：{mode}／{character_width}｜{output_script}｜混合：{mixed_input}｜切換：{}",
         runtime.mode_switch.label()
     )
 }
@@ -683,6 +693,7 @@ fn update_tray_icon(readding: bool) {
         let tooltip = tray::tooltip(
             runtime.engine.enabled(),
             runtime.engine.mode(),
+            runtime.character_width,
             runtime.engine.mixed_input(),
             runtime.engine.output_script(),
         );
@@ -958,6 +969,8 @@ fn tray_menu_state() -> Option<tray::MenuState> {
             output_script: runtime.engine.output_script(),
             startup_mode: runtime.startup_mode,
             display_options: runtime.display_options,
+            character_width: runtime.character_width,
+            allow_width_switch: runtime.allow_width_switch,
         })
     })
 }
@@ -978,6 +991,8 @@ fn dispatch_tray_command(command: TrayCommand, window: HWND) {
         TrayCommand::ToggleStartupMode => toggle_startup_mode(),
         TrayCommand::ToggleShortCode => toggle_short_code(),
         TrayCommand::TogglePronunciation => toggle_pronunciation(),
+        TrayCommand::ToggleCharacterWidth => toggle_character_width(),
+        TrayCommand::ToggleWidthShortcut => toggle_width_shortcut(),
         TrayCommand::OpenCustomDictionary => open_custom_dictionary_editor(),
         TrayCommand::Exit => request_exit(window),
     }
@@ -1406,6 +1421,45 @@ fn toggle_pronunciation_state(runtime: &mut Runtime) {
         "候選字列已顯示提示注音。".to_owned()
     } else {
         "候選字列已隱藏提示注音。".to_owned()
+    };
+}
+
+fn toggle_character_width() {
+    RUNTIME.with(|state| {
+        if let Some(runtime) = state.borrow_mut().as_mut() {
+            toggle_character_width_state(runtime);
+        }
+    });
+    refresh_window();
+}
+
+pub(super) fn toggle_character_width_state(runtime: &mut Runtime) {
+    runtime.character_width = match runtime.character_width {
+        CharacterWidth::Half => CharacterWidth::Full,
+        CharacterWidth::Full => CharacterWidth::Half,
+    };
+    runtime.status = match runtime.character_width {
+        CharacterWidth::Half => "輸入寬度已切換為半形。".to_owned(),
+        CharacterWidth::Full => "輸入寬度已切換為全形。".to_owned(),
+    };
+}
+
+fn toggle_width_shortcut() {
+    RUNTIME.with(|state| {
+        if let Some(runtime) = state.borrow_mut().as_mut() {
+            toggle_width_shortcut_state(runtime);
+            persist_preferences(runtime);
+        }
+    });
+    refresh_window();
+}
+
+fn toggle_width_shortcut_state(runtime: &mut Runtime) {
+    runtime.allow_width_switch = !runtime.allow_width_switch;
+    runtime.status = if runtime.allow_width_switch {
+        "已允許使用 Shift+Space 切換全半形。".to_owned()
+    } else {
+        "已停用 Shift+Space 全半形切換。".to_owned()
     };
 }
 

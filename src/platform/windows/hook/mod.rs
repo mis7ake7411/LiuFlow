@@ -13,11 +13,15 @@ use windows_sys::Win32::{
     },
 };
 
-use liuflow::core::engine::{Action, Engine, Key, Mode};
+use liuflow::core::{
+    engine::{Action, Engine, Key, Mode},
+    width::{CharacterWidth, ShiftSpaceAction, full_width_fallback, shift_space_action},
+};
 
 use super::{
+    input::ascii::printable_ascii,
     input::keyboard::{
-        CtrlSpaceAction, is_modifier_key, is_plain_ctrl_space, key_modifiers,
+        CtrlSpaceAction, KeyModifiers, is_modifier_key, is_plain_ctrl_space, key_modifiers,
         keyboard_event_origin, map_key, modifier_breaks_game_mode_command, normalize_virtual_key,
         physical_modifier_snapshot, reconcile_modifier_state, should_consume_swallowed_repeat,
     },
@@ -98,6 +102,13 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     let vk = virtual_key as usize;
     if vk >= 256 {
         return unsafe { CallNextHookEx(0, code, wparam, lparam) };
+    }
+    if is_up {
+        RUNTIME.with(|state| {
+            if let Some(runtime) = state.borrow_mut().as_mut() {
+                clear_full_width_key(&mut runtime.full_width_keys, vk);
+            }
+        });
     }
     let modifier_event = is_modifier_key(virtual_key).then_some(virtual_key as u16);
     RUNTIME.with(|state| {
@@ -243,34 +254,105 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         }
 
         let was_swallowed = runtime.swallowed_keys[vk];
-        let key = map_key(virtual_key, event.flags, &runtime.modifier_keys_down);
+        let modifiers = key_modifiers(virtual_key, event.flags, &runtime.modifier_keys_down);
         let composing = runtime.engine.code().is_some();
-        if !composing && should_consume_swallowed_repeat(key, was_swallowed, composing) {
+        let shift_space = if virtual_key == VK_SPACE as u32
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.windows
+        {
+            shift_space_decision(
+                runtime.engine.enabled(),
+                virtual_key,
+                modifiers,
+                runtime.allow_width_switch,
+                runtime.engine.candidate_page_info().1,
+            )
+        } else {
+            None
+        };
+        if shift_space == Some(ShiftSpaceAction::PassThrough) {
+            runtime.game_mode_commands.reset();
+            if was_swallowed {
+                result = 1;
+            }
+            return;
+        }
+
+        let direct_ascii_candidate = runtime.character_width == CharacterWidth::Full
+            && shift_space.is_none()
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.windows;
+        let ascii = direct_ascii_candidate
+            .then(|| {
+                printable_ascii(
+                    virtual_key,
+                    event.scanCode,
+                    event.flags,
+                    &runtime.modifier_keys_down,
+                    unsafe { GetForegroundWindow() },
+                )
+            })
+            .flatten();
+        let potential_direct_input = ascii.is_some();
+        let mut key = map_key(virtual_key, event.flags, &runtime.modifier_keys_down);
+        if modifiers.shift
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.windows
+            && ascii.is_some()
+            && matches!(key, Key::Shortcut)
+        {
+            key = Key::Other;
+        }
+        let toggle_width = shift_space == Some(ShiftSpaceAction::ToggleWidth);
+        if !composing
+            && should_consume_width_repeat(
+                key,
+                was_swallowed,
+                composing,
+                runtime.full_width_keys[vk],
+                runtime.character_width,
+            )
+        {
             result = 1;
             return;
         }
-        let focus_observation = (matches!(key, Key::Character(_))
-            || (composing && !matches!(key, Key::Shortcut)))
-        .then(current_focus_observation);
+        let requires_focus = matches!(key, Key::Character(_))
+            || (composing && !matches!(key, Key::Shortcut))
+            || potential_direct_input
+            || toggle_width;
+        let focus_observation = requires_focus.then(current_focus_observation);
 
-        if matches!(key, Key::Character(_))
+        if (matches!(key, Key::Character(_)) || potential_direct_input || toggle_width)
             && runtime
                 .focus_passthrough
-                .must_pass_through(focus_observation.expect("character needs focus state"))
+                .must_pass_through(focus_observation.expect("focus-checked key needs focus state"))
         {
             runtime.game_mode_commands.reset();
             return;
         }
 
-        if composing {
-            if !matches!(key, Key::Shortcut) {
-                let observation = focus_observation.expect("composing key needs focus state");
-                if !focus_observation_matches(observation, runtime.target) {
+        if requires_focus {
+            let observation = focus_observation.expect("focus-checked key needs focus state");
+            match input_focus_decision(composing, runtime.target, observation) {
+                InputFocusDecision::Continue(target) if !composing => {
+                    runtime.target = Some(target);
+                }
+                InputFocusDecision::Continue(_) => {}
+                InputFocusDecision::PassThrough => {
+                    remember_focus_passthrough(runtime, observation, event.time);
+                    runtime.game_mode_commands.reset();
+                    return;
+                }
+                InputFocusDecision::CancelComposition => {
                     runtime.engine.set_enabled(true);
                     runtime.target = None;
                     runtime.status = "組字已取消：前景視窗或焦點已變更。".to_owned();
                     runtime.game_mode_commands.reset();
-                    if matches!(key, Key::Character(_)) && !was_swallowed {
+                    if !was_swallowed {
                         remember_focus_passthrough(runtime, observation, event.time);
                     }
                     unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
@@ -278,25 +360,41 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     return;
                 }
             }
-        } else if matches!(key, Key::Character(_)) {
-            let observation = focus_observation.expect("character needs focus state");
-            let Some(target) = observation.editable_target() else {
-                remember_focus_passthrough(runtime, observation, event.time);
-                runtime.game_mode_commands.reset();
-                return;
-            };
-            runtime.target = Some(target);
-        } else {
+        }
+
+        if !composing
+            && !matches!(key, Key::Character(_))
+            && !potential_direct_input
+            && !toggle_width
+        {
             runtime.game_mode_commands.reset();
             return;
         }
 
-        if should_consume_swallowed_repeat(key, was_swallowed, composing) {
+        if should_consume_width_repeat(
+            key,
+            was_swallowed,
+            composing,
+            runtime.full_width_keys[vk],
+            runtime.character_width,
+        ) {
             result = 1;
             return;
         }
 
-        let action = runtime.engine.process(key);
+        if toggle_width {
+            super::runtime::toggle_character_width_state(runtime);
+            runtime.swallowed_keys[vk] = true;
+            runtime.command_key_repeat.begin(vk);
+            runtime.game_mode_commands.reset();
+            result = 1;
+            unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+            return;
+        }
+
+        let (action, emitted_full_width) =
+            process_with_width_fallback(&mut runtime.engine, key, runtime.character_width, ascii);
+        record_full_width_key_result(&mut runtime.full_width_keys, vk, emitted_full_width);
         match action {
             Action::PassThrough => {
                 runtime.game_mode_commands.reset();
@@ -392,6 +490,98 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     } else {
         result
     }
+}
+
+fn shift_space_decision(
+    enabled: bool,
+    virtual_key: u32,
+    modifiers: KeyModifiers,
+    allow_width_switch: bool,
+    page_count: usize,
+) -> Option<ShiftSpaceAction> {
+    if !enabled
+        || virtual_key != VK_SPACE as u32
+        || !modifiers.shift
+        || modifiers.control
+        || modifiers.alt
+        || modifiers.windows
+    {
+        return None;
+    }
+    Some(shift_space_action(allow_width_switch, page_count))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InputFocusDecision {
+    Continue(FocusTarget),
+    PassThrough,
+    CancelComposition,
+}
+
+fn input_focus_decision(
+    composing: bool,
+    expected_target: Option<FocusTarget>,
+    observation: FocusObservation,
+) -> InputFocusDecision {
+    if composing {
+        if focus_observation_matches(observation, expected_target) {
+            expected_target
+                .map(InputFocusDecision::Continue)
+                .unwrap_or(InputFocusDecision::CancelComposition)
+        } else {
+            InputFocusDecision::CancelComposition
+        }
+    } else {
+        observation
+            .editable_target()
+            .map(InputFocusDecision::Continue)
+            .unwrap_or(InputFocusDecision::PassThrough)
+    }
+}
+
+fn should_consume_width_repeat(
+    key: Key,
+    was_swallowed: bool,
+    composing: bool,
+    was_direct_wide: bool,
+    width: CharacterWidth,
+) -> bool {
+    if !was_swallowed {
+        return false;
+    }
+    if was_direct_wide {
+        return width == CharacterWidth::Half;
+    }
+    should_consume_swallowed_repeat(key, was_swallowed, composing)
+}
+
+fn record_full_width_key_result(
+    full_width_keys: &mut [bool; 256],
+    virtual_key: usize,
+    emitted_full_width: bool,
+) {
+    if let Some(marked) = full_width_keys.get_mut(virtual_key) {
+        *marked = emitted_full_width;
+    }
+}
+
+fn clear_full_width_key(full_width_keys: &mut [bool; 256], virtual_key: usize) {
+    if let Some(marked) = full_width_keys.get_mut(virtual_key) {
+        *marked = false;
+    }
+}
+
+fn process_with_width_fallback(
+    engine: &mut Engine,
+    key: Key,
+    width: CharacterWidth,
+    ascii: Option<char>,
+) -> (Action, bool) {
+    let action = engine.process(key);
+    let Some(text) = full_width_fallback(width, &action, engine.code().is_some(), ascii) else {
+        return (action, false);
+    };
+    (Action::Commit(text), true)
 }
 
 fn post_game_mode_change(runtime: &mut super::runtime::Runtime, locked: bool) {

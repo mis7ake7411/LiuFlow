@@ -1,5 +1,8 @@
+use super::super::input::keyboard::{CtrlSpaceKeyTracker, KeyModifiers};
 use super::*;
 use liuflow::core::dictionary::Dictionary;
+use liuflow::core::pinyin::PinyinDictionary;
+use liuflow::core::width::{CharacterWidth, ShiftSpaceAction};
 
 #[test]
 fn shift_tap_with_changed_composition_focus_cancels_without_switching_mode() {
@@ -73,4 +76,311 @@ fn ctrl_space_cancels_composition_without_switching_after_focus_changes() {
     );
     assert_eq!(engine.mode(), Mode::Chinese);
     assert_eq!(engine.code(), None);
+}
+
+#[test]
+fn shift_space_policy_pages_first_then_obeys_the_width_switch_permission() {
+    let shift = KeyModifiers {
+        shift: true,
+        ..KeyModifiers::default()
+    };
+
+    assert_eq!(
+        shift_space_decision(true, VK_SPACE as u32, shift, false, 2),
+        Some(ShiftSpaceAction::NextPage)
+    );
+    assert_eq!(
+        shift_space_decision(true, VK_SPACE as u32, shift, true, 1),
+        Some(ShiftSpaceAction::ToggleWidth)
+    );
+    assert_eq!(
+        shift_space_decision(true, VK_SPACE as u32, shift, false, 1),
+        Some(ShiftSpaceAction::PassThrough)
+    );
+    // Space repeats from a swallowed candidate commit remain consumed when the
+    // width-switch policy now passes Shift+Space through to the host.
+    assert!(should_consume_width_repeat(
+        Key::NextPage,
+        true,
+        false,
+        false,
+        CharacterWidth::Full,
+    ));
+    assert!(!should_consume_width_repeat(
+        Key::NextPage,
+        false,
+        false,
+        false,
+        CharacterWidth::Full,
+    ));
+    assert_eq!(
+        shift_space_decision(false, VK_SPACE as u32, shift, true, 1),
+        None
+    );
+
+    for modifiers in [
+        KeyModifiers {
+            control: true,
+            ..shift
+        },
+        KeyModifiers { alt: true, ..shift },
+        KeyModifiers {
+            windows: true,
+            ..shift
+        },
+    ] {
+        assert_eq!(
+            shift_space_decision(true, VK_SPACE as u32, modifiers, true, 1),
+            None
+        );
+    }
+}
+
+#[test]
+fn repeat_filter_allows_direct_wide_repeats_in_full_width_even_during_composition() {
+    assert!(should_consume_width_repeat(
+        Key::Digit(1),
+        true,
+        false,
+        false,
+        CharacterWidth::Full,
+    ));
+    assert!(!should_consume_width_repeat(
+        Key::Digit(1),
+        true,
+        false,
+        true,
+        CharacterWidth::Full,
+    ));
+    assert!(!should_consume_width_repeat(
+        Key::Character('a'),
+        true,
+        true,
+        true,
+        CharacterWidth::Full,
+    ));
+    assert!(should_consume_width_repeat(
+        Key::Character('a'),
+        true,
+        false,
+        true,
+        CharacterWidth::Half,
+    ));
+
+    let mut full_width_keys = [false; 256];
+    let mut swallowed_keys = [false; 256];
+    full_width_keys[b' ' as usize] = true;
+    swallowed_keys[b' ' as usize] = true;
+    clear_full_width_key(&mut full_width_keys, b' ' as usize);
+    assert!(!full_width_keys[b' ' as usize]);
+    assert!(swallowed_keys[b' ' as usize]);
+}
+
+#[test]
+fn held_wide_digit_can_select_once_then_its_following_repeat_is_swallowed() {
+    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
+        .expect("test dictionary should be valid");
+    let mut engine = Engine::new(dictionary);
+    engine.set_enabled(true);
+
+    // The initial keydown is handled as direct full-width text and remains held.
+    let (action, emitted_full_width) =
+        process_with_width_fallback(&mut engine, Key::Digit(0), CharacterWidth::Full, Some('0'));
+    assert_eq!(action, Action::Commit("０".to_owned()));
+    assert!(emitted_full_width);
+    let mut full_width_keys = [false; 256];
+    let digit = b'0' as usize;
+    record_full_width_key_result(&mut full_width_keys, digit, emitted_full_width);
+    assert!(full_width_keys[digit]);
+
+    // A different held key starts Chinese composition while the digit is still down.
+    let (action, emitted_full_width) = process_with_width_fallback(
+        &mut engine,
+        Key::Character('a'),
+        CharacterWidth::Full,
+        Some('a'),
+    );
+    assert_eq!(action, Action::Updated);
+    record_full_width_key_result(&mut full_width_keys, b'a' as usize, emitted_full_width);
+    assert!(engine.code().is_some());
+
+    // Its first autorepeat is now a candidate selection, so it must reach Engine.
+    assert!(!should_consume_width_repeat(
+        Key::Digit(0),
+        true,
+        true,
+        full_width_keys[digit],
+        CharacterWidth::Full,
+    ));
+    let (action, emitted_full_width) =
+        process_with_width_fallback(&mut engine, Key::Digit(0), CharacterWidth::Full, Some('0'));
+    assert_eq!(action, Action::Commit("啊".to_owned()));
+    assert!(!emitted_full_width);
+    record_full_width_key_result(&mut full_width_keys, digit, emitted_full_width);
+    assert!(!full_width_keys[digit]);
+
+    // Further autorepeats from the same keydown are swallowed as ordinary repeats.
+    assert!(should_consume_width_repeat(
+        Key::Digit(0),
+        true,
+        false,
+        full_width_keys[digit],
+        CharacterWidth::Full,
+    ));
+}
+
+#[test]
+fn consumed_ctrl_space_release_clears_width_marker_but_keeps_swallow_state() {
+    let mut tracker = CtrlSpaceKeyTracker::default();
+    let mut full_width_keys = [false; 256];
+    let mut swallowed_keys = [false; 256];
+    let space = VK_SPACE as usize;
+    full_width_keys[space] = true;
+    swallowed_keys[space] = true;
+
+    assert_eq!(
+        tracker.update(true, true, true),
+        CtrlSpaceAction::ToggleMode
+    );
+    clear_full_width_key(&mut full_width_keys, space);
+    assert_eq!(tracker.update(false, true, false), CtrlSpaceAction::Consume);
+
+    assert!(!full_width_keys[space]);
+    assert!(swallowed_keys[space]);
+}
+
+#[test]
+fn focus_gate_requires_an_editable_target_and_rejects_composing_focus_changes() {
+    let target = FocusTarget::win32(1, 2, 3);
+    let changed = FocusTarget::win32(1, 4, 3);
+
+    assert_eq!(
+        input_focus_decision(true, Some(target), FocusObservation::Editable(target)),
+        InputFocusDecision::Continue(target)
+    );
+    assert_eq!(
+        input_focus_decision(true, Some(target), FocusObservation::Editable(changed)),
+        InputFocusDecision::CancelComposition
+    );
+    // A held-wide repeat is consumed in Half mode, but composing focus changes
+    // must reach the focus cancellation check before the post-focus repeat gate.
+    assert!(should_consume_width_repeat(
+        Key::Digit(0),
+        true,
+        true,
+        true,
+        CharacterWidth::Half,
+    ));
+    assert_eq!(
+        input_focus_decision(false, None, FocusObservation::Ineligible(target)),
+        InputFocusDecision::PassThrough
+    );
+    assert_eq!(
+        input_focus_decision(false, None, FocusObservation::Editable(target)),
+        InputFocusDecision::Continue(target)
+    );
+}
+
+#[test]
+fn full_width_fallback_only_widens_direct_ascii_after_engine_pass_through() {
+    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
+        .expect("test dictionary should be valid");
+    let mut engine = Engine::new(dictionary);
+    engine.set_enabled(true);
+
+    assert_eq!(
+        process_with_width_fallback(
+            &mut engine,
+            Key::Character('a'),
+            CharacterWidth::Full,
+            Some('a'),
+        ),
+        (Action::Updated, false)
+    );
+    assert_eq!(
+        process_with_width_fallback(&mut engine, Key::Digit(0), CharacterWidth::Full, Some('0'),),
+        (Action::Commit("啊".to_owned()), false)
+    );
+
+    assert_eq!(
+        process_with_width_fallback(
+            &mut engine,
+            Key::Character('a'),
+            CharacterWidth::Full,
+            Some('a'),
+        ),
+        (Action::Updated, false)
+    );
+    assert_eq!(
+        process_with_width_fallback(&mut engine, Key::Enter, CharacterWidth::Full, None,),
+        (Action::Commit("a".to_owned()), false)
+    );
+
+    let mut command_engine = Engine::new(
+        Dictionary::from_json_str(r#"{"chardefs":{}}"#).expect("empty dictionary should be valid"),
+    );
+    command_engine.set_enabled(true);
+    for character in [',', ',', ','] {
+        assert_eq!(
+            process_with_width_fallback(
+                &mut command_engine,
+                Key::Character(character),
+                CharacterWidth::Full,
+                Some(character),
+            ),
+            (Action::Updated, false)
+        );
+    }
+    assert_eq!(
+        process_with_width_fallback(
+            &mut command_engine,
+            Key::Character('s'),
+            CharacterWidth::Full,
+            Some('s'),
+        ),
+        (
+            Action::Command(liuflow::core::engine::Command::ShortWindow),
+            false
+        )
+    );
+
+    let mut phonetic_engine = Engine::new(
+        Dictionary::from_json_str(r#"{"chardefs":{}}"#).expect("empty dictionary should be valid"),
+    );
+    phonetic_engine.set_enabled(true);
+    phonetic_engine.set_pinyin_dictionary(Some(
+        PinyinDictionary::from_text("VERSION_0.01\nz o 6\nㄈ ㄟ ˊ\nzo6 肥\n")
+            .expect("pinyin test data should be valid"),
+    ));
+    for character in ['\'', ';', 'a'] {
+        assert_eq!(
+            process_with_width_fallback(
+                &mut phonetic_engine,
+                Key::Character(character),
+                CharacterWidth::Full,
+                Some(character),
+            ),
+            (Action::Updated, false)
+        );
+    }
+    assert_eq!(
+        phonetic_engine.query_kind(),
+        liuflow::core::engine::QueryKind::Zhuyin
+    );
+    assert_eq!(phonetic_engine.code(), Some("';a"));
+
+    let mut english_engine = Engine::new(
+        Dictionary::from_json_str(r#"{"chardefs":{}}"#).expect("empty dictionary should be valid"),
+    );
+    english_engine.set_enabled(true);
+    let _discarded_raw_code = english_engine.toggle_mode();
+    assert_eq!(
+        process_with_width_fallback(
+            &mut english_engine,
+            Key::Character('a'),
+            CharacterWidth::Full,
+            Some('a'),
+        ),
+        (Action::Commit("ａ".to_owned()), true)
+    );
 }

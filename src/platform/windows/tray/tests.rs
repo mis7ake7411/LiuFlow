@@ -1,4 +1,5 @@
 use super::*;
+use liuflow::core::width::CharacterWidth;
 
 fn menu_state() -> MenuState {
     MenuState {
@@ -9,6 +10,8 @@ fn menu_state() -> MenuState {
         output_script: OutputScript::Traditional,
         startup_mode: Mode::Chinese,
         display_options: super::super::candidate::DisplayOptions::default(),
+        character_width: CharacterWidth::Half,
+        allow_width_switch: true,
     }
 }
 
@@ -57,6 +60,14 @@ fn tray_menu_ids_map_to_distinct_tray_actions() {
     assert_eq!(
         command_from_menu_id(ID_TOGGLE_PRONUNCIATION),
         Some(TrayCommand::TogglePronunciation)
+    );
+    assert_eq!(
+        command_from_menu_id(ID_TOGGLE_CHARACTER_WIDTH),
+        Some(TrayCommand::ToggleCharacterWidth)
+    );
+    assert_eq!(
+        command_from_menu_id(ID_TOGGLE_WIDTH_SHORTCUT),
+        Some(TrayCommand::ToggleWidthShortcut)
     );
     assert_eq!(command_from_menu_id(ID_EXIT), Some(TrayCommand::Exit));
     assert_eq!(command_from_menu_id(0), None);
@@ -221,14 +232,53 @@ fn candidate_hint_menu_items_show_the_current_display_preferences() {
 }
 
 #[test]
+fn width_menu_items_check_the_current_width_and_shortcut_permission() {
+    for (character_width, allow_width_switch, width_checked, shortcut_checked) in [
+        (CharacterWidth::Half, true, false, true),
+        (CharacterWidth::Full, false, true, false),
+    ] {
+        let entries = menu_entries(MenuState {
+            character_width,
+            allow_width_switch,
+            ..menu_state()
+        });
+        let width = entries
+            .iter()
+            .find(|entry| entry.id == ID_TOGGLE_CHARACTER_WIDTH)
+            .expect("width item should be present");
+        let shortcut = entries
+            .iter()
+            .find(|entry| entry.id == ID_TOGGLE_WIDTH_SHORTCUT)
+            .expect("width shortcut item should be present");
+
+        assert_eq!(width.label, "全形輸入");
+        assert_eq!(width.checked, width_checked);
+        assert_eq!(shortcut.label, "允許 Shift+Space 切換全半形");
+        assert_eq!(shortcut.checked, shortcut_checked);
+    }
+}
+
+#[test]
 fn tooltip_includes_enabled_mode_and_mixed_input_state() {
     assert_eq!(
-        tooltip(true, Mode::Chinese, false, OutputScript::Traditional),
-        "LiuFlow｜已啟用｜中文模式｜混合輸入：關閉｜繁體輸出"
+        tooltip(
+            true,
+            Mode::Chinese,
+            CharacterWidth::Half,
+            false,
+            OutputScript::Traditional
+        ),
+        "LiuFlow｜已啟用｜中文模式｜半形｜混合輸入：關閉｜繁體輸出"
     );
     assert_eq!(
-        tooltip(false, Mode::English, true, OutputScript::Simplified),
-        "LiuFlow｜已停用｜英文模式｜混合輸入：開啟｜簡體輸出"
+        tooltip(
+            false,
+            Mode::English,
+            CharacterWidth::Full,
+            true,
+            OutputScript::Simplified
+        ),
+        "LiuFlow｜已停用｜英文模式｜全形｜混合輸入：開啟｜簡體輸出"
     );
 }
 
