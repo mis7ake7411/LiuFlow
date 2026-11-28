@@ -11,5 +11,6 @@ mod runtime;
 mod send_text;
 mod settings_files;
 mod tray;
+mod typing_sound;
 
 pub use runtime::run;
