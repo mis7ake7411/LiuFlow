@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-const GENERATED_PAIRS: &str = include_str!("data/trad2simple.tsv");
+const GENERATED_PAIRS: &str = include_str!("../data/trad2simple.tsv");
 
 fn mapping() -> &'static HashMap<char, char> {
     static MAPPING: OnceLock<HashMap<char, char>> = OnceLock::new();
@@ -39,3 +39,7 @@ pub fn traditional_to_simplified(text: &str) -> String {
         .map(|character| mapping.get(&character).copied().unwrap_or(character))
         .collect()
 }
+
+mod traditionalization;
+
+pub use traditionalization::simplified_to_traditional;
