@@ -89,7 +89,11 @@ pub(super) fn zoom_steps_after_command(current: i32, command: Command) -> Option
 
 pub(super) fn candidate_width_for_command(command: Command) -> Option<i32> {
     match command {
-        Command::About | Command::IncreaseZoom | Command::DecreaseZoom => None,
+        Command::About
+        | Command::IncreaseZoom
+        | Command::DecreaseZoom
+        | Command::SimplifiedOutput
+        | Command::TraditionalOutput => None,
         Command::ShortWindow => Some(SHORT_POPUP_WIDTH),
         Command::LongWindow => Some(LONG_POPUP_WIDTH),
     }

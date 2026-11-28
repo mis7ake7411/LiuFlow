@@ -15,7 +15,7 @@ use windows_sys::Win32::{
     },
 };
 
-use liuflow::core::engine::Mode;
+use liuflow::core::engine::{Mode, OutputScript};
 
 use super::runtime::WM_TRAY_CALLBACK;
 
@@ -27,6 +27,8 @@ const ID_SELECT_ENGLISH: u32 = 4004;
 const ID_TOGGLE_MIXED_INPUT: u32 = 4005;
 const ID_EXIT: u32 = 4006;
 const ID_TOGGLE_GAME_MODE: u32 = 4007;
+const ID_SELECT_SIMPLIFIED_OUTPUT: u32 = 4008;
+const ID_SELECT_TRADITIONAL_OUTPUT: u32 = 4009;
 const TASKBAR_CREATED: &[u16] = &[
     84, 97, 115, 107, 98, 97, 114, 67, 114, 101, 97, 116, 101, 100, 0,
 ];
@@ -38,6 +40,8 @@ pub(super) enum TrayCommand {
     ToggleGameMode,
     SelectChinese,
     SelectEnglish,
+    SelectSimplifiedOutput,
+    SelectTraditionalOutput,
     ToggleMixedInput,
     Exit,
 }
@@ -167,14 +171,23 @@ pub(super) fn taskbar_created_message() -> u32 {
     })
 }
 
-pub(super) fn tooltip(enabled: bool, mode: Mode, mixed_input: bool) -> String {
+pub(super) fn tooltip(
+    enabled: bool,
+    mode: Mode,
+    mixed_input: bool,
+    output_script: OutputScript,
+) -> String {
     let enabled = if enabled { "已啟用" } else { "已停用" };
     let mode = match mode {
         Mode::Chinese => "中文模式",
         Mode::English => "英文模式",
     };
     let mixed_input = if mixed_input { "開啟" } else { "關閉" };
-    format!("LiuFlow｜{enabled}｜{mode}｜混合輸入：{mixed_input}")
+    let output_script = match output_script {
+        OutputScript::Traditional => "繁體輸出",
+        OutputScript::Simplified => "簡體輸出",
+    };
+    format!("LiuFlow｜{enabled}｜{mode}｜混合輸入：{mixed_input}｜{output_script}")
 }
 
 pub(super) fn is_context_menu_notification(lparam: isize) -> bool {
@@ -190,13 +203,14 @@ pub(super) fn show_context_menu(
     mode: Mode,
     mixed_input: bool,
     game_mode: bool,
+    output_script: OutputScript,
 ) -> Option<TrayCommand> {
     let menu = unsafe { CreatePopupMenu() };
     if menu == 0 {
         return None;
     }
 
-    for entry in menu_entries(enabled, mode, mixed_input, game_mode) {
+    for entry in menu_entries(enabled, mode, mixed_input, game_mode, output_script) {
         let added = if entry.separator {
             unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, null()) }
         } else {
@@ -241,7 +255,13 @@ pub(super) fn show_context_menu(
     command_from_menu_id(selected as u32)
 }
 
-fn menu_entries(enabled: bool, mode: Mode, mixed_input: bool, game_mode: bool) -> [MenuEntry; 9] {
+fn menu_entries(
+    enabled: bool,
+    mode: Mode,
+    mixed_input: bool,
+    game_mode: bool,
+    output_script: OutputScript,
+) -> [MenuEntry; 11] {
     let toggle_label = if enabled {
         "停用 LiuFlow"
     } else {
@@ -253,6 +273,7 @@ fn menu_entries(enabled: bool, mode: Mode, mixed_input: bool, game_mode: bool) -
         "混合輸入：開啟"
     };
     let [chinese_mode, english_mode] = mode_menu_entries(mode);
+    let [traditional_output, simplified_output] = output_script_menu_entries(output_script);
     let game_mode_item = if enabled {
         MenuEntry::item("遊戲模式", ID_TOGGLE_GAME_MODE, game_mode)
     } else {
@@ -266,8 +287,25 @@ fn menu_entries(enabled: bool, mode: Mode, mixed_input: bool, game_mode: bool) -
         chinese_mode,
         english_mode,
         MenuEntry::item(mixed_input_label, ID_TOGGLE_MIXED_INPUT, false),
+        traditional_output,
+        simplified_output,
         MenuEntry::separator(),
         MenuEntry::item("退出", ID_EXIT, false),
+    ]
+}
+
+fn output_script_menu_entries(output_script: OutputScript) -> [MenuEntry; 2] {
+    [
+        MenuEntry::item(
+            "繁體輸出",
+            ID_SELECT_TRADITIONAL_OUTPUT,
+            output_script == OutputScript::Traditional,
+        ),
+        MenuEntry::item(
+            "簡體輸出",
+            ID_SELECT_SIMPLIFIED_OUTPUT,
+            output_script == OutputScript::Simplified,
+        ),
     ]
 }
 
@@ -285,6 +323,8 @@ pub(super) fn command_from_menu_id(id: u32) -> Option<TrayCommand> {
         ID_TOGGLE_GAME_MODE => Some(TrayCommand::ToggleGameMode),
         ID_SELECT_CHINESE => Some(TrayCommand::SelectChinese),
         ID_SELECT_ENGLISH => Some(TrayCommand::SelectEnglish),
+        ID_SELECT_SIMPLIFIED_OUTPUT => Some(TrayCommand::SelectSimplifiedOutput),
+        ID_SELECT_TRADITIONAL_OUTPUT => Some(TrayCommand::SelectTraditionalOutput),
         ID_TOGGLE_MIXED_INPUT => Some(TrayCommand::ToggleMixedInput),
         ID_EXIT => Some(TrayCommand::Exit),
         _ => None,

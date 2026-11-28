@@ -23,6 +23,14 @@ fn tray_menu_ids_map_to_distinct_tray_actions() {
         Some(TrayCommand::SelectEnglish)
     );
     assert_eq!(
+        command_from_menu_id(ID_SELECT_SIMPLIFIED_OUTPUT),
+        Some(TrayCommand::SelectSimplifiedOutput)
+    );
+    assert_eq!(
+        command_from_menu_id(ID_SELECT_TRADITIONAL_OUTPUT),
+        Some(TrayCommand::SelectTraditionalOutput)
+    );
+    assert_eq!(
         command_from_menu_id(ID_TOGGLE_MIXED_INPUT),
         Some(TrayCommand::ToggleMixedInput)
     );
@@ -68,7 +76,13 @@ fn game_mode_menu_item_reflects_lock_state_and_requires_enabled_input() {
         (true, true, true),
         (false, false, false),
     ] {
-        let entries = menu_entries(enabled, Mode::English, false, game_mode);
+        let entries = menu_entries(
+            enabled,
+            Mode::English,
+            false,
+            game_mode,
+            OutputScript::Traditional,
+        );
         let item = entries
             .iter()
             .find(|entry| entry.id == ID_TOGGLE_GAME_MODE)
@@ -85,14 +99,45 @@ fn game_mode_menu_item_reflects_lock_state_and_requires_enabled_input() {
 }
 
 #[test]
+fn output_script_menu_items_are_present_and_only_the_current_script_is_checked() {
+    for (script, traditional_checked, simplified_checked) in [
+        (OutputScript::Traditional, true, false),
+        (OutputScript::Simplified, false, true),
+    ] {
+        let entries = menu_entries(true, Mode::Chinese, false, false, script);
+        let traditional = entries
+            .iter()
+            .find(|entry| entry.id == ID_SELECT_TRADITIONAL_OUTPUT)
+            .expect("traditional output item should be present");
+        let simplified = entries
+            .iter()
+            .find(|entry| entry.id == ID_SELECT_SIMPLIFIED_OUTPUT)
+            .expect("simplified output item should be present");
+
+        assert_eq!(
+            (
+                traditional.label,
+                traditional.separator,
+                traditional.checked
+            ),
+            ("繁體輸出", false, traditional_checked)
+        );
+        assert_eq!(
+            (simplified.label, simplified.separator, simplified.checked),
+            ("簡體輸出", false, simplified_checked)
+        );
+    }
+}
+
+#[test]
 fn tooltip_includes_enabled_mode_and_mixed_input_state() {
     assert_eq!(
-        tooltip(true, Mode::Chinese, false),
-        "LiuFlow｜已啟用｜中文模式｜混合輸入：關閉"
+        tooltip(true, Mode::Chinese, false, OutputScript::Traditional),
+        "LiuFlow｜已啟用｜中文模式｜混合輸入：關閉｜繁體輸出"
     );
     assert_eq!(
-        tooltip(false, Mode::English, true),
-        "LiuFlow｜已停用｜英文模式｜混合輸入：開啟"
+        tooltip(false, Mode::English, true, OutputScript::Simplified),
+        "LiuFlow｜已停用｜英文模式｜混合輸入：開啟｜簡體輸出"
     );
 }
 

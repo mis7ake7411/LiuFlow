@@ -1,7 +1,7 @@
 use super::*;
 use liuflow::core::{
     dictionary::Dictionary,
-    engine::{Action, Key},
+    engine::{Action, Key, OutputScript},
 };
 
 fn test_runtime() -> Runtime {
@@ -110,13 +110,118 @@ fn app_command_message_ids_round_trip_without_accepting_unknown_ids() {
         (Command::LongWindow, 3),
         (Command::IncreaseZoom, 4),
         (Command::DecreaseZoom, 5),
+        (Command::SimplifiedOutput, 6),
+        (Command::TraditionalOutput, 7),
     ] {
         assert_eq!(command_message_id(command), id);
         assert_eq!(command_from_message_id(id), Some(command));
     }
-    for unknown_id in [0, 6, 7, 8] {
+    for unknown_id in [0, 8, 9] {
         assert_eq!(command_from_message_id(unknown_id), None);
     }
+}
+
+#[test]
+fn input_state_shows_current_script_and_fits_the_longest_combination() {
+    let mut runtime = test_runtime();
+
+    assert_eq!(
+        format_input_state(&runtime),
+        "模式：中文｜輸出：繁體｜混合：關｜切換：Shift"
+    );
+    assert_eq!(
+        output_script_status(runtime.engine.output_script()),
+        "輸出字形已切換為繁體。"
+    );
+    let _discarded_raw_code = runtime.engine.toggle_mode();
+    runtime.engine.set_mixed_input(true);
+    runtime.engine.set_output_script(OutputScript::Simplified);
+    runtime.mode_switch = ModeSwitchShortcut::CtrlSpace;
+    let longest_input_state = format_input_state(&runtime);
+    assert_eq!(
+        longest_input_state,
+        "模式：英文｜輸出：簡體｜混合：開｜切換：Ctrl+Space"
+    );
+    assert_eq!(longest_input_state.chars().count(), 30);
+    assert_eq!(
+        output_script_status(runtime.engine.output_script()),
+        "輸出字形已切換為簡體。"
+    );
+}
+
+#[test]
+fn changing_output_script_clears_stale_input_state_and_preserves_queued_text() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    let focus = FocusTarget::win32(1, 2, 3);
+    runtime.target = Some(focus);
+    runtime.focus_passthrough.block_after_passthrough(
+        super::super::input::focus::FocusObservation::Editable(focus),
+    );
+    assert!(runtime.game_mode_commands.begin_lock_suffix(
+        1,
+        Some(focus),
+        Key::Character('l'),
+        'L' as u16,
+    ));
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target: focus,
+                text: "already converted".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+
+    select_output_script_state(&mut runtime, OutputScript::Simplified);
+
+    assert_eq!(runtime.engine.output_script(), OutputScript::Simplified);
+    assert_eq!(runtime.status, "輸出字形已切換為簡體。");
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.target, None);
+    assert!(!runtime.game_mode_commands.is_lock_pending());
+    assert!(!runtime.focus_passthrough.must_pass_through(
+        super::super::input::focus::FocusObservation::Editable(focus)
+    ));
+    let queued = runtime
+        .pending_commits
+        .pop_front()
+        .expect("script changes must preserve queued commits");
+    assert_eq!(queued.target, focus);
+    assert_eq!(queued.text, "already converted");
+    assert_eq!(runtime.engine.mode(), Mode::Chinese);
+    assert!(!runtime.game_mode);
+}
+
+#[test]
+fn selecting_the_current_output_script_preserves_composition_and_target() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    let focus = FocusTarget::win32(1, 2, 3);
+    runtime.target = Some(focus);
+    runtime.focus_passthrough.block_after_passthrough(
+        super::super::input::focus::FocusObservation::Editable(focus),
+    );
+    assert!(runtime.game_mode_commands.begin_lock_suffix(
+        1,
+        Some(focus),
+        Key::Character('l'),
+        'L' as u16,
+    ));
+
+    select_output_script_state(&mut runtime, OutputScript::Traditional);
+
+    assert_eq!(runtime.engine.output_script(), OutputScript::Traditional);
+    assert_eq!(runtime.engine.code(), Some("a"));
+    assert_eq!(runtime.target, Some(focus));
+    assert!(runtime.game_mode_commands.is_lock_pending());
+    assert!(runtime.focus_passthrough.must_pass_through(
+        super::super::input::focus::FocusObservation::Editable(focus)
+    ));
 }
 
 #[test]

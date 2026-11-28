@@ -19,7 +19,7 @@ use windows_sys::Win32::{
 
 use liuflow::core::{
     dictionary::Dictionary,
-    engine::{Command, Engine, Mode},
+    engine::{Command, Engine, Mode, OutputScript},
 };
 
 use super::{
@@ -51,6 +51,8 @@ const COMMAND_ID_SHORT_WINDOW: usize = 2;
 const COMMAND_ID_LONG_WINDOW: usize = 3;
 const COMMAND_ID_INCREASE_ZOOM: usize = 4;
 const COMMAND_ID_DECREASE_ZOOM: usize = 5;
+const COMMAND_ID_SIMPLIFIED_OUTPUT: usize = 6;
+const COMMAND_ID_TRADITIONAL_OUTPUT: usize = 7;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ModeSwitchShortcut {
@@ -98,6 +100,8 @@ pub(super) fn command_message_id(command: Command) -> WPARAM {
         Command::LongWindow => COMMAND_ID_LONG_WINDOW,
         Command::IncreaseZoom => COMMAND_ID_INCREASE_ZOOM,
         Command::DecreaseZoom => COMMAND_ID_DECREASE_ZOOM,
+        Command::SimplifiedOutput => COMMAND_ID_SIMPLIFIED_OUTPUT,
+        Command::TraditionalOutput => COMMAND_ID_TRADITIONAL_OUTPUT,
     }
 }
 
@@ -108,6 +112,8 @@ fn command_from_message_id(message_id: WPARAM) -> Option<Command> {
         COMMAND_ID_LONG_WINDOW => Some(Command::LongWindow),
         COMMAND_ID_INCREASE_ZOOM => Some(Command::IncreaseZoom),
         COMMAND_ID_DECREASE_ZOOM => Some(Command::DecreaseZoom),
+        COMMAND_ID_SIMPLIFIED_OUTPUT => Some(Command::SimplifiedOutput),
+        COMMAND_ID_TRADITIONAL_OUTPUT => Some(Command::TraditionalOutput),
         _ => None,
     }
 }
@@ -399,6 +405,7 @@ pub(super) fn refresh_window() {
             runtime.engine.enabled(),
             runtime.engine.mode(),
             runtime.engine.mixed_input(),
+            runtime.engine.output_script(),
         );
         match runtime.tray.update_tooltip(&tooltip) {
             Ok(true) => runtime.tray_status = None,
@@ -408,19 +415,7 @@ pub(super) fn refresh_window() {
                     Some(format!("系統匣圖示更新失敗（Windows 錯誤碼 {error}）。"));
             }
         }
-        let mode = match runtime.engine.mode() {
-            Mode::Chinese => "中文",
-            Mode::English => "英文",
-        };
-        let mixed_input = if runtime.engine.mixed_input() {
-            "開啟"
-        } else {
-            "關閉"
-        };
-        let input_state = format!(
-            "模式：{mode}；混合輸入：{mixed_input}；切換鍵：{}",
-            runtime.mode_switch.label()
-        );
+        let input_state = format_input_state(runtime);
         let status = format_window_status(
             &runtime.status,
             &input_state,
@@ -470,6 +465,26 @@ fn format_window_status(
     }
 }
 
+fn format_input_state(runtime: &Runtime) -> String {
+    let mode = match runtime.engine.mode() {
+        Mode::Chinese => "中文",
+        Mode::English => "英文",
+    };
+    let output_script = match runtime.engine.output_script() {
+        OutputScript::Traditional => "繁體",
+        OutputScript::Simplified => "簡體",
+    };
+    let mixed_input = if runtime.engine.mixed_input() {
+        "開"
+    } else {
+        "關"
+    };
+    format!(
+        "模式：{mode}｜輸出：{output_script}｜混合：{mixed_input}｜切換：{}",
+        runtime.mode_switch.label()
+    )
+}
+
 fn add_tray_icon() {
     update_tray_icon(false);
 }
@@ -488,6 +503,7 @@ fn update_tray_icon(readding: bool) {
             runtime.engine.enabled(),
             runtime.engine.mode(),
             runtime.engine.mixed_input(),
+            runtime.engine.output_script(),
         );
         let result = if readding {
             runtime.tray.readd(&tooltip)
@@ -583,10 +599,17 @@ unsafe extern "system" fn window_proc(
         }
         WM_TRAY_CALLBACK => {
             if tray::is_context_menu_notification(lparam) {
-                if let Some((enabled, mode, mixed_input, game_mode)) = tray_menu_state() {
-                    if let Some(command) =
-                        tray::show_context_menu(window, enabled, mode, mixed_input, game_mode)
-                    {
+                if let Some((enabled, mode, mixed_input, game_mode, output_script)) =
+                    tray_menu_state()
+                {
+                    if let Some(command) = tray::show_context_menu(
+                        window,
+                        enabled,
+                        mode,
+                        mixed_input,
+                        game_mode,
+                        output_script,
+                    ) {
                         dispatch_tray_command(command, window);
                     }
                 }
@@ -686,6 +709,9 @@ fn execute_command(command: Command) {
                     runtime.status = "候選視窗字型建立失敗，縮放維持原設定。".to_owned();
                 }
             }
+            Command::SimplifiedOutput | Command::TraditionalOutput => {
+                runtime.status = output_script_status(runtime.engine.output_script()).to_owned();
+            }
         }
     });
     refresh_window();
@@ -696,7 +722,7 @@ fn execute_command(command: Command) {
     }
 }
 
-fn tray_menu_state() -> Option<(bool, Mode, bool, bool)> {
+fn tray_menu_state() -> Option<(bool, Mode, bool, bool, OutputScript)> {
     RUNTIME.with(|state| {
         state.borrow().as_ref().map(|runtime| {
             (
@@ -704,6 +730,7 @@ fn tray_menu_state() -> Option<(bool, Mode, bool, bool)> {
                 runtime.engine.mode(),
                 runtime.engine.mixed_input(),
                 runtime.game_mode,
+                runtime.engine.output_script(),
             )
         })
     })
@@ -719,10 +746,42 @@ fn dispatch_tray_command(command: TrayCommand, window: HWND) {
         TrayCommand::ToggleGameMode => toggle_game_mode(),
         TrayCommand::SelectChinese => select_input_mode(Mode::Chinese),
         TrayCommand::SelectEnglish => select_input_mode(Mode::English),
+        TrayCommand::SelectSimplifiedOutput => select_output_script(OutputScript::Simplified),
+        TrayCommand::SelectTraditionalOutput => select_output_script(OutputScript::Traditional),
         TrayCommand::ToggleMixedInput => toggle_mixed_input(),
         TrayCommand::Exit => unsafe {
             DestroyWindow(window);
         },
+    }
+}
+
+fn select_output_script(script: OutputScript) {
+    RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(runtime) = state.as_mut() else {
+            return;
+        };
+        select_output_script_state(runtime, script);
+    });
+    refresh_window();
+}
+
+fn select_output_script_state(runtime: &mut Runtime, script: OutputScript) {
+    if runtime.engine.output_script() == script {
+        return;
+    }
+
+    runtime.engine.set_output_script(script);
+    runtime.target = None;
+    runtime.focus_passthrough.reset();
+    runtime.game_mode_commands.reset();
+    runtime.status = output_script_status(script).to_owned();
+}
+
+fn output_script_status(script: OutputScript) -> &'static str {
+    match script {
+        OutputScript::Traditional => "輸出字形已切換為繁體。",
+        OutputScript::Simplified => "輸出字形已切換為簡體。",
     }
 }
 
