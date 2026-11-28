@@ -1,32 +1,25 @@
-const BUILT_IN_PROCESS_PATTERNS: [&str; 3] = ["mstsc.exe", "cyberpunk2077.exe", "vncviewer.exe"];
-const REMOTE_DESKTOP_TITLE_PATTERN: &str = "- chrome 遠端桌面";
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExclusionReason {
     Process,
-    RemoteDesktopTitle,
+    WindowTitle,
 }
 
 #[derive(Clone, Debug)]
 pub struct ExclusionRules {
     process_patterns: Vec<String>,
+    title_patterns: Vec<String>,
 }
 
 impl ExclusionRules {
-    pub fn new(user_patterns: &[String]) -> Self {
-        let mut process_patterns: Vec<String> = BUILT_IN_PROCESS_PATTERNS
-            .iter()
-            .map(|pattern| (*pattern).to_owned())
-            .collect();
-
-        for pattern in user_patterns {
-            let normalized = pattern.replace('"', "").trim().to_lowercase();
-            if !normalized.is_empty() && !process_patterns.contains(&normalized) {
-                process_patterns.push(normalized);
-            }
+    pub fn new(process_patterns: &[String], title_patterns: &[String]) -> Self {
+        Self {
+            process_patterns: normalize_patterns(process_patterns),
+            title_patterns: normalize_patterns(title_patterns),
         }
+    }
 
-        Self { process_patterns }
+    pub fn is_empty(&self) -> bool {
+        self.process_patterns.is_empty() && self.title_patterns.is_empty()
     }
 
     pub fn exclusion_reason(
@@ -43,13 +36,26 @@ impl ExclusionRules {
             return Some(ExclusionReason::Process);
         }
 
-        if window_title
-            .to_lowercase()
-            .contains(REMOTE_DESKTOP_TITLE_PATTERN)
+        let window_title = window_title.to_lowercase();
+        if self
+            .title_patterns
+            .iter()
+            .any(|pattern| window_title.contains(pattern))
         {
-            return Some(ExclusionReason::RemoteDesktopTitle);
+            return Some(ExclusionReason::WindowTitle);
         }
 
         None
     }
+}
+
+fn normalize_patterns(patterns: &[String]) -> Vec<String> {
+    let mut normalized_patterns = Vec::new();
+    for pattern in patterns {
+        let normalized = pattern.replace('"', "").trim().to_lowercase();
+        if !normalized.is_empty() && !normalized_patterns.contains(&normalized) {
+            normalized_patterns.push(normalized);
+        }
+    }
+    normalized_patterns
 }

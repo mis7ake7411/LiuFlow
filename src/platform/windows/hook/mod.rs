@@ -21,17 +21,18 @@ use liuflow::core::{
 use super::{
     input::ascii::printable_ascii,
     input::keyboard::{
-        CtrlSpaceAction, KeyModifiers, KeyboardEventOrigin, is_modifier_key, is_plain_ctrl_space,
-        key_modifiers, keyboard_event_origin, map_key, modifier_breaks_game_mode_command,
-        normalize_virtual_key, physical_modifier_snapshot, reconcile_modifier_state,
-        should_consume_swallowed_repeat,
+        CtrlSpaceAction, CtrlSpaceKeyTracker, KeyModifiers, KeyboardEventOrigin, ShiftTapTracker,
+        is_modifier_key, is_plain_ctrl_space, key_modifiers, keyboard_event_origin, map_key,
+        modifier_breaks_game_mode_command, normalize_virtual_key, physical_modifier_snapshot,
+        reconcile_modifier_state, should_consume_swallowed_repeat,
     },
     input::{
+        exclusions::{ExclusionDecision, current_exclusion_decision},
         focus::{
             FocusObservation, FocusTarget, current_focus_observation, current_focus_target,
             focus_observation_matches,
         },
-        game_mode::mode_switch_allowed,
+        game_mode::{GameModeCommandRecognizer, mode_switch_allowed},
     },
     runtime::{
         RUNTIME, WM_REFRESH, WM_RUN_COMMAND, WM_SET_GAME_MODE, WM_TYPING_SOUND, command_message_id,
@@ -138,6 +139,17 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             }
         });
     }
+    let exclusion_rules = RUNTIME.with(|state| {
+        state
+            .borrow()
+            .as_ref()
+            .map(|runtime| runtime.exclusion_rules.clone())
+    });
+    let Some(exclusion_rules) = exclusion_rules else {
+        return unsafe { CallNextHookEx(0, code, wparam, lparam) };
+    };
+    let exclusion_decision = current_exclusion_decision(&exclusion_rules);
+    let excluded = exclusion_decision != ExclusionDecision::Allowed;
     if is_up {
         RUNTIME.with(|state| {
             if let Some(runtime) = state.borrow_mut().as_mut() {
@@ -146,8 +158,9 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         });
     }
     let modifier_event = is_modifier_key(virtual_key).then_some(virtual_key as u16);
-    RUNTIME.with(|state| {
+    let exclusion_state_changed = RUNTIME.with(|state| {
         if let Some(runtime) = state.borrow_mut().as_mut() {
+            let changed = super::runtime::apply_exclusion_decision(runtime, exclusion_decision);
             let snapshot = physical_modifier_snapshot(modifier_event);
             reconcile_modifier_state(
                 &mut runtime.shift_taps,
@@ -156,11 +169,13 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 modifier_event,
             );
             if let Some(modifier) = modifier_event {
-                let shift_tap = runtime.shift_taps.update(
+                let shift_tap = update_modifier_event(
+                    &mut runtime.shift_taps,
+                    &mut runtime.modifier_keys_down,
                     modifier,
                     is_down,
                     event.time,
-                    &mut runtime.modifier_keys_down,
+                    excluded,
                 );
                 if modifier_breaks_game_mode_command(modifier) {
                     runtime.game_mode_commands.reset();
@@ -168,17 +183,61 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 if runtime.game_mode {
                     runtime.shift_taps.invalidate_pending();
                 }
-                if shift_tap
+                if !excluded
+                    && shift_tap
                     && mode_switch_allowed(runtime.engine.enabled(), runtime.game_mode)
                     && runtime.mode_switch.shift_enabled()
                 {
                     toggle_mode_from_shift(runtime);
                 }
+                return changed;
             }
+            return changed;
         }
+        false
     });
+    if exclusion_state_changed {
+        RUNTIME.with(|state| {
+            if let Some(runtime) = state.borrow().as_ref() {
+                unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+            }
+        });
+    }
     if modifier_event.is_some() {
         return unsafe { CallNextHookEx(0, code, wparam, lparam) };
+    }
+
+    if excluded {
+        let consumed = RUNTIME.with(|state| {
+            state.borrow_mut().as_mut().is_some_and(|runtime| {
+                excluded_key_event_consumed(
+                    &mut runtime.swallowed_keys,
+                    &mut runtime.command_key_repeat,
+                    &mut runtime.ctrl_space_keys,
+                    &mut runtime.game_mode_commands,
+                    vk,
+                    virtual_key as u16,
+                    is_down,
+                )
+            })
+        });
+        if !consumed && is_down && exclusion_decision == ExclusionDecision::Unavailable {
+            let foreground = unsafe { GetForegroundWindow() };
+            RUNTIME.with(|state| {
+                if let Some(runtime) = state.borrow_mut().as_mut() {
+                    remember_focus_passthrough(
+                        runtime,
+                        FocusObservation::Unavailable { foreground },
+                        event.time,
+                    );
+                }
+            });
+        }
+        return if consumed {
+            1
+        } else {
+            unsafe { CallNextHookEx(0, code, wparam, lparam) }
+        };
     }
 
     let game_mode_result = RUNTIME.with(|state| {
@@ -525,6 +584,50 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     } else {
         result
     }
+}
+
+fn update_modifier_event(
+    shift_taps: &mut ShiftTapTracker,
+    modifier_keys_down: &mut [bool; 256],
+    modifier: u16,
+    is_down: bool,
+    event_time: u32,
+    excluded: bool,
+) -> bool {
+    let shift_tap = shift_taps.update(modifier, is_down, event_time, modifier_keys_down);
+    if excluded {
+        shift_taps.invalidate_pending();
+    }
+    shift_tap && !excluded
+}
+
+fn excluded_key_event_consumed(
+    swallowed_keys: &mut [bool; 256],
+    command_key_repeat: &mut super::runtime::CommandKeyRepeatState,
+    ctrl_space_keys: &mut CtrlSpaceKeyTracker,
+    game_mode_commands: &mut GameModeCommandRecognizer,
+    vk: usize,
+    virtual_key: u16,
+    is_down: bool,
+) -> bool {
+    if vk >= swallowed_keys.len() {
+        return false;
+    }
+    if is_down {
+        let ctrl_space_consumed = vk == VK_SPACE as usize
+            && ctrl_space_keys.update(true, false, false) == CtrlSpaceAction::Consume;
+        return ctrl_space_consumed
+            || command_key_repeat.swallows_keydown(vk)
+            || swallowed_keys[vk];
+    }
+
+    game_mode_commands.release_key(virtual_key);
+    let ctrl_space_consumed = vk == VK_SPACE as usize
+        && ctrl_space_keys.update(false, false, false) == CtrlSpaceAction::Consume;
+    let command_repeat_consumed = command_key_repeat.release(vk);
+    let swallowed = swallowed_keys[vk];
+    swallowed_keys[vk] = false;
+    ctrl_space_consumed || command_repeat_consumed || swallowed
 }
 
 fn observe_typing_sound_event(

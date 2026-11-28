@@ -250,6 +250,174 @@ fn consumed_ctrl_space_release_clears_width_marker_but_keeps_swallow_state() {
 }
 
 #[test]
+fn excluded_key_events_preserve_only_previously_swallowed_pairs() {
+    let mut swallowed_keys = [false; 256];
+    let mut command_key_repeat = super::super::runtime::CommandKeyRepeatState::default();
+    let mut ctrl_space_keys = CtrlSpaceKeyTracker::default();
+    let mut game_mode_commands =
+        super::super::input::game_mode::GameModeCommandRecognizer::default();
+
+    assert!(!excluded_key_event_consumed(
+        &mut swallowed_keys,
+        &mut command_key_repeat,
+        &mut ctrl_space_keys,
+        &mut game_mode_commands,
+        b'A' as usize,
+        b'A' as u16,
+        true,
+    ));
+    assert!(!excluded_key_event_consumed(
+        &mut swallowed_keys,
+        &mut command_key_repeat,
+        &mut ctrl_space_keys,
+        &mut game_mode_commands,
+        b'A' as usize,
+        b'A' as u16,
+        false,
+    ));
+
+    swallowed_keys[b'B' as usize] = true;
+    assert!(excluded_key_event_consumed(
+        &mut swallowed_keys,
+        &mut command_key_repeat,
+        &mut ctrl_space_keys,
+        &mut game_mode_commands,
+        b'B' as usize,
+        b'B' as u16,
+        true,
+    ));
+    assert!(excluded_key_event_consumed(
+        &mut swallowed_keys,
+        &mut command_key_repeat,
+        &mut ctrl_space_keys,
+        &mut game_mode_commands,
+        b'B' as usize,
+        b'B' as u16,
+        false,
+    ));
+    assert!(!swallowed_keys[b'B' as usize]);
+
+    command_key_repeat.begin(b'C' as usize);
+    assert!(excluded_key_event_consumed(
+        &mut swallowed_keys,
+        &mut command_key_repeat,
+        &mut ctrl_space_keys,
+        &mut game_mode_commands,
+        b'C' as usize,
+        b'C' as u16,
+        true,
+    ));
+    assert!(excluded_key_event_consumed(
+        &mut swallowed_keys,
+        &mut command_key_repeat,
+        &mut ctrl_space_keys,
+        &mut game_mode_commands,
+        b'C' as usize,
+        b'C' as u16,
+        false,
+    ));
+
+    assert_eq!(
+        ctrl_space_keys.update(true, true, true),
+        CtrlSpaceAction::ToggleMode
+    );
+    assert!(excluded_key_event_consumed(
+        &mut swallowed_keys,
+        &mut command_key_repeat,
+        &mut ctrl_space_keys,
+        &mut game_mode_commands,
+        VK_SPACE as usize,
+        VK_SPACE,
+        true,
+    ));
+    assert!(excluded_key_event_consumed(
+        &mut swallowed_keys,
+        &mut command_key_repeat,
+        &mut ctrl_space_keys,
+        &mut game_mode_commands,
+        VK_SPACE as usize,
+        VK_SPACE,
+        false,
+    ));
+    assert!(!excluded_key_event_consumed(
+        &mut swallowed_keys,
+        &mut command_key_repeat,
+        &mut ctrl_space_keys,
+        &mut game_mode_commands,
+        VK_SPACE as usize,
+        VK_SPACE,
+        true,
+    ));
+    assert!(!excluded_key_event_consumed(
+        &mut swallowed_keys,
+        &mut command_key_repeat,
+        &mut ctrl_space_keys,
+        &mut game_mode_commands,
+        VK_SPACE as usize,
+        VK_SPACE,
+        false,
+    ));
+}
+
+#[test]
+fn excluded_shift_events_invalidate_taps_on_both_down_and_up_edges() {
+    const VK_LSHIFT: u16 = 0xA0;
+    let mut shift_taps = ShiftTapTracker::default();
+    let mut modifiers = [false; 256];
+
+    assert!(!update_modifier_event(
+        &mut shift_taps,
+        &mut modifiers,
+        VK_LSHIFT,
+        true,
+        100,
+        true,
+    ));
+    assert!(!update_modifier_event(
+        &mut shift_taps,
+        &mut modifiers,
+        VK_LSHIFT,
+        false,
+        110,
+        false,
+    ));
+
+    assert!(!update_modifier_event(
+        &mut shift_taps,
+        &mut modifiers,
+        VK_LSHIFT,
+        true,
+        200,
+        false,
+    ));
+    assert!(!update_modifier_event(
+        &mut shift_taps,
+        &mut modifiers,
+        VK_LSHIFT,
+        false,
+        210,
+        true,
+    ));
+
+    assert!(!update_modifier_event(
+        &mut shift_taps,
+        &mut modifiers,
+        VK_LSHIFT,
+        true,
+        300,
+        false,
+    ));
+    assert!(update_modifier_event(
+        &mut shift_taps,
+        &mut modifiers,
+        VK_LSHIFT,
+        false,
+        310,
+        false,
+    ));
+}
+
+#[test]
 fn focus_gate_requires_an_editable_target_and_rejects_composing_focus_changes() {
     let target = FocusTarget::win32(1, 2, 3);
     let changed = FocusTarget::win32(1, 4, 3);

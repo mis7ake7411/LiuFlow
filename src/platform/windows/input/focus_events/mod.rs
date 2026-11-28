@@ -5,8 +5,8 @@ use windows_sys::Win32::{
     UI::{
         Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
         WindowsAndMessaging::{
-            EVENT_OBJECT_FOCUS, GetForegroundWindow, IsChild, PostMessageW, WINEVENT_OUTOFCONTEXT,
-            WINEVENT_SKIPOWNPROCESS,
+            EVENT_OBJECT_FOCUS, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, IsChild,
+            PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
         },
     },
 };
@@ -15,33 +15,73 @@ use crate::platform::windows::runtime::WM_FOCUS_CHANGED;
 
 static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
 
-pub(in crate::platform::windows) type FocusEventHook = HWINEVENTHOOK;
+#[derive(Default)]
+pub(in crate::platform::windows) struct FocusEventHook {
+    object_focus: HWINEVENTHOOK,
+    system_foreground: HWINEVENTHOOK,
+}
 
 pub(in crate::platform::windows) fn install(main_window: HWND) -> Result<FocusEventHook, u32> {
+    install_with(
+        main_window,
+        |event_min, event_max| {
+            let hook = unsafe {
+                SetWinEventHook(
+                    event_min,
+                    event_max,
+                    0,
+                    Some(focus_event_callback),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            if hook == 0 {
+                Err(unsafe { GetLastError() })
+            } else {
+                Ok(hook)
+            }
+        },
+        |hook| unsafe { UnhookWinEvent(hook) != 0 },
+    )
+}
+
+fn install_with(
+    main_window: HWND,
+    mut install_hook: impl FnMut(u32, u32) -> Result<HWINEVENTHOOK, u32>,
+    mut unhook: impl FnMut(HWINEVENTHOOK) -> bool,
+) -> Result<FocusEventHook, u32> {
     MAIN_WINDOW.store(main_window, Ordering::Release);
-    let hook = unsafe {
-        SetWinEventHook(
-            EVENT_OBJECT_FOCUS,
-            EVENT_OBJECT_FOCUS,
-            0,
-            Some(focus_event_callback),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
+    let object_focus = match install_hook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS) {
+        Ok(hook) => hook,
+        Err(error) => {
+            MAIN_WINDOW.store(0, Ordering::Release);
+            return Err(error);
+        }
     };
-    if hook == 0 {
-        MAIN_WINDOW.store(0, Ordering::Release);
-        Err(unsafe { GetLastError() })
-    } else {
-        Ok(hook)
-    }
+    let system_foreground = match install_hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND) {
+        Ok(hook) => hook,
+        Err(error) => {
+            let _ = unhook(object_focus);
+            MAIN_WINDOW.store(0, Ordering::Release);
+            return Err(error);
+        }
+    };
+    Ok(FocusEventHook {
+        object_focus,
+        system_foreground,
+    })
 }
 
 pub(in crate::platform::windows) fn uninstall(hook: FocusEventHook) -> bool {
-    let unhooked = hook != 0 && unsafe { UnhookWinEvent(hook) != 0 };
+    uninstall_with(hook, |hook| unsafe { UnhookWinEvent(hook) != 0 })
+}
+
+fn uninstall_with(hook: FocusEventHook, mut unhook: impl FnMut(HWINEVENTHOOK) -> bool) -> bool {
+    let object_unhooked = hook.object_focus != 0 && unhook(hook.object_focus);
+    let foreground_unhooked = hook.system_foreground != 0 && unhook(hook.system_foreground);
     MAIN_WINDOW.store(0, Ordering::Release);
-    unhooked
+    object_unhooked && foreground_unhooked
 }
 
 unsafe extern "system" fn focus_event_callback(

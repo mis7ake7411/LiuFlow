@@ -22,6 +22,7 @@ fn missing_optional_fields_use_the_documented_defaults() {
     assert!(!settings.typing_sound_enabled);
     assert_eq!(settings.typing_sound_volume_percent, 30);
     assert!(settings.excluded_process_patterns.is_empty());
+    assert!(settings.excluded_window_title_patterns.is_empty());
 }
 
 #[test]
@@ -40,6 +41,7 @@ fn all_nondefault_values_round_trip_as_stable_pretty_json() {
         typing_sound_enabled: true,
         typing_sound_volume_percent: 70,
         excluded_process_patterns: vec![r#"  C:\測試\"我的程式"\client.exe  "#.to_owned()],
+        excluded_window_title_patterns: vec!["Support - Chrome 遠端桌面".to_owned()],
     };
 
     let json = settings
@@ -63,7 +65,8 @@ fn all_nondefault_values_round_trip_as_stable_pretty_json() {
             "  \"candidate_opacity_percent\": 30,\n",
             "  \"typing_sound_enabled\": true,\n",
             "  \"typing_sound_volume_percent\": 70,\n",
-            "  \"excluded_process_patterns\": [\"  C:\\\\測試\\\\\\\"我的程式\\\"\\\\client.exe  \"]\n",
+            "  \"excluded_process_patterns\": [\"  C:\\\\測試\\\\\\\"我的程式\\\"\\\\client.exe  \"],\n",
+            "  \"excluded_window_title_patterns\": [\"Support - Chrome 遠端桌面\"]\n",
             "}"
         )
     );
@@ -71,26 +74,34 @@ fn all_nondefault_values_round_trip_as_stable_pretty_json() {
 }
 
 #[test]
-fn excluded_process_patterns_require_an_array_of_strings() {
-    for json in [
-        r#"{"version":1,"excluded_process_patterns":null}"#,
-        r#"{"version":1,"excluded_process_patterns":{}}"#,
-        r#"{"version":1,"excluded_process_patterns":["app.exe",1]}"#,
+fn excluded_patterns_require_an_array_of_strings() {
+    for (field, value) in [
+        ("excluded_process_patterns", "null"),
+        ("excluded_process_patterns", "{}"),
+        ("excluded_process_patterns", "[\"app.exe\",1]"),
+        ("excluded_window_title_patterns", "null"),
+        ("excluded_window_title_patterns", "{}"),
+        ("excluded_window_title_patterns", "[\"title\",1]"),
     ] {
-        let error = Settings::from_json_str(json).unwrap_err();
-        assert_eq!(error.field(), "excluded_process_patterns", "input: {json}");
+        let json = format!(r#"{{"version":1,"{field}":{value}}}"#);
+        let error = Settings::from_json_str(&json).unwrap_err();
+        assert_eq!(error.field(), field, "input: {json}");
         assert!(!error.reason().is_empty(), "input: {json}");
     }
 }
 
 #[test]
-fn excluded_process_patterns_round_trip_without_normalizing_original_values() {
-    let json = r#"{"version":1,"excluded_process_patterns":["  \u6e2c\u8a66\\\"App\"\\client.exe  ","", "  "]}"#;
+fn excluded_patterns_round_trip_without_normalizing_original_values() {
+    let json = r#"{"version":1,"excluded_process_patterns":["  \u6e2c\u8a66\\\"App\"\\client.exe  ","", "  "],"excluded_window_title_patterns":["  \u652f\u63f4 \"My Window\"  ","", "  "]}"#;
     let settings = Settings::from_json_str(json).unwrap();
 
     assert_eq!(
         settings.excluded_process_patterns,
         [r#"  測試\"App"\client.exe  "#, "", "  "]
+    );
+    assert_eq!(
+        settings.excluded_window_title_patterns,
+        [r#"  支援 "My Window"  "#, "", "  "]
     );
     let serialized = settings.to_json_string().unwrap();
     assert_eq!(Settings::from_json_str(&serialized).unwrap(), settings);

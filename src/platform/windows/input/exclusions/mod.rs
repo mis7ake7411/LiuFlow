@@ -99,6 +99,10 @@ where
     I: FnMut() -> Option<ForegroundIdentity>,
     M: FnMut(ForegroundIdentity) -> Option<ForegroundMetadata>,
 {
+    if rules.is_empty() {
+        return ExclusionDecision::Allowed;
+    }
+
     let Some(initial_identity) = identity() else {
         return ExclusionDecision::Unavailable;
     };
@@ -126,6 +130,10 @@ where
 pub(in crate::platform::windows) fn current_exclusion_decision(
     rules: &ExclusionRules,
 ) -> ExclusionDecision {
+    if rules.is_empty() {
+        return ExclusionDecision::Allowed;
+    }
+
     classify_foreground(
         rules,
         unsafe { GetCurrentProcessId() },

@@ -88,11 +88,12 @@ fn rejects_invalid_utf16_and_a_full_buffer_instead_of_classifying_truncated_text
 
 #[test]
 fn classifies_process_and_remote_desktop_title_exclusions_after_metadata_read() {
-    let rules = ExclusionRules::new(&["custom-app.exe".to_owned()]);
+    let process_rules = ExclusionRules::new(&["custom-app.exe".to_owned()], &[]);
+    let title_rules = ExclusionRules::new(&[], &["- chrome 遠端桌面".to_owned()]);
     let current = identity(1, 2, 3);
 
     let process = classify_foreground(
-        &rules,
+        &process_rules,
         99,
         || Some(current),
         |_| {
@@ -103,7 +104,7 @@ fn classifies_process_and_remote_desktop_title_exclusions_after_metadata_read() 
         },
     );
     let remote_desktop_title = classify_foreground(
-        &rules,
+        &title_rules,
         99,
         || Some(current),
         |_| {
@@ -120,13 +121,13 @@ fn classifies_process_and_remote_desktop_title_exclusions_after_metadata_read() 
     );
     assert_eq!(
         remote_desktop_title,
-        ExclusionDecision::Excluded(ExclusionReason::RemoteDesktopTitle)
+        ExclusionDecision::Excluded(ExclusionReason::WindowTitle)
     );
 }
 
 #[test]
 fn allows_non_excluded_metadata_and_marks_query_failures_unavailable() {
-    let rules = ExclusionRules::new(&[]);
+    let rules = ExclusionRules::new(&["unmatched-process-pattern.exe".to_owned()], &[]);
     let current = identity(1, 2, 3);
 
     let allowed = classify_foreground(
@@ -148,7 +149,7 @@ fn allows_non_excluded_metadata_and_marks_query_failures_unavailable() {
 
 #[test]
 fn treats_changed_foreground_identity_as_unavailable_even_if_old_metadata_would_exclude() {
-    let rules = ExclusionRules::new(&["custom-app.exe".to_owned()]);
+    let rules = ExclusionRules::new(&["custom-app.exe".to_owned()], &[]);
     let original = identity(1, 2, 3);
     let changed = identity(4, 5, 6);
     let identities = [Some(original), Some(changed)];
@@ -174,7 +175,7 @@ fn treats_changed_foreground_identity_as_unavailable_even_if_old_metadata_would_
 
 #[test]
 fn unavailable_or_self_foreground_never_calls_the_metadata_getter() {
-    let rules = ExclusionRules::new(&[]);
+    let rules = ExclusionRules::new(&["unmatched-process-pattern.exe".to_owned()], &[]);
     let metadata_reads = Cell::new(0);
     let self_identity = identity(1, 2, 42);
     let unavailable = classify_foreground(
@@ -219,4 +220,17 @@ fn unavailable_or_self_foreground_never_calls_the_metadata_getter() {
     assert_eq!(missing_thread, ExclusionDecision::Unavailable);
     assert_eq!(missing_process, ExclusionDecision::Unavailable);
     assert_eq!(metadata_reads.get(), 0);
+}
+
+#[test]
+fn empty_rules_allow_without_querying_foreground_or_metadata() {
+    let rules = ExclusionRules::new(&[], &[]);
+    let decision = classify_foreground(
+        &rules,
+        99,
+        || panic!("empty rules must not query foreground identity"),
+        |_| panic!("empty rules must not query process path or title"),
+    );
+
+    assert_eq!(decision, ExclusionDecision::Allowed);
 }

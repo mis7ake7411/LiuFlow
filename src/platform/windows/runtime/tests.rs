@@ -27,6 +27,9 @@ fn test_runtime() -> Runtime {
         typing_sound_enabled: false,
         typing_sound_volume_percent: 30,
         excluded_process_patterns: Vec::new(),
+        excluded_window_title_patterns: Vec::new(),
+        exclusion_rules: liuflow::core::exclusions::ExclusionRules::new(&[], &[]),
+        last_exclusion_decision: None,
         typing_sound_queue: super::super::typing_sound::KeySoundQueue::default(),
         typing_sound_warning: None,
         character_width: CharacterWidth::Half,
@@ -53,7 +56,7 @@ fn test_runtime() -> Runtime {
         candidate_zoom_steps: candidate::DEFAULT_ZOOM_STEPS,
         candidate_zoom_preference_steps: candidate::DEFAULT_ZOOM_STEPS,
         candidate_zoom_font: 0,
-        focus_event_hook: 0,
+        focus_event_hook: FocusEventHook::default(),
         modifier_keys_down: [false; 256],
         shift_taps: ShiftTapTracker::default(),
         ctrl_space_keys: CtrlSpaceKeyTracker::default(),
@@ -381,7 +384,7 @@ fn startup_settings_apply_preferences_without_enabling_or_restoring_session_stat
     let executable = directory.path().join("liuflow.exe");
     fs::write(
         directory.path().join("liuflow.json"),
-        r#"{"version":1,"startup_mode":"english","output_script":"simplified","mixed_input":true,"mode_switch":"ctrl_space","candidate_width":500,"candidate_zoom_steps":12,"show_short_code":false,"show_pronunciation":true,"allow_width_switch":false,"candidate_opacity_percent":30,"typing_sound_enabled":true,"typing_sound_volume_percent":70,"excluded_process_patterns":["  C:\\測試\\\"我的程式\"\\client.exe  "]}"#,
+        r#"{"version":1,"startup_mode":"english","output_script":"simplified","mixed_input":true,"mode_switch":"ctrl_space","candidate_width":500,"candidate_zoom_steps":12,"show_short_code":false,"show_pronunciation":true,"allow_width_switch":false,"candidate_opacity_percent":30,"typing_sound_enabled":true,"typing_sound_volume_percent":70,"excluded_process_patterns":["  C:\\Apps\\client.exe  "],"excluded_window_title_patterns":["  remote desktop  "]}"#,
     )
     .unwrap();
     let loaded = super::super::settings_files::load(&executable);
@@ -404,8 +407,13 @@ fn startup_settings_apply_preferences_without_enabling_or_restoring_session_stat
     assert_eq!(runtime.typing_sound_volume_percent, 70);
     assert_eq!(
         runtime.excluded_process_patterns,
-        [r#"  C:\測試\"我的程式"\client.exe  "#]
+        [r#"  C:\Apps\client.exe  "#]
     );
+    assert_eq!(
+        runtime.excluded_window_title_patterns,
+        ["  remote desktop  "]
+    );
+    assert!(!runtime.exclusion_rules.is_empty());
     assert!(!runtime.typing_sound_queue.take_requested());
     assert_eq!(runtime.mode_switch, ModeSwitchShortcut::CtrlSpace);
     assert_eq!(runtime.candidate_width, 500);
@@ -422,6 +430,18 @@ fn startup_settings_apply_preferences_without_enabling_or_restoring_session_stat
     assert_eq!(runtime.engine.code(), None);
     assert_eq!(runtime.pending_commits.pop_front(), None);
     assert!(!runtime.game_mode);
+}
+
+#[test]
+fn startup_without_exclusion_patterns_keeps_the_compiled_rules_empty() {
+    let mut runtime = test_runtime();
+    let settings = Settings::default();
+
+    apply_startup_settings(&mut runtime, &settings);
+
+    assert!(runtime.excluded_process_patterns.is_empty());
+    assert!(runtime.excluded_window_title_patterns.is_empty());
+    assert!(runtime.exclusion_rules.is_empty());
 }
 
 #[test]
@@ -676,6 +696,7 @@ fn changed_preferences_save_and_reload_without_persisting_current_input_mode() {
     runtime.typing_sound_enabled = true;
     runtime.typing_sound_volume_percent = 70;
     runtime.excluded_process_patterns = vec![r#"  C:\測試\"我的程式"\client.exe  "#.to_owned()];
+    runtime.excluded_window_title_patterns = vec!["  remote desktop  ".to_owned()];
     persist_preferences(&mut runtime);
 
     let reloaded = super::super::settings_files::load(&executable);
@@ -695,6 +716,7 @@ fn changed_preferences_save_and_reload_without_persisting_current_input_mode() {
             typing_sound_enabled: true,
             typing_sound_volume_percent: 70,
             excluded_process_patterns: vec![r#"  C:\測試\"我的程式"\client.exe  "#.to_owned()],
+            excluded_window_title_patterns: vec!["  remote desktop  ".to_owned()],
         }
     );
     assert_eq!(runtime.engine.mode(), Mode::Chinese);
@@ -1476,4 +1498,225 @@ fn focus_event_recovery_checks_current_foreground_and_preserves_input_state() {
     assert!(!runtime.focus_passthrough.must_pass_through(
         super::super::input::focus::FocusObservation::Editable(target)
     ));
+}
+
+#[test]
+fn exclusion_cancels_composition_and_pending_text_without_changing_preferences() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    runtime.engine.set_mixed_input(true);
+    runtime.engine.set_output_script(OutputScript::Simplified);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    runtime.game_mode = true;
+    runtime.character_width = CharacterWidth::Full;
+    runtime.excluded_process_patterns = vec!["blocked-app.exe".to_owned()];
+    runtime.excluded_window_title_patterns = vec!["remote desktop".to_owned()];
+    runtime.exclusion_rules = liuflow::core::exclusions::ExclusionRules::new(
+        &runtime.excluded_process_patterns,
+        &runtime.excluded_window_title_patterns,
+    );
+    let target = FocusTarget::win32(1, 2, 3);
+    runtime.target = Some(target);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target,
+                text: "queued text".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+    runtime.pending_commit_warning = Some("prior warning".to_owned());
+    assert!(runtime.game_mode_commands.begin_lock_suffix(
+        1,
+        Some(target),
+        Key::Character('l'),
+        b'L' as u16,
+    ));
+    let shift = 0xA0;
+    runtime
+        .shift_taps
+        .update(shift, true, 100, &mut runtime.modifier_keys_down);
+    assert_eq!(
+        runtime.ctrl_space_keys.update(true, true, true),
+        super::super::input::keyboard::CtrlSpaceAction::ToggleMode
+    );
+
+    assert!(apply_exclusion_decision(
+        &mut runtime,
+        super::super::input::exclusions::ExclusionDecision::Excluded(
+            liuflow::core::exclusions::ExclusionReason::Process
+        ),
+    ));
+
+    assert!(runtime.engine.enabled());
+    assert_eq!(runtime.engine.mode(), Mode::Chinese);
+    assert_eq!(runtime.engine.output_script(), OutputScript::Simplified);
+    assert!(runtime.engine.mixed_input());
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.target, None);
+    assert_eq!(runtime.pending_commits.pop_front(), None);
+    assert_eq!(runtime.pending_commit_warning, None);
+    assert!(!runtime.game_mode_commands.is_lock_pending());
+    assert!(runtime.game_mode);
+    assert_eq!(runtime.character_width, CharacterWidth::Full);
+    assert!(
+        !runtime
+            .shift_taps
+            .update(shift, false, 110, &mut runtime.modifier_keys_down,)
+    );
+    assert_eq!(
+        runtime.ctrl_space_keys.update(false, false, false),
+        super::super::input::keyboard::CtrlSpaceAction::Consume
+    );
+    assert_eq!(runtime.excluded_process_patterns, ["blocked-app.exe"]);
+    assert_eq!(runtime.excluded_window_title_patterns, ["remote desktop"]);
+
+    runtime.status = "status changed elsewhere".to_owned();
+    assert!(!apply_exclusion_decision(
+        &mut runtime,
+        super::super::input::exclusions::ExclusionDecision::Excluded(
+            liuflow::core::exclusions::ExclusionReason::Process
+        ),
+    ));
+    assert_eq!(runtime.status, "status changed elsewhere");
+    assert!(apply_exclusion_decision(
+        &mut runtime,
+        super::super::input::exclusions::ExclusionDecision::Allowed,
+    ));
+    assert_eq!(
+        runtime.status,
+        "排除檢查已通過；若仍無法輸入，請重新點選文字欄位。"
+    );
+
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    runtime.target = Some(target);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target,
+                text: "uncertain foreground".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+    assert!(apply_exclusion_decision(
+        &mut runtime,
+        super::super::input::exclusions::ExclusionDecision::Unavailable,
+    ));
+    assert!(runtime.engine.enabled());
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.target, None);
+    assert_eq!(runtime.pending_commits.pop_front(), None);
+}
+
+#[test]
+fn unavailable_passthrough_survives_allowed_key_until_newer_focus_event() {
+    let mut runtime = test_runtime();
+    let target = FocusTarget::win32(1, 2, 3);
+    runtime.focus_passthrough.block_after_passthrough(
+        super::super::input::focus::FocusObservation::Unavailable { foreground: 1 },
+        10,
+    );
+
+    assert!(apply_exclusion_decision(
+        &mut runtime,
+        super::super::input::exclusions::ExclusionDecision::Unavailable,
+    ));
+    assert!(apply_exclusion_decision(
+        &mut runtime,
+        super::super::input::exclusions::ExclusionDecision::Allowed,
+    ));
+    assert!(runtime.focus_passthrough.must_pass_through(
+        super::super::input::focus::FocusObservation::Editable(target)
+    ));
+    assert!(handle_focus_changed(
+        &mut runtime,
+        1,
+        1,
+        11,
+        super::super::input::exclusions::ExclusionDecision::Allowed,
+    ));
+    assert!(!runtime.focus_passthrough.must_pass_through(
+        super::super::input::focus::FocusObservation::Editable(target)
+    ));
+}
+
+#[test]
+fn stale_focus_event_cannot_cancel_current_composition() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+
+    assert!(!handle_focus_changed(
+        &mut runtime,
+        2,
+        1,
+        12,
+        super::super::input::exclusions::ExclusionDecision::Excluded(
+            liuflow::core::exclusions::ExclusionReason::Process
+        ),
+    ));
+    assert_eq!(runtime.engine.code(), Some("a"));
+}
+
+#[test]
+fn current_foreground_excluded_focus_event_cancels_composition_immediately() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    let mode_before = runtime.engine.mode();
+    let target = FocusTarget::win32(1, 2, 3);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    runtime.target = Some(target);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target,
+                text: "queued text".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+
+    assert!(handle_focus_changed(
+        &mut runtime,
+        1,
+        1,
+        12,
+        super::super::input::exclusions::ExclusionDecision::Excluded(
+            liuflow::core::exclusions::ExclusionReason::WindowTitle
+        ),
+    ));
+
+    assert!(runtime.engine.enabled());
+    assert_eq!(runtime.engine.mode(), mode_before);
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.target, None);
+    assert_eq!(runtime.pending_commits.pop_front(), None);
+}
+
+#[test]
+fn ime_lifecycle_resets_only_the_non_saved_exclusion_observation() {
+    let mut runtime = test_runtime();
+    runtime.excluded_process_patterns = vec!["blocked-app.exe".to_owned()];
+    runtime.excluded_window_title_patterns = vec!["remote desktop".to_owned()];
+    runtime.exclusion_rules = liuflow::core::exclusions::ExclusionRules::new(
+        &runtime.excluded_process_patterns,
+        &runtime.excluded_window_title_patterns,
+    );
+    runtime.last_exclusion_decision = Some(
+        super::super::input::exclusions::ExclusionDecision::Excluded(
+            liuflow::core::exclusions::ExclusionReason::WindowTitle,
+        ),
+    );
+
+    reset_exclusion_observation(&mut runtime);
+
+    assert_eq!(runtime.last_exclusion_decision, None);
+    assert_eq!(runtime.excluded_process_patterns, ["blocked-app.exe"]);
+    assert_eq!(runtime.excluded_window_title_patterns, ["remote desktop"]);
+    assert!(!runtime.exclusion_rules.is_empty());
 }

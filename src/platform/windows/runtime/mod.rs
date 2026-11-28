@@ -20,6 +20,7 @@ use windows_sys::Win32::{
 use liuflow::core::{
     dictionary::Dictionary,
     engine::{Command, Engine, Mode, OutputScript},
+    exclusions::{ExclusionReason, ExclusionRules},
     settings::{ModeSwitchKey, Settings},
     width::CharacterWidth,
 };
@@ -31,6 +32,7 @@ use super::{
     dictionary_files::{self, CustomJsonLoad},
     hook,
     input::{
+        exclusions::{ExclusionDecision, current_exclusion_decision},
         focus::{FocusPassThroughGuard, FocusTarget, set_uia_ready},
         focus_events::{self, FocusEventHook},
         game_mode::GameModeCommandRecognizer,
@@ -173,6 +175,9 @@ pub(super) struct Runtime {
     pub(super) typing_sound_enabled: bool,
     pub(super) typing_sound_volume_percent: i32,
     pub(super) excluded_process_patterns: Vec<String>,
+    pub(super) excluded_window_title_patterns: Vec<String>,
+    pub(super) exclusion_rules: ExclusionRules,
+    pub(super) last_exclusion_decision: Option<super::input::exclusions::ExclusionDecision>,
     pub(super) typing_sound_queue: KeySoundQueue,
     pub(super) typing_sound_warning: Option<String>,
     pub(super) character_width: CharacterWidth,
@@ -439,6 +444,9 @@ pub fn run() {
             typing_sound_enabled: false,
             typing_sound_volume_percent: 30,
             excluded_process_patterns: Vec::new(),
+            excluded_window_title_patterns: Vec::new(),
+            exclusion_rules: ExclusionRules::new(&[], &[]),
+            last_exclusion_decision: None,
             typing_sound_queue: KeySoundQueue::default(),
             typing_sound_warning: None,
             character_width: CharacterWidth::Half,
@@ -465,7 +473,7 @@ pub fn run() {
             candidate_zoom_steps: candidate::DEFAULT_ZOOM_STEPS,
             candidate_zoom_preference_steps: candidate::DEFAULT_ZOOM_STEPS,
             candidate_zoom_font: 0,
-            focus_event_hook: 0,
+            focus_event_hook: FocusEventHook::default(),
             modifier_keys_down: [false; 256],
             shift_taps: ShiftTapTracker::default(),
             ctrl_space_keys: CtrlSpaceKeyTracker::default(),
@@ -806,6 +814,13 @@ fn apply_startup_settings(runtime: &mut Runtime, settings: &Settings) -> i32 {
     runtime
         .excluded_process_patterns
         .clone_from(&settings.excluded_process_patterns);
+    runtime
+        .excluded_window_title_patterns
+        .clone_from(&settings.excluded_window_title_patterns);
+    runtime.exclusion_rules = ExclusionRules::new(
+        &runtime.excluded_process_patterns,
+        &runtime.excluded_window_title_patterns,
+    );
     settings.candidate_zoom_steps
 }
 
@@ -827,6 +842,7 @@ fn capture_preferences(runtime: &Runtime) -> Settings {
         typing_sound_enabled: runtime.typing_sound_enabled,
         typing_sound_volume_percent: runtime.typing_sound_volume_percent,
         excluded_process_patterns: runtime.excluded_process_patterns.clone(),
+        excluded_window_title_patterns: runtime.excluded_window_title_patterns.clone(),
     }
 }
 
@@ -1034,19 +1050,33 @@ unsafe extern "system" fn window_proc(
         WM_FOCUS_CHANGED => {
             let source_foreground = lparam as HWND;
             let current_foreground = unsafe { GetForegroundWindow() };
-            let recovered = RUNTIME.with(|state| {
+            if source_foreground == 0 || source_foreground != current_foreground {
+                return 0;
+            }
+            let rules = RUNTIME.with(|state| {
+                state
+                    .borrow()
+                    .as_ref()
+                    .map(|runtime| runtime.exclusion_rules.clone())
+            });
+            let Some(rules) = rules else {
+                return 0;
+            };
+            let decision = current_exclusion_decision(&rules);
+            let changed = RUNTIME.with(|state| {
                 let mut state = state.borrow_mut();
                 let Some(runtime) = state.as_mut() else {
                     return false;
                 };
-                recover_focus_after_event(
+                handle_focus_changed(
                     runtime,
                     source_foreground,
                     current_foreground,
                     wparam as u32,
+                    decision,
                 )
             });
-            if recovered {
+            if changed {
                 refresh_window();
             }
             0
@@ -1096,6 +1126,26 @@ fn recover_focus_after_event(
 
     runtime.status = "焦點探測已恢復；下一個字元會重新檢查目前欄位。".to_owned();
     true
+}
+
+fn handle_focus_changed(
+    runtime: &mut Runtime,
+    source_foreground: HWND,
+    current_foreground: HWND,
+    event_time: u32,
+    decision: ExclusionDecision,
+) -> bool {
+    if source_foreground == 0 || source_foreground != current_foreground {
+        return false;
+    }
+    let changed = apply_exclusion_decision(runtime, decision);
+    match decision {
+        ExclusionDecision::Allowed => {
+            recover_focus_after_event(runtime, source_foreground, current_foreground, event_time)
+                || changed
+        }
+        ExclusionDecision::Excluded(_) | ExclusionDecision::Unavailable => changed,
+    }
 }
 
 fn execute_command(command: Command) {
@@ -1387,6 +1437,15 @@ fn select_input_mode_state(runtime: &mut Runtime, mode: Mode) {
 
 fn submit_pending() {
     let mut final_status = None;
+    let rules = RUNTIME.with(|state| {
+        state
+            .borrow()
+            .as_ref()
+            .map(|runtime| runtime.exclusion_rules.clone())
+    });
+    let Some(rules) = rules else {
+        return;
+    };
     loop {
         let pending = RUNTIME.with(|state| {
             state
@@ -1398,16 +1457,40 @@ fn submit_pending() {
             break;
         };
 
-        let result = super::send_text::send_text(pending.target, &pending.text);
-        final_status = Some(match result {
-            Ok(()) => "文字已送出。".to_owned(),
+        let result = super::send_text::send_text(pending.target, &pending.text, &rules);
+        match result {
+            Ok(()) => final_status = Some("文字已送出。".to_owned()),
             Err(super::send_text::SendError::Partial(count, expected)) => {
-                format!("送字結果不完整（{count}/{expected} 個輸入事件）；未自動重送。")
+                final_status = Some(format!(
+                    "送字結果不完整（{count}/{expected} 個輸入事件）；未自動重送。"
+                ));
             }
             Err(super::send_text::SendError::StaleTarget) => {
-                "送字前焦點已變更，已取消且未重送。".to_owned()
+                final_status = Some("送字前焦點已變更，已取消且未重送。".to_owned());
             }
-        });
+            Err(super::send_text::SendError::Excluded(reason)) => {
+                let decision = ExclusionDecision::Excluded(reason);
+                RUNTIME.with(|state| {
+                    if let Some(runtime) = state.borrow_mut().as_mut() {
+                        apply_exclusion_decision(runtime, decision);
+                        clear_pending_commits(runtime);
+                    }
+                });
+                final_status = Some(exclusion_status(decision));
+                break;
+            }
+            Err(super::send_text::SendError::ExclusionUnavailable) => {
+                let decision = ExclusionDecision::Unavailable;
+                RUNTIME.with(|state| {
+                    if let Some(runtime) = state.borrow_mut().as_mut() {
+                        apply_exclusion_decision(runtime, decision);
+                        clear_pending_commits(runtime);
+                    }
+                });
+                final_status = Some(exclusion_status(decision));
+                break;
+            }
+        }
     }
     if let Some(final_status) = final_status {
         RUNTIME.with(|state| {
@@ -1460,6 +1543,56 @@ pub(super) fn enqueue_commit(
 pub(super) fn clear_pending_commits(runtime: &mut Runtime) {
     runtime.pending_commits.clear();
     runtime.pending_commit_warning = None;
+}
+
+pub(super) fn apply_exclusion_decision(runtime: &mut Runtime, decision: ExclusionDecision) -> bool {
+    let previous = runtime.last_exclusion_decision;
+    let changed = previous != Some(decision);
+    let was_blocked = matches!(
+        previous,
+        Some(ExclusionDecision::Excluded(_) | ExclusionDecision::Unavailable)
+    );
+    runtime.last_exclusion_decision = Some(decision);
+    let mut status_changed = false;
+
+    match decision {
+        ExclusionDecision::Allowed => {
+            if changed && was_blocked {
+                runtime.status = "排除檢查已通過；若仍無法輸入，請重新點選文字欄位。".to_owned();
+                status_changed = true;
+            }
+        }
+        ExclusionDecision::Excluded(_) | ExclusionDecision::Unavailable => {
+            let enabled = runtime.engine.enabled();
+            runtime.engine.set_enabled(enabled);
+            runtime.target = None;
+            clear_pending_commits(runtime);
+            runtime.game_mode_commands.reset();
+            runtime.shift_taps.invalidate_pending();
+            if changed {
+                runtime.status = exclusion_status(decision);
+                status_changed = true;
+            }
+        }
+    }
+    status_changed
+}
+
+fn reset_exclusion_observation(runtime: &mut Runtime) {
+    runtime.last_exclusion_decision = None;
+}
+
+fn exclusion_status(decision: ExclusionDecision) -> String {
+    match decision {
+        ExclusionDecision::Allowed => String::new(),
+        ExclusionDecision::Excluded(ExclusionReason::Process) => {
+            "目前前景程式符合排除設定；組字已取消。".to_owned()
+        }
+        ExclusionDecision::Excluded(ExclusionReason::WindowTitle) => {
+            "目前前景視窗標題符合排除設定；組字已取消。".to_owned()
+        }
+        ExclusionDecision::Unavailable => "無法確認目前前景程式；組字已取消。".to_owned(),
+    }
 }
 
 fn clear_shortcut_change_state(
@@ -1535,6 +1668,7 @@ fn toggle_enabled() {
 
         if runtime.engine.enabled() {
             reset_game_mode(runtime);
+            reset_exclusion_observation(runtime);
             runtime.engine.set_enabled(false);
             stop_typing_sound_for_ime_disable(runtime, typing_sound::stop);
             runtime.target = None;
@@ -1551,6 +1685,7 @@ fn toggle_enabled() {
                 Ok(hook) => {
                     runtime.hook = hook;
                     runtime.modifier_keys_down = current_modifier_keys();
+                    reset_exclusion_observation(runtime);
                     runtime.engine.set_enabled(true);
                     runtime.target = None;
                     runtime.focus_passthrough.reset();
