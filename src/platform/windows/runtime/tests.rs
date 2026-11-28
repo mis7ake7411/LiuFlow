@@ -15,6 +15,8 @@ fn test_runtime() -> Runtime {
         engine: Engine::new(dictionary),
         executable_path: PathBuf::new(),
         dictionary_path: PathBuf::new(),
+        startup_mode: Mode::Chinese,
+        display_options: candidate::DisplayOptions::default(),
         game_mode: false,
         game_mode_commands: GameModeCommandRecognizer::default(),
         main_window: 0,
@@ -317,6 +319,79 @@ fn app_command_message_ids_round_trip_without_accepting_unknown_ids() {
     for unknown_id in [0, 9] {
         assert_eq!(command_from_message_id(unknown_id), None);
     }
+}
+
+#[test]
+fn startup_mode_preference_toggles_without_changing_current_input_or_queued_text() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    let focus = FocusTarget::win32(1, 2, 3);
+    runtime.target = Some(focus);
+    let queued = PendingCommit {
+        target: focus,
+        text: "已排隊文字".to_owned(),
+    };
+    runtime
+        .pending_commits
+        .enqueue(queued, || Ok(()))
+        .expect("test commit should be queued");
+
+    assert_eq!(runtime.startup_mode, Mode::Chinese);
+    toggle_startup_mode_state(&mut runtime);
+
+    assert_eq!(runtime.startup_mode, Mode::English);
+    assert!(runtime.engine.enabled());
+    assert_eq!(runtime.engine.mode(), Mode::Chinese);
+    assert_eq!(runtime.engine.code(), Some("a"));
+    assert_eq!(runtime.target, Some(focus));
+    assert_eq!(
+        runtime.pending_commits.pop_front(),
+        Some(PendingCommit {
+            target: focus,
+            text: "已排隊文字".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn candidate_hint_preferences_toggle_without_clearing_composition_or_queue() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    let focus = FocusTarget::win32(4, 5, 6);
+    runtime.target = Some(focus);
+    let queued = PendingCommit {
+        target: focus,
+        text: "保留佇列".to_owned(),
+    };
+    runtime
+        .pending_commits
+        .enqueue(queued, || Ok(()))
+        .expect("test commit should be queued");
+
+    toggle_short_code_state(&mut runtime);
+    toggle_pronunciation_state(&mut runtime);
+
+    assert_eq!(
+        runtime.display_options,
+        candidate::DisplayOptions {
+            show_short_code: false,
+            show_pronunciation: true,
+        }
+    );
+    assert!(runtime.engine.enabled());
+    assert_eq!(runtime.engine.mode(), Mode::Chinese);
+    assert_eq!(runtime.engine.code(), Some("a"));
+    assert_eq!(runtime.target, Some(focus));
+    assert_eq!(runtime.hook, 0);
+    assert_eq!(
+        runtime.pending_commits.pop_front(),
+        Some(PendingCommit {
+            target: focus,
+            text: "保留佇列".to_owned(),
+        })
+    );
 }
 
 #[test]

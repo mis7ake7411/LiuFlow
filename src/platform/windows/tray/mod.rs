@@ -30,6 +30,9 @@ const ID_TOGGLE_GAME_MODE: u32 = 4007;
 const ID_SELECT_SIMPLIFIED_OUTPUT: u32 = 4008;
 const ID_SELECT_TRADITIONAL_OUTPUT: u32 = 4009;
 const ID_OPEN_CUSTOM_DICTIONARY: u32 = 4010;
+const ID_TOGGLE_STARTUP_MODE: u32 = 4011;
+const ID_TOGGLE_SHORT_CODE: u32 = 4012;
+const ID_TOGGLE_PRONUNCIATION: u32 = 4013;
 const TASKBAR_CREATED: &[u16] = &[
     84, 97, 115, 107, 98, 97, 114, 67, 114, 101, 97, 116, 101, 100, 0,
 ];
@@ -44,8 +47,22 @@ pub(super) enum TrayCommand {
     SelectSimplifiedOutput,
     SelectTraditionalOutput,
     ToggleMixedInput,
+    ToggleStartupMode,
+    ToggleShortCode,
+    TogglePronunciation,
     OpenCustomDictionary,
     Exit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct MenuState {
+    pub(super) enabled: bool,
+    pub(super) mode: Mode,
+    pub(super) mixed_input: bool,
+    pub(super) game_mode: bool,
+    pub(super) output_script: OutputScript,
+    pub(super) startup_mode: Mode,
+    pub(super) display_options: super::candidate::DisplayOptions,
 }
 
 pub(super) struct TrayIcon {
@@ -199,20 +216,13 @@ pub(super) fn is_context_menu_notification(lparam: isize) -> bool {
     icon_id == ICON_ID && (event == WM_CONTEXTMENU || event == WM_RBUTTONUP)
 }
 
-pub(super) fn show_context_menu(
-    window: HWND,
-    enabled: bool,
-    mode: Mode,
-    mixed_input: bool,
-    game_mode: bool,
-    output_script: OutputScript,
-) -> Option<TrayCommand> {
+pub(super) fn show_context_menu(window: HWND, state: MenuState) -> Option<TrayCommand> {
     let menu = unsafe { CreatePopupMenu() };
     if menu == 0 {
         return None;
     }
 
-    for entry in menu_entries(enabled, mode, mixed_input, game_mode, output_script) {
+    for entry in menu_entries(state) {
         let added = if entry.separator {
             unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, null()) }
         } else {
@@ -257,29 +267,23 @@ pub(super) fn show_context_menu(
     command_from_menu_id(selected as u32)
 }
 
-fn menu_entries(
-    enabled: bool,
-    mode: Mode,
-    mixed_input: bool,
-    game_mode: bool,
-    output_script: OutputScript,
-) -> [MenuEntry; 12] {
-    let toggle_label = if enabled {
+fn menu_entries(state: MenuState) -> [MenuEntry; 15] {
+    let toggle_label = if state.enabled {
         "停用 LiuFlow"
     } else {
         "啟用 LiuFlow"
     };
-    let mixed_input_label = if mixed_input {
+    let mixed_input_label = if state.mixed_input {
         "混合輸入：關閉"
     } else {
         "混合輸入：開啟"
     };
-    let [chinese_mode, english_mode] = mode_menu_entries(mode);
-    let [traditional_output, simplified_output] = output_script_menu_entries(output_script);
-    let game_mode_item = if enabled {
-        MenuEntry::item("遊戲模式", ID_TOGGLE_GAME_MODE, game_mode)
+    let [chinese_mode, english_mode] = mode_menu_entries(state.mode);
+    let [traditional_output, simplified_output] = output_script_menu_entries(state.output_script);
+    let game_mode_item = if state.enabled {
+        MenuEntry::item("遊戲模式", ID_TOGGLE_GAME_MODE, state.game_mode)
     } else {
-        MenuEntry::disabled_item("遊戲模式", ID_TOGGLE_GAME_MODE, game_mode)
+        MenuEntry::disabled_item("遊戲模式", ID_TOGGLE_GAME_MODE, state.game_mode)
     };
     [
         MenuEntry::item("顯示主視窗", ID_SHOW_MAIN_WINDOW, false),
@@ -291,6 +295,21 @@ fn menu_entries(
         MenuEntry::item(mixed_input_label, ID_TOGGLE_MIXED_INPUT, false),
         traditional_output,
         simplified_output,
+        MenuEntry::item(
+            "啟動時使用中文模式",
+            ID_TOGGLE_STARTUP_MODE,
+            state.startup_mode == Mode::Chinese,
+        ),
+        MenuEntry::item(
+            "顯示短根",
+            ID_TOGGLE_SHORT_CODE,
+            state.display_options.show_short_code,
+        ),
+        MenuEntry::item(
+            "顯示提示注音",
+            ID_TOGGLE_PRONUNCIATION,
+            state.display_options.show_pronunciation,
+        ),
         MenuEntry::item("編輯自定詞庫", ID_OPEN_CUSTOM_DICTIONARY, false),
         MenuEntry::separator(),
         MenuEntry::item("退出", ID_EXIT, false),
@@ -329,6 +348,9 @@ pub(super) fn command_from_menu_id(id: u32) -> Option<TrayCommand> {
         ID_SELECT_SIMPLIFIED_OUTPUT => Some(TrayCommand::SelectSimplifiedOutput),
         ID_SELECT_TRADITIONAL_OUTPUT => Some(TrayCommand::SelectTraditionalOutput),
         ID_TOGGLE_MIXED_INPUT => Some(TrayCommand::ToggleMixedInput),
+        ID_TOGGLE_STARTUP_MODE => Some(TrayCommand::ToggleStartupMode),
+        ID_TOGGLE_SHORT_CODE => Some(TrayCommand::ToggleShortCode),
+        ID_TOGGLE_PRONUNCIATION => Some(TrayCommand::TogglePronunciation),
         ID_OPEN_CUSTOM_DICTIONARY => Some(TrayCommand::OpenCustomDictionary),
         ID_EXIT => Some(TrayCommand::Exit),
         _ => None,

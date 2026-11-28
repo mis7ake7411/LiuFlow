@@ -1,5 +1,17 @@
 use super::*;
 
+fn menu_state() -> MenuState {
+    MenuState {
+        enabled: true,
+        mode: Mode::Chinese,
+        mixed_input: false,
+        game_mode: false,
+        output_script: OutputScript::Traditional,
+        startup_mode: Mode::Chinese,
+        display_options: super::super::candidate::DisplayOptions::default(),
+    }
+}
+
 #[test]
 fn tray_menu_ids_map_to_distinct_tray_actions() {
     assert_eq!(
@@ -34,6 +46,18 @@ fn tray_menu_ids_map_to_distinct_tray_actions() {
         command_from_menu_id(ID_TOGGLE_MIXED_INPUT),
         Some(TrayCommand::ToggleMixedInput)
     );
+    assert_eq!(
+        command_from_menu_id(ID_TOGGLE_STARTUP_MODE),
+        Some(TrayCommand::ToggleStartupMode)
+    );
+    assert_eq!(
+        command_from_menu_id(ID_TOGGLE_SHORT_CODE),
+        Some(TrayCommand::ToggleShortCode)
+    );
+    assert_eq!(
+        command_from_menu_id(ID_TOGGLE_PRONUNCIATION),
+        Some(TrayCommand::TogglePronunciation)
+    );
     assert_eq!(command_from_menu_id(ID_EXIT), Some(TrayCommand::Exit));
     assert_eq!(command_from_menu_id(0), None);
     for button_id in 1001..=1005 {
@@ -48,7 +72,7 @@ fn custom_dictionary_menu_item_is_present_before_exit_and_maps_to_its_action() {
         Some(TrayCommand::OpenCustomDictionary)
     );
 
-    let entries = menu_entries(true, Mode::Chinese, false, false, OutputScript::Traditional);
+    let entries = menu_entries(menu_state());
     let custom_dictionary_index = entries
         .iter()
         .position(|entry| entry.id == ID_OPEN_CUSTOM_DICTIONARY)
@@ -97,13 +121,12 @@ fn game_mode_menu_item_reflects_lock_state_and_requires_enabled_input() {
         (true, true, true),
         (false, false, false),
     ] {
-        let entries = menu_entries(
+        let entries = menu_entries(MenuState {
             enabled,
-            Mode::English,
-            false,
+            mode: Mode::English,
             game_mode,
-            OutputScript::Traditional,
-        );
+            ..menu_state()
+        });
         let item = entries
             .iter()
             .find(|entry| entry.id == ID_TOGGLE_GAME_MODE)
@@ -125,7 +148,10 @@ fn output_script_menu_items_are_present_and_only_the_current_script_is_checked()
         (OutputScript::Traditional, true, false),
         (OutputScript::Simplified, false, true),
     ] {
-        let entries = menu_entries(true, Mode::Chinese, false, false, script);
+        let entries = menu_entries(MenuState {
+            output_script: script,
+            ..menu_state()
+        });
         let traditional = entries
             .iter()
             .find(|entry| entry.id == ID_SELECT_TRADITIONAL_OUTPUT)
@@ -147,6 +173,50 @@ fn output_script_menu_items_are_present_and_only_the_current_script_is_checked()
             (simplified.label, simplified.separator, simplified.checked),
             ("簡體輸出", false, simplified_checked)
         );
+    }
+}
+
+#[test]
+fn startup_mode_menu_item_checks_the_selected_startup_preference() {
+    for (startup_mode, checked) in [(Mode::Chinese, true), (Mode::English, false)] {
+        let entries = menu_entries(MenuState {
+            startup_mode,
+            ..menu_state()
+        });
+        let item = entries
+            .iter()
+            .find(|entry| entry.id == ID_TOGGLE_STARTUP_MODE)
+            .expect("startup mode menu item should be present");
+
+        assert_eq!(item.label, "啟動時使用中文模式");
+        assert_eq!(item.checked, checked);
+        assert_eq!(item.enabled, true);
+    }
+}
+
+#[test]
+fn candidate_hint_menu_items_show_the_current_display_preferences() {
+    for (show_short_code, show_pronunciation) in [(true, false), (false, true)] {
+        let entries = menu_entries(MenuState {
+            display_options: super::super::candidate::DisplayOptions {
+                show_short_code,
+                show_pronunciation,
+            },
+            ..menu_state()
+        });
+        let short_code = entries
+            .iter()
+            .find(|entry| entry.id == ID_TOGGLE_SHORT_CODE)
+            .expect("short code menu item should be present");
+        let pronunciation = entries
+            .iter()
+            .find(|entry| entry.id == ID_TOGGLE_PRONUNCIATION)
+            .expect("pronunciation menu item should be present");
+
+        assert_eq!(short_code.label, "顯示短根");
+        assert_eq!(short_code.checked, show_short_code);
+        assert_eq!(pronunciation.label, "顯示提示注音");
+        assert_eq!(pronunciation.checked, show_pronunciation);
     }
 }
 

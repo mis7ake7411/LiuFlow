@@ -1,14 +1,15 @@
 use std::mem::{size_of, zeroed};
 
 use super::{
-    DEFAULT_POPUP_WIDTH, DEFAULT_ZOOM_STEPS, DeleteObject, GetObjectW, GetStockObject, HFONT,
-    HGDIOBJ, LOGFONTW, LONG_POPUP_WIDTH, MAX_ZOOM_STEPS, MIN_ZOOM_STEPS, SHORT_POPUP_WIDTH,
-    SYSTEM_FONT, candidate_width_for_command, composition_lines, create_zoom_font,
-    format_candidate_row, popup_geometry, scaled_font_dimensions, zoom_steps_after_command,
+    DEFAULT_POPUP_WIDTH, DEFAULT_ZOOM_STEPS, DeleteObject, DisplayOptions, GetObjectW,
+    GetStockObject, HFONT, HGDIOBJ, LOGFONTW, LONG_POPUP_WIDTH, MAX_ZOOM_STEPS, MIN_ZOOM_STEPS,
+    SHORT_POPUP_WIDTH, SYSTEM_FONT, candidate_width_for_command, composition_lines,
+    create_zoom_font, format_candidate_row, popup_geometry, scaled_font_dimensions,
+    zoom_steps_after_command,
 };
 use liuflow::core::{
     dictionary::Dictionary,
-    engine::{Action, Command, Engine, Key},
+    engine::{Action, Command, Engine, Key, Mode},
     pinyin::PinyinDictionary,
 };
 
@@ -20,15 +21,23 @@ b 壬 甲 癸\n\
 z6 之 注音\n";
 
 fn candidate_engine(candidates: &[&str], with_pinyin: bool) -> Engine {
+    candidate_engine_for_code("a", candidates, with_pinyin.then_some(PINYIN_SOURCE))
+}
+
+fn candidate_engine_for_code(
+    code: &str,
+    candidates: &[&str],
+    pinyin_source: Option<&str>,
+) -> Engine {
     let dictionary = Dictionary::from_json_str(
-        &serde_json::json!({ "chardefs": { "a": candidates } }).to_string(),
+        &serde_json::json!({ "chardefs": { (code): candidates } }).to_string(),
     )
     .expect("test dictionary should load");
     let mut engine = Engine::new(dictionary);
     engine.set_enabled(true);
-    if with_pinyin {
+    if let Some(pinyin_source) = pinyin_source {
         engine.set_pinyin_dictionary(Some(
-            PinyinDictionary::from_text(PINYIN_SOURCE).expect("test pinyin data should load"),
+            PinyinDictionary::from_text(pinyin_source).expect("test pinyin data should load"),
         ));
     }
     engine
@@ -181,7 +190,7 @@ fn composition_lines_keep_ordinary_liu_code_and_raw_submit_hint() {
     let mut engine = candidate_engine(&[], false);
     type_code(&mut engine, "x");
 
-    let lines = composition_lines(&engine);
+    let lines = composition_lines(&engine, DisplayOptions::default());
 
     assert_eq!(lines[0], "字碼：x");
     assert!(
@@ -196,7 +205,7 @@ fn missing_pinyin_same_sound_query_explains_file_and_never_prompts_raw_submit() 
     let mut engine = candidate_engine(&["甲", "乙"], false);
     type_code(&mut engine, "'a");
 
-    let lines = composition_lines(&engine);
+    let lines = composition_lines(&engine, DisplayOptions::default());
 
     assert_eq!(lines[0], "同音：'a");
     assert!(lines.iter().any(|line| line.contains("pinyi.txt")));
@@ -209,7 +218,7 @@ fn missing_pinyin_zhuyin_query_explains_file_without_tone_or_raw_submit_hint() {
     let mut engine = candidate_engine(&[], false);
     type_code(&mut engine, "';z");
 
-    let lines = composition_lines(&engine);
+    let lines = composition_lines(&engine, DisplayOptions::default());
 
     assert_eq!(lines[0], "注音：");
     assert!(
@@ -226,7 +235,7 @@ fn same_sound_lines_show_seed_then_expanded_candidates_and_space_page_hint() {
     let mut engine = candidate_engine(&["甲", "乙", "丙", "丁", "戊", "己", "庚"], true);
     type_code(&mut engine, "'a");
 
-    let seed_lines = composition_lines(&engine);
+    let seed_lines = composition_lines(&engine, DisplayOptions::default());
     assert_eq!(seed_lines[0], "同音：'a");
     assert!(seed_lines.iter().any(|line| line == "0. 甲  簡:a"));
     assert!(
@@ -236,7 +245,7 @@ fn same_sound_lines_show_seed_then_expanded_candidates_and_space_page_hint() {
     );
 
     assert_eq!(engine.process(Key::Space), Action::Updated);
-    let expanded_lines = composition_lines(&engine);
+    let expanded_lines = composition_lines(&engine, DisplayOptions::default());
 
     assert!(
         expanded_lines
@@ -253,14 +262,14 @@ fn zhuyin_lines_show_display_input_then_lookup_and_selection_hints() {
     let mut engine = candidate_engine(&[], true);
     type_code(&mut engine, "';z");
 
-    let composing_lines = composition_lines(&engine);
+    let composing_lines = composition_lines(&engine, DisplayOptions::default());
     assert_eq!(composing_lines[0], "注音：ㄗ");
     assert!(composing_lines.iter().any(|line| line.contains("聲調")));
     assert!(composing_lines.iter().any(|line| line.contains("空白")));
     assert!(!composing_lines.iter().any(|line| line.contains("Enter")));
 
     assert_eq!(engine.process(Key::Character('6')), Action::Updated);
-    let candidate_lines = composition_lines(&engine);
+    let candidate_lines = composition_lines(&engine, DisplayOptions::default());
     assert_eq!(candidate_lines[0], "注音：ㄗˊ");
     assert!(candidate_lines.iter().any(|line| line.starts_with("0. 之")));
     assert!(
@@ -276,10 +285,119 @@ fn unknown_reserved_command_never_prompts_to_submit_raw_code() {
     let mut engine = candidate_engine(&[], false);
     type_code(&mut engine, ",,,");
 
-    let lines = composition_lines(&engine);
+    let lines = composition_lines(&engine, DisplayOptions::default());
 
     assert_eq!(lines[0], "字碼：,,,");
     assert!(lines.iter().any(|line| line.contains("保留命令")));
     assert!(lines.iter().any(|line| line.contains("Esc 取消")));
     assert!(!lines.iter().any(|line| line.contains("Enter")));
+}
+
+#[test]
+fn display_options_default_to_short_codes_and_can_hide_them_without_changing_candidates() {
+    assert_eq!(
+        DisplayOptions::default(),
+        DisplayOptions {
+            show_short_code: true,
+            show_pronunciation: false,
+        }
+    );
+
+    let mut engine = candidate_engine(&["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛"], true);
+    type_code(&mut engine, "a");
+    assert_eq!(engine.process(Key::NextPage), Action::Updated);
+    let code = engine.code().map(str::to_owned);
+    let page = engine.candidate_page_info();
+    let candidates = engine
+        .visible_candidates()
+        .expect("second page should have visible candidates")
+        .to_vec();
+    assert_eq!(page, (1, 2));
+
+    let default_lines = composition_lines(&engine, DisplayOptions::default());
+    let hidden_lines = composition_lines(
+        &engine,
+        DisplayOptions {
+            show_short_code: false,
+            show_pronunciation: false,
+        },
+    );
+
+    assert!(default_lines.iter().any(|line| line == "0. 庚  簡:a6"));
+    assert!(hidden_lines.iter().any(|line| line == "0. 庚"));
+    assert!(!hidden_lines.iter().any(|line| line.contains("簡:")));
+    assert_eq!(engine.mode(), Mode::Chinese);
+    assert_eq!(engine.code(), code.as_deref());
+    assert_eq!(engine.candidate_page_info(), page);
+    assert_eq!(engine.visible_candidates().unwrap(), candidates);
+}
+
+#[test]
+fn pronunciation_hint_keeps_distinct_source_order_and_omits_missing_readings() {
+    let pinyin = "VERSION_0.01\n\
+a b z 6 3\n\
+ㄅ ㄆ ㄗ ˊ ˇ\n\
+a 甲\n\
+b 甲\n\
+a 甲\n";
+    let mut engine = candidate_engine_for_code("a", &["甲", "陌"], Some(pinyin));
+    type_code(&mut engine, "a");
+
+    let lines = composition_lines(
+        &engine,
+        DisplayOptions {
+            show_short_code: true,
+            show_pronunciation: true,
+        },
+    );
+
+    assert!(lines.iter().any(|line| line == "0. 甲  簡:a  注:ㄅ／ㄆ"));
+    let absent_reading = lines
+        .iter()
+        .find(|line| line.starts_with("1. 陌"))
+        .expect("candidate without a reading should still be shown");
+    assert!(!absent_reading.contains("注:"));
+    assert_eq!(engine.pronunciations_for("甲").unwrap(), ["ㄅ", "ㄆ"]);
+    assert_eq!(engine.pronunciations_for("陌"), None);
+}
+
+#[test]
+fn short_code_and_pronunciation_options_apply_to_liu_same_sound_and_zhuyin_rows() {
+    for (code, candidate, pronunciation) in [
+        ("a", "甲", "ㄅ／ㄆ"),
+        ("'a", "甲", "ㄅ／ㄆ"),
+        ("';z6", "之", "ㄗˊ"),
+    ] {
+        let dictionary_code = if candidate == "之" { "z6" } else { "a" };
+        let mut engine =
+            candidate_engine_for_code(dictionary_code, &[candidate], Some(PINYIN_SOURCE));
+        type_code(&mut engine, code);
+
+        let enabled_lines = composition_lines(
+            &engine,
+            DisplayOptions {
+                show_short_code: true,
+                show_pronunciation: true,
+            },
+        );
+        let row = enabled_lines
+            .iter()
+            .find(|line| line.starts_with("0. "))
+            .expect("each query kind should show its candidate row");
+        assert!(row.contains(&format!("簡:{dictionary_code}")));
+        assert!(row.ends_with(&format!("注:{pronunciation}")));
+
+        let hidden_lines = composition_lines(
+            &engine,
+            DisplayOptions {
+                show_short_code: false,
+                show_pronunciation: false,
+            },
+        );
+        let hidden_row = hidden_lines
+            .iter()
+            .find(|line| line.starts_with("0. "))
+            .expect("candidate row should remain visible when hints are hidden");
+        assert_eq!(hidden_row, &format!("0. {candidate}"));
+    }
 }

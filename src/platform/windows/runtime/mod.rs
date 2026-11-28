@@ -159,6 +159,8 @@ pub(super) struct Runtime {
     pub(super) engine: Engine,
     pub(super) executable_path: PathBuf,
     pub(super) dictionary_path: PathBuf,
+    pub(super) startup_mode: Mode,
+    pub(super) display_options: candidate::DisplayOptions,
     pub(super) game_mode: bool,
     pub(super) game_mode_commands: GameModeCommandRecognizer,
     pub(super) main_window: HWND,
@@ -403,6 +405,8 @@ pub fn run() {
             engine,
             executable_path,
             dictionary_path: dictionary_path.clone(),
+            startup_mode: Mode::Chinese,
+            display_options: candidate::DisplayOptions::default(),
             game_mode: false,
             game_mode_commands: GameModeCommandRecognizer::default(),
             main_window,
@@ -673,17 +677,8 @@ unsafe extern "system" fn window_proc(
         }
         WM_TRAY_CALLBACK => {
             if tray::is_context_menu_notification(lparam) {
-                if let Some((enabled, mode, mixed_input, game_mode, output_script)) =
-                    tray_menu_state()
-                {
-                    if let Some(command) = tray::show_context_menu(
-                        window,
-                        enabled,
-                        mode,
-                        mixed_input,
-                        game_mode,
-                        output_script,
-                    ) {
+                if let Some(state) = tray_menu_state() {
+                    if let Some(command) = tray::show_context_menu(window, state) {
                         dispatch_tray_command(command, window);
                     }
                 }
@@ -844,16 +839,16 @@ fn execute_command(command: Command) {
     }
 }
 
-fn tray_menu_state() -> Option<(bool, Mode, bool, bool, OutputScript)> {
+fn tray_menu_state() -> Option<tray::MenuState> {
     RUNTIME.with(|state| {
-        state.borrow().as_ref().map(|runtime| {
-            (
-                runtime.engine.enabled(),
-                runtime.engine.mode(),
-                runtime.engine.mixed_input(),
-                runtime.game_mode,
-                runtime.engine.output_script(),
-            )
+        state.borrow().as_ref().map(|runtime| tray::MenuState {
+            enabled: runtime.engine.enabled(),
+            mode: runtime.engine.mode(),
+            mixed_input: runtime.engine.mixed_input(),
+            game_mode: runtime.game_mode,
+            output_script: runtime.engine.output_script(),
+            startup_mode: runtime.startup_mode,
+            display_options: runtime.display_options,
         })
     })
 }
@@ -871,6 +866,9 @@ fn dispatch_tray_command(command: TrayCommand, window: HWND) {
         TrayCommand::SelectSimplifiedOutput => select_output_script(OutputScript::Simplified),
         TrayCommand::SelectTraditionalOutput => select_output_script(OutputScript::Traditional),
         TrayCommand::ToggleMixedInput => toggle_mixed_input(),
+        TrayCommand::ToggleStartupMode => toggle_startup_mode(),
+        TrayCommand::ToggleShortCode => toggle_short_code(),
+        TrayCommand::TogglePronunciation => toggle_pronunciation(),
         TrayCommand::OpenCustomDictionary => open_custom_dictionary_editor(),
         TrayCommand::Exit => request_exit(window),
     }
@@ -1236,6 +1234,62 @@ fn toggle_mixed_input() {
         };
     });
     refresh_window();
+}
+
+fn toggle_startup_mode() {
+    RUNTIME.with(|state| {
+        if let Some(runtime) = state.borrow_mut().as_mut() {
+            toggle_startup_mode_state(runtime);
+        }
+    });
+    refresh_window();
+}
+
+fn toggle_startup_mode_state(runtime: &mut Runtime) {
+    runtime.startup_mode = match runtime.startup_mode {
+        Mode::Chinese => Mode::English,
+        Mode::English => Mode::Chinese,
+    };
+    runtime.status = match runtime.startup_mode {
+        Mode::Chinese => "下次啟動使用中文模式。".to_owned(),
+        Mode::English => "下次啟動使用英文模式。".to_owned(),
+    };
+}
+
+fn toggle_short_code() {
+    RUNTIME.with(|state| {
+        if let Some(runtime) = state.borrow_mut().as_mut() {
+            toggle_short_code_state(runtime);
+        }
+    });
+    refresh_window();
+}
+
+fn toggle_short_code_state(runtime: &mut Runtime) {
+    runtime.display_options.show_short_code = !runtime.display_options.show_short_code;
+    runtime.status = if runtime.display_options.show_short_code {
+        "候選字列已顯示短根。".to_owned()
+    } else {
+        "候選字列已隱藏短根。".to_owned()
+    };
+}
+
+fn toggle_pronunciation() {
+    RUNTIME.with(|state| {
+        if let Some(runtime) = state.borrow_mut().as_mut() {
+            toggle_pronunciation_state(runtime);
+        }
+    });
+    refresh_window();
+}
+
+fn toggle_pronunciation_state(runtime: &mut Runtime) {
+    runtime.display_options.show_pronunciation = !runtime.display_options.show_pronunciation;
+    runtime.status = if runtime.display_options.show_pronunciation {
+        "候選字列已顯示提示注音。".to_owned()
+    } else {
+        "候選字列已隱藏提示注音。".to_owned()
+    };
 }
 
 fn toggle_mode_switch_shortcut() {

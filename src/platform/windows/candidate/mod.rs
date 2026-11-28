@@ -28,6 +28,21 @@ pub(super) const MIN_ZOOM_STEPS: i32 = 3;
 pub(super) const MAX_ZOOM_STEPS: i32 = 30;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DisplayOptions {
+    pub(super) show_short_code: bool,
+    pub(super) show_pronunciation: bool,
+}
+
+impl Default for DisplayOptions {
+    fn default() -> Self {
+        Self {
+            show_short_code: true,
+            show_pronunciation: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PopupGeometry {
     popup_width: i32,
     popup_height: i32,
@@ -209,7 +224,7 @@ fn format_candidate_row(index: usize, candidate: &str, short_code: Option<&str>)
     }
 }
 
-fn composition_lines(engine: &Engine) -> Vec<String> {
+pub(super) fn composition_lines(engine: &Engine, options: DisplayOptions) -> Vec<String> {
     let query_kind = engine.query_kind();
     let display = engine.composition_display();
     let heading = match query_kind {
@@ -238,7 +253,7 @@ fn composition_lines(engine: &Engine) -> Vec<String> {
             lines.push("未載入 pinyi.txt；Esc 取消。".to_owned());
         }
         QueryKind::SameSound => {
-            append_candidate_rows(&mut lines, engine);
+            append_candidate_rows(&mut lines, engine, options);
             lines.push("空白查詢／翻頁；數字選字；Esc 取消。".to_owned());
         }
         QueryKind::Zhuyin if !engine.pinyin_available() => {
@@ -249,7 +264,7 @@ fn composition_lines(engine: &Engine) -> Vec<String> {
                 .visible_candidates()
                 .is_some_and(|candidates| !candidates.is_empty())
             {
-                append_candidate_rows(&mut lines, engine);
+                append_candidate_rows(&mut lines, engine, options);
                 lines.push("數字選字；空白選字；Esc 取消。".to_owned());
             } else {
                 lines.push("輸入聲調或按空白查詢；Esc 取消。".to_owned());
@@ -261,11 +276,7 @@ fn composition_lines(engine: &Engine) -> Vec<String> {
         QueryKind::Liu => {
             if let Some(candidates) = engine.visible_candidates() {
                 for (index, candidate) in candidates.iter().take(6).enumerate() {
-                    lines.push(format_candidate_row(
-                        index,
-                        candidate,
-                        engine.shortest_code_for(candidate),
-                    ));
+                    lines.push(candidate_row(engine, index, candidate, options));
                 }
                 if candidates.is_empty() {
                     lines.push("無候選；Enter 提交原碼，Esc 取消。".to_owned());
@@ -279,16 +290,35 @@ fn composition_lines(engine: &Engine) -> Vec<String> {
     lines
 }
 
-fn append_candidate_rows(lines: &mut Vec<String>, engine: &Engine) {
+fn append_candidate_rows(lines: &mut Vec<String>, engine: &Engine, options: DisplayOptions) {
     if let Some(candidates) = engine.visible_candidates() {
         for (index, candidate) in candidates.iter().take(6).enumerate() {
-            lines.push(format_candidate_row(
-                index,
-                candidate,
-                engine.shortest_code_for(candidate),
-            ));
+            lines.push(candidate_row(engine, index, candidate, options));
         }
     }
+}
+
+fn candidate_row(
+    engine: &Engine,
+    index: usize,
+    candidate: &str,
+    options: DisplayOptions,
+) -> String {
+    let short_code = options
+        .show_short_code
+        .then(|| engine.shortest_code_for(candidate))
+        .flatten();
+    let mut line = format_candidate_row(index, candidate, short_code);
+    if options.show_pronunciation {
+        if let Some(pronunciations) = engine
+            .pronunciations_for(candidate)
+            .filter(|readings| !readings.is_empty())
+        {
+            line.push_str("  注:");
+            line.push_str(&pronunciations.join("／"));
+        }
+    }
+    line
 }
 
 pub(super) unsafe fn create(instance: HINSTANCE, owner: HWND) -> (HWND, HWND) {
@@ -357,7 +387,7 @@ pub(super) fn refresh(runtime: &Runtime) {
         return;
     };
 
-    let lines = composition_lines(&runtime.engine);
+    let lines = composition_lines(&runtime.engine, runtime.display_options);
 
     let text = wide(&lines.join("\r\n"));
     let mut point: POINT = unsafe { zeroed() };
