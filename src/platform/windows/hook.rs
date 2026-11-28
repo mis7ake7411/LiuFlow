@@ -1,7 +1,7 @@
 use std::ptr::null;
 
 use windows_sys::Win32::{
-    Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{GetLastError, LPARAM, LRESULT, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::VK_SPACE,

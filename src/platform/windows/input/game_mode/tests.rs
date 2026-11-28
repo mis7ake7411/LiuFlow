@@ -1,4 +1,5 @@
 use super::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
 
 fn lock_focus(foreground: HWND) -> Option<FocusTarget> {
     Some(FocusTarget::win32(foreground, foreground, 1))

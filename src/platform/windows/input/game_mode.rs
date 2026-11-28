@@ -1,6 +1,6 @@
 use super::focus::FocusTarget;
 use liuflow::core::engine::Key;
-use windows_sys::Win32::{Foundation::HWND, UI::Input::KeyboardAndMouse::VK_SPACE};
+use windows_sys::Win32::Foundation::HWND;
 
 const GAME_MODE_LOCK_SEQUENCE: &str = ",,,lock";
 pub(super) const GAME_MODE_UNLOCK_SUFFIX: &str = ",,,unlock";
