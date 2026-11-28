@@ -41,13 +41,8 @@ fn selected_operation_cancels_on_nonself_keydowns_except_physical_finishing_repe
 
 #[test]
 fn shift_tap_with_changed_composition_focus_cancels_without_switching_mode() {
-    let target = FocusTarget {
-        foreground: 1,
-        focus: 2,
-        process_id: 3,
-        uia_token: None,
-    };
-    let changed = FocusTarget { focus: 4, ..target };
+    let target = FocusTarget::win32(1, 2, 3);
+    let changed = FocusTarget::win32(1, 4, 3);
 
     assert_eq!(
         shift_toggle_decision(true, Some(target), Some(changed)),
@@ -75,12 +70,7 @@ fn ctrl_space_mode_switch_discards_raw_code_and_clears_composition() {
     engine.set_enabled(true);
     assert_eq!(engine.process(Key::Character('a')), Action::Updated);
     assert_eq!(engine.code(), Some("a"));
-    let target = FocusTarget {
-        foreground: 1,
-        focus: 2,
-        process_id: 3,
-        uia_token: None,
-    };
+    let target = FocusTarget::win32(1, 2, 3);
 
     assert_eq!(
         apply_ctrl_space_mode_switch(&mut engine, Some(target), Some(target)),
@@ -97,13 +87,8 @@ fn ctrl_space_cancels_composition_without_switching_after_focus_changes() {
     let mut engine = Engine::new(dictionary);
     engine.set_enabled(true);
     assert_eq!(engine.process(Key::Character('a')), Action::Updated);
-    let target = FocusTarget {
-        foreground: 1,
-        focus: 2,
-        process_id: 3,
-        uia_token: None,
-    };
-    let changed_target = FocusTarget { focus: 4, ..target };
+    let target = FocusTarget::win32(1, 2, 3);
+    let changed_target = FocusTarget::win32(1, 4, 3);
 
     assert_eq!(
         apply_ctrl_space_mode_switch(&mut engine, Some(target), Some(changed_target)),

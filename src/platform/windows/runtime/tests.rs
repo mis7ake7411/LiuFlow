@@ -295,12 +295,7 @@ fn changing_shortcut_clears_composition_target_and_queued_commits() {
     let mut engine = Engine::new(dictionary);
     engine.set_enabled(true);
     assert_eq!(engine.process(Key::Character('a')), Action::Updated);
-    let focus = FocusTarget {
-        foreground: 1,
-        focus: 2,
-        process_id: 3,
-        uia_token: None,
-    };
+    let focus = FocusTarget::win32(1, 2, 3);
     let mut target = Some(focus);
     let mut pending_commits = PendingCommitQueue::default();
     pending_commits

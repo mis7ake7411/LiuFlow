@@ -253,17 +253,19 @@ fn own_editor_focus_guard_unblocks_only_for_the_registered_candidate() {
 
 #[test]
 fn browser_focus_identity_uses_uia_token_instead_of_shared_hwnd() {
-    let first = FocusTarget {
-        foreground: 1,
-        focus: 2,
-        process_id: 3,
-        uia_token: Some(super::super::super::browser_focus::test_element_token(10)),
-    };
+    let first = FocusTarget::uia(
+        1,
+        2,
+        3,
+        super::super::super::browser_focus::test_element_token(10),
+    );
     let same_element = FocusTarget { focus: 99, ..first };
-    let other_element = FocusTarget {
-        uia_token: Some(super::super::super::browser_focus::test_element_token(11)),
-        ..first
-    };
+    let other_element = FocusTarget::uia(
+        1,
+        2,
+        3,
+        super::super::super::browser_focus::test_element_token(11),
+    );
 
     assert_eq!(first, same_element);
     assert_ne!(first, other_element);
@@ -271,12 +273,12 @@ fn browser_focus_identity_uses_uia_token_instead_of_shared_hwnd() {
 
 #[test]
 fn ineligible_first_key_blocks_following_key_in_same_uia_element() {
-    let target = FocusTarget {
-        foreground: 1,
-        focus: 2,
-        process_id: 3,
-        uia_token: Some(super::super::super::browser_focus::test_element_token(10)),
-    };
+    let target = FocusTarget::uia(
+        1,
+        2,
+        3,
+        super::super::super::browser_focus::test_element_token(10),
+    );
     let mut guard = FocusPassThroughGuard::default();
 
     guard.block_after_passthrough(FocusObservation::Ineligible(target), 0);
@@ -286,16 +288,18 @@ fn ineligible_first_key_blocks_following_key_in_same_uia_element() {
 
 #[test]
 fn a_different_uia_token_can_retry_with_the_current_first_key() {
-    let old = FocusTarget {
-        foreground: 1,
-        focus: 2,
-        process_id: 3,
-        uia_token: Some(super::super::super::browser_focus::test_element_token(10)),
-    };
-    let new = FocusTarget {
-        uia_token: Some(super::super::super::browser_focus::test_element_token(11)),
-        ..old
-    };
+    let old = FocusTarget::uia(
+        1,
+        2,
+        3,
+        super::super::super::browser_focus::test_element_token(10),
+    );
+    let new = FocusTarget::uia(
+        1,
+        2,
+        3,
+        super::super::super::browser_focus::test_element_token(11),
+    );
     let mut guard = FocusPassThroughGuard::default();
     guard.block_after_passthrough(FocusObservation::Ineligible(old), 0);
 
@@ -304,21 +308,23 @@ fn a_different_uia_token_can_retry_with_the_current_first_key() {
 
 #[test]
 fn unknown_uia_focus_stays_blocked_for_the_same_foreground_window() {
-    let target = FocusTarget {
-        foreground: 1,
-        focus: 2,
-        process_id: 3,
-        uia_token: Some(super::super::super::browser_focus::test_element_token(10)),
-    };
+    let target = FocusTarget::uia(
+        1,
+        2,
+        3,
+        super::super::super::browser_focus::test_element_token(10),
+    );
     let mut guard = FocusPassThroughGuard::default();
     guard.block_after_passthrough(FocusObservation::Timeout { foreground: 1 }, 0);
 
     assert!(guard.must_pass_through(FocusObservation::Editable(target)));
     assert!(
-        !guard.must_pass_through(FocusObservation::Editable(FocusTarget {
-            foreground: 4,
-            ..target
-        }))
+        !guard.must_pass_through(FocusObservation::Editable(FocusTarget::uia(
+            4,
+            2,
+            3,
+            super::super::super::browser_focus::test_element_token(10),
+        )))
     );
 }
 
@@ -387,16 +393,18 @@ fn focus_switch_without_an_editable_target_blocks_until_foreground_changes() {
 
 #[test]
 fn a_changed_composition_focus_is_not_a_valid_target() {
-    let target = FocusTarget {
-        foreground: 1,
-        focus: 2,
-        process_id: 3,
-        uia_token: Some(super::super::super::browser_focus::test_element_token(10)),
-    };
-    let other_dom_element = FocusTarget {
-        uia_token: Some(super::super::super::browser_focus::test_element_token(11)),
-        ..target
-    };
+    let target = FocusTarget::uia(
+        1,
+        2,
+        3,
+        super::super::super::browser_focus::test_element_token(10),
+    );
+    let other_dom_element = FocusTarget::uia(
+        1,
+        2,
+        3,
+        super::super::super::browser_focus::test_element_token(11),
+    );
 
     assert!(focus_observation_matches(
         FocusObservation::Editable(target),
@@ -410,4 +418,110 @@ fn a_changed_composition_focus_is_not_a_valid_target() {
         FocusObservation::Timeout { foreground: 1 },
         Some(target)
     ));
+}
+
+#[test]
+fn compatibility_focus_identity_includes_route_and_activity_epoch() {
+    let target = FocusTarget::compatibility(1, 2, 3, 7);
+
+    assert_eq!(target.compatibility_epoch(), Some(7));
+    assert_eq!(target, FocusTarget::compatibility(1, 2, 3, 7));
+    assert_ne!(target, FocusTarget::compatibility(1, 2, 3, 8));
+    assert_ne!(target, FocusTarget::win32(1, 2, 3));
+    assert_ne!(
+        target,
+        FocusTarget::uia(
+            1,
+            2,
+            3,
+            super::super::super::browser_focus::test_element_token(7),
+        )
+    );
+}
+
+#[test]
+fn compatibility_accepts_enabled_unknown_native_focus_and_rejects_protected_fields() {
+    assert_eq!(
+        classify_compatibility_native_route(
+            10,
+            10,
+            true,
+            Some("VendorCanvas"),
+            Some(0),
+            Some(true)
+        ),
+        Win32EditRoute::Editable
+    );
+    assert_eq!(
+        classify_compatibility_native_route(10, 10, true, Some("Edit"), Some(0x20), Some(true)),
+        Win32EditRoute::Ineligible
+    );
+    assert_eq!(
+        classify_compatibility_native_route(
+            10,
+            10,
+            true,
+            Some("RichEdit20W"),
+            Some(0x0800),
+            Some(true),
+        ),
+        Win32EditRoute::Ineligible
+    );
+    assert_eq!(
+        classify_compatibility_native_route(10, 10, true, Some("Scintilla"), Some(0), Some(false)),
+        Win32EditRoute::Ineligible
+    );
+    assert_eq!(
+        classify_compatibility_native_route(
+            10,
+            10,
+            true,
+            Some("VendorCanvas"),
+            Some(0),
+            Some(false)
+        ),
+        Win32EditRoute::Ineligible
+    );
+    assert_eq!(
+        classify_compatibility_native_route(10, 10, true, Some("VendorCanvas"), Some(0), None),
+        Win32EditRoute::Unavailable
+    );
+}
+
+#[test]
+fn compatibility_route_accepts_a_foreground_child_from_another_process() {
+    assert_eq!(
+        classify_compatibility_native_route(
+            10,
+            20,
+            true,
+            Some("HostedCanvas"),
+            Some(0),
+            Some(true),
+        ),
+        Win32EditRoute::Editable
+    );
+}
+
+#[test]
+fn compatibility_route_rejects_an_unrelated_foreign_process_focus() {
+    assert_eq!(
+        classify_compatibility_native_route(
+            10,
+            20,
+            false,
+            Some("UnrelatedWindow"),
+            Some(0),
+            Some(true),
+        ),
+        Win32EditRoute::Unavailable
+    );
+}
+
+#[test]
+fn compatibility_route_rejects_manual_targets_while_any_mouse_button_is_down() {
+    assert!(all_mouse_buttons_released_with(|_| false));
+    for pressed in MOUSE_BUTTONS {
+        assert!(!all_mouse_buttons_released_with(|button| button == pressed));
+    }
 }

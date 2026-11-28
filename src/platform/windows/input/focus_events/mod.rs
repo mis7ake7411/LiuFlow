@@ -11,6 +11,7 @@ use windows_sys::Win32::{
     },
 };
 
+use crate::platform::windows::input::compatibility;
 use crate::platform::windows::runtime::WM_FOCUS_CHANGED;
 
 static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -19,6 +20,12 @@ static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
 pub(in crate::platform::windows) struct FocusEventHook {
     object_focus: HWINEVENTHOOK,
     system_foreground: HWINEVENTHOOK,
+}
+
+impl FocusEventHook {
+    pub(in crate::platform::windows) fn is_installed(&self) -> bool {
+        self.object_focus != 0 && self.system_foreground != 0
+    }
 }
 
 pub(in crate::platform::windows) fn install(main_window: HWND) -> Result<FocusEventHook, u32> {
@@ -107,6 +114,7 @@ unsafe extern "system" fn focus_event_callback(
     if main_window == 0 {
         return;
     }
+    compatibility::record_activity();
     unsafe {
         PostMessageW(
             main_window,

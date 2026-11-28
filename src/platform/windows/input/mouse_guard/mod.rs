@@ -25,6 +25,8 @@ use windows_sys::Win32::{
     },
 };
 
+use super::compatibility;
+
 const START_TIMEOUT: Duration = Duration::from_millis(500);
 const STOP_TIMEOUT: Duration = Duration::from_millis(500);
 const MOUSE_BUTTONS: [i32; 5] = [
@@ -72,7 +74,10 @@ impl MouseGuard {
                 .spawn(move || {
                     mouse_guard_thread(worker_state, ready_tx, completion_tx);
                 })
-                .map_err(|_| GuardError::ThreadSpawnFailed)?,
+                .map_err(|_| {
+                    compatibility::set_enabled(false);
+                    GuardError::ThreadSpawnFailed
+                })?,
         );
 
         match ready_rx.recv_timeout(START_TIMEOUT) {
@@ -109,6 +114,7 @@ impl MouseGuard {
     }
 
     fn stop_inner(&mut self) -> Result<(), GuardError> {
+        compatibility::set_enabled(false);
         begin_stop(&self.state, post_quit_message);
         await_worker(&self.completion, &mut self.worker)
     }
@@ -242,6 +248,14 @@ impl Drop for WorkerExitInvalidation {
     }
 }
 
+struct CompatibilitySessionInvalidation;
+
+impl Drop for CompatibilitySessionInvalidation {
+    fn drop(&mut self) {
+        compatibility::set_enabled(false);
+    }
+}
+
 struct InstalledHook(HHOOK);
 
 impl InstalledHook {
@@ -271,6 +285,7 @@ fn mouse_guard_thread(
     ready: SyncSender<Result<(), GuardError>>,
     completion: SyncSender<Result<(), GuardError>>,
 ) {
+    let _compatibility_session_invalidation = CompatibilitySessionInvalidation;
     let _exit_invalidation = WorkerExitInvalidation::new(Arc::clone(&state));
     let mut message = unsafe { std::mem::zeroed::<MSG>() };
     unsafe { PeekMessageW(&mut message, 0, 0, 0, PM_NOREMOVE) };
@@ -327,6 +342,7 @@ fn run_message_loop(state: &SharedState, message: &mut MSG) -> Result<(), GuardE
 }
 
 fn record_mouse_activity() {
+    compatibility::record_activity();
     let observer = CALLBACK_OBSERVER.with(|binding| binding.borrow().as_ref().map(Arc::clone));
     if let Some(observer) = observer {
         observer.record_activity();

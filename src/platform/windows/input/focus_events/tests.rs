@@ -15,6 +15,7 @@ fn focus_event_source_must_be_the_foreground_or_its_child() {
 #[test]
 fn focus_event_hook_installs_exact_ranges_and_uninstalls_handles() {
     let _lock = TEST_LOCK.lock().expect("focus-hook tests must serialize");
+    assert!(!FocusEventHook::default().is_installed());
     let mut event_ranges = Vec::new();
     let mut next_hook = 10;
     let hook = install_with(
@@ -27,6 +28,7 @@ fn focus_event_hook_installs_exact_ranges_and_uninstalls_handles() {
         |_| true,
     )
     .expect("both out-of-context event hooks should install");
+    assert!(hook.is_installed());
 
     assert_eq!(
         event_ranges,

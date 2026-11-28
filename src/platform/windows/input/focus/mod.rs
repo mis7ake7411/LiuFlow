@@ -6,7 +6,10 @@ use std::{
 use windows_sys::Win32::{
     Foundation::HWND,
     System::Threading::GetCurrentProcessId,
-    UI::Input::KeyboardAndMouse::IsWindowEnabled,
+    UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, IsWindowEnabled, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1,
+        VK_XBUTTON2,
+    },
     UI::WindowsAndMessaging::{
         GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
         GetWindowLongW, GetWindowThreadProcessId, IsChild, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
@@ -14,6 +17,7 @@ use windows_sys::Win32::{
 };
 
 use super::super::browser_focus::{self, ProbeResult};
+use super::compatibility;
 use super::own_edit;
 
 #[derive(Clone, Copy, Debug)]
@@ -22,11 +26,15 @@ pub(in crate::platform::windows) struct FocusTarget {
     pub(in crate::platform::windows) focus: HWND,
     pub(in crate::platform::windows) process_id: u32,
     pub(in crate::platform::windows) uia_token: Option<super::super::browser_focus::ElementToken>,
+    compatibility_epoch: Option<u64>,
 }
 
 impl PartialEq for FocusTarget {
     fn eq(&self, other: &Self) -> bool {
-        if self.foreground != other.foreground || self.process_id != other.process_id {
+        if self.foreground != other.foreground
+            || self.process_id != other.process_id
+            || self.compatibility_epoch != other.compatibility_epoch
+        {
             return false;
         }
 
@@ -51,6 +59,7 @@ impl FocusTarget {
             focus,
             process_id,
             uia_token: None,
+            compatibility_epoch: None,
         }
     }
 
@@ -65,7 +74,27 @@ impl FocusTarget {
             focus,
             process_id,
             uia_token: Some(token),
+            compatibility_epoch: None,
         }
+    }
+
+    pub(in crate::platform::windows) fn compatibility(
+        foreground: HWND,
+        focus: HWND,
+        process_id: u32,
+        epoch: u64,
+    ) -> Self {
+        Self {
+            foreground,
+            focus,
+            process_id,
+            uia_token: None,
+            compatibility_epoch: Some(epoch),
+        }
+    }
+
+    pub(in crate::platform::windows) fn compatibility_epoch(&self) -> Option<u64> {
+        self.compatibility_epoch
     }
 }
 
@@ -265,6 +294,155 @@ fn classify_win32_edit_route(class_name: Option<&str>, style: Option<u32>) -> Wi
     }
 }
 
+fn classify_compatibility_native_route(
+    foreground_process_id: u32,
+    focused_process_id: u32,
+    belongs_to_foreground: bool,
+    class_name: Option<&str>,
+    style: Option<u32>,
+    enabled: Option<bool>,
+) -> Win32EditRoute {
+    if foreground_process_id == 0 || focused_process_id == 0 || !belongs_to_foreground {
+        return Win32EditRoute::Unavailable;
+    }
+    let Some(enabled) = enabled else {
+        return Win32EditRoute::Unavailable;
+    };
+    if !enabled {
+        return Win32EditRoute::Ineligible;
+    }
+    match class_name {
+        Some("Scintilla") => Win32EditRoute::Scintilla,
+        Some("Edit" | "RichEdit20W" | "RICHEDIT50W" | "RichEditD2DPT") => {
+            classify_win32_edit_route(class_name, style)
+        }
+        Some(_) => Win32EditRoute::Editable,
+        None => Win32EditRoute::Unavailable,
+    }
+}
+
+const MOUSE_BUTTONS: [i32; 5] = [
+    VK_LBUTTON as i32,
+    VK_RBUTTON as i32,
+    VK_MBUTTON as i32,
+    VK_XBUTTON1 as i32,
+    VK_XBUTTON2 as i32,
+];
+
+fn all_mouse_buttons_released_with(mut is_down: impl FnMut(i32) -> bool) -> bool {
+    MOUSE_BUTTONS.into_iter().all(|button| !is_down(button))
+}
+
+fn all_mouse_buttons_released() -> bool {
+    all_mouse_buttons_released_with(|button| unsafe { GetAsyncKeyState(button) < 0 })
+}
+
+fn compatibility_target_observation(
+    foreground: HWND,
+    focus: HWND,
+    foreground_thread_id: u32,
+    foreground_process_id: u32,
+    focused_process_id: u32,
+    epoch: u64,
+    editable: bool,
+) -> FocusObservation {
+    if !compatibility_focus_is_current(
+        foreground,
+        focus,
+        foreground_thread_id,
+        foreground_process_id,
+        focused_process_id,
+        epoch,
+    ) {
+        return FocusObservation::Unavailable { foreground };
+    }
+    let target = FocusTarget::compatibility(foreground, focus, foreground_process_id, epoch);
+    if editable {
+        FocusObservation::Editable(target)
+    } else {
+        FocusObservation::Ineligible(target)
+    }
+}
+
+fn compatibility_focus_is_current(
+    foreground: HWND,
+    focus: HWND,
+    foreground_thread_id: u32,
+    foreground_process_id: u32,
+    focused_process_id: u32,
+    epoch: u64,
+) -> bool {
+    if !compatibility::is_current(epoch) || unsafe { GetForegroundWindow() } != foreground {
+        return false;
+    }
+
+    let mut current_process_id = 0u32;
+    let current_thread_id =
+        unsafe { GetWindowThreadProcessId(foreground, &mut current_process_id) };
+    if current_thread_id != foreground_thread_id || current_process_id != foreground_process_id {
+        return false;
+    }
+
+    let mut information: GUITHREADINFO = unsafe { zeroed() };
+    information.cbSize = size_of::<GUITHREADINFO>() as u32;
+    if unsafe { GetGUIThreadInfo(current_thread_id, &mut information) } == 0
+        || information.hwndFocus != focus
+    {
+        return false;
+    }
+
+    let mut current_focus_process_id = 0u32;
+    if unsafe { GetWindowThreadProcessId(focus, &mut current_focus_process_id) } == 0
+        || current_focus_process_id != focused_process_id
+        || (focus != foreground && unsafe { IsChild(foreground, focus) } == 0)
+        || !all_mouse_buttons_released()
+    {
+        return false;
+    }
+
+    compatibility::is_current(epoch) && unsafe { GetForegroundWindow() } == foreground
+}
+
+fn stamp_own_edit_observation(
+    observation: FocusObservation,
+    foreground_thread_id: u32,
+    focused_process_id: u32,
+    epoch: u64,
+) -> FocusObservation {
+    match observation {
+        FocusObservation::Editable(target) => compatibility_target_observation(
+            target.foreground,
+            target.focus,
+            foreground_thread_id,
+            target.process_id,
+            focused_process_id,
+            epoch,
+            true,
+        ),
+        FocusObservation::Ineligible(target) => compatibility_target_observation(
+            target.foreground,
+            target.focus,
+            foreground_thread_id,
+            target.process_id,
+            focused_process_id,
+            epoch,
+            false,
+        ),
+        observation => observation,
+    }
+}
+
+fn strict_observation_if_compatibility_is_disabled(
+    observation: FocusObservation,
+    foreground: HWND,
+) -> FocusObservation {
+    if compatibility::capture_epoch().is_some() {
+        FocusObservation::Unavailable { foreground }
+    } else {
+        observation
+    }
+}
+
 fn classify_scintilla_read_only(read_only: Option<usize>) -> Win32EditRoute {
     match read_only {
         Some(0) => Win32EditRoute::Editable,
@@ -348,6 +526,7 @@ pub(in crate::platform::windows) fn current_focus_target() -> Option<FocusTarget
 
 pub(in crate::platform::windows) fn current_focus_observation() -> FocusObservation {
     unsafe {
+        let compatibility_epoch = compatibility::capture_epoch();
         let foreground = GetForegroundWindow();
         if foreground == 0 {
             return FocusObservation::NoTarget { foreground: None };
@@ -426,6 +605,17 @@ pub(in crate::platform::windows) fn current_focus_observation() -> FocusObservat
                     foreground: (current_foreground != 0).then_some(current_foreground),
                 };
             }
+            if let Some(epoch) = compatibility_epoch {
+                return stamp_own_edit_observation(
+                    observation,
+                    thread_id,
+                    focused_process_id,
+                    epoch,
+                );
+            }
+            if compatibility::capture_epoch().is_some() {
+                return FocusObservation::Unavailable { foreground };
+            }
             return observation;
         }
 
@@ -435,27 +625,94 @@ pub(in crate::platform::windows) fn current_focus_observation() -> FocusObservat
             return FocusObservation::Unavailable { foreground };
         }
 
+        let focus = information.hwndFocus;
         let mut focused_process_id = 0u32;
-        GetWindowThreadProcessId(information.hwndFocus, &mut focused_process_id);
+        let focused_thread_id = GetWindowThreadProcessId(focus, &mut focused_process_id);
+
+        if let Some(epoch) = compatibility_epoch {
+            if focused_thread_id == 0 {
+                return FocusObservation::Unavailable { foreground };
+            }
+            let belongs_to_foreground = focus == foreground || IsChild(foreground, focus) != 0;
+            let mut class_name_buffer = [0u16; 64];
+            let count = GetClassNameW(
+                focus,
+                class_name_buffer.as_mut_ptr(),
+                class_name_buffer.len() as i32,
+            );
+            if count <= 0 {
+                return FocusObservation::Unavailable { foreground };
+            }
+            let class_name = String::from_utf16_lossy(&class_name_buffer[..count as usize]);
+            let route = classify_compatibility_native_route(
+                process_id,
+                focused_process_id,
+                belongs_to_foreground,
+                Some(&class_name),
+                Some(GetWindowLongW(focus, GWL_STYLE) as u32),
+                Some(IsWindowEnabled(focus) != 0),
+            );
+            let target_observation = |editable| {
+                compatibility_target_observation(
+                    foreground,
+                    focus,
+                    thread_id,
+                    process_id,
+                    focused_process_id,
+                    epoch,
+                    editable,
+                )
+            };
+
+            return match route {
+                Win32EditRoute::Editable => target_observation(true),
+                Win32EditRoute::Ineligible => target_observation(false),
+                Win32EditRoute::Scintilla => {
+                    let mut read_only = 0usize;
+                    let result = SendMessageTimeoutW(
+                        focus,
+                        SCI_GETREADONLY,
+                        0,
+                        0,
+                        SMTO_ABORTIFHUNG,
+                        SCINTILLA_PROBE_TIMEOUT_MS,
+                        &mut read_only,
+                    );
+                    if result == 0 {
+                        return FocusObservation::Unavailable { foreground };
+                    }
+                    match classify_scintilla_read_only(Some(read_only)) {
+                        Win32EditRoute::Editable => target_observation(true),
+                        Win32EditRoute::Ineligible => target_observation(false),
+                        Win32EditRoute::Scintilla
+                        | Win32EditRoute::UseUia
+                        | Win32EditRoute::Unavailable => {
+                            FocusObservation::Unavailable { foreground }
+                        }
+                    }
+                }
+                Win32EditRoute::UseUia | Win32EditRoute::Unavailable => {
+                    FocusObservation::Unavailable { foreground }
+                }
+            };
+        }
+
         let focused_is_child = focused_process_id != 0
             && focused_process_id != process_id
-            && IsChild(foreground, information.hwndFocus) != 0;
+            && IsChild(foreground, focus) != 0;
         let route =
             match classify_focus_process_route(process_id, focused_process_id, focused_is_child) {
                 FocusProcessRoute::SameProcess => {
                     let mut class_name = [0u16; 64];
-                    let count = GetClassNameW(
-                        information.hwndFocus,
-                        class_name.as_mut_ptr(),
-                        class_name.len() as i32,
-                    );
+                    let count =
+                        GetClassNameW(focus, class_name.as_mut_ptr(), class_name.len() as i32);
                     if count <= 0 {
                         return FocusObservation::Unavailable { foreground };
                     }
                     let class_name = String::from_utf16_lossy(&class_name[..count as usize]);
                     classify_win32_edit_route(
                         Some(&class_name),
-                        Some(GetWindowLongW(information.hwndFocus, GWL_STYLE) as u32),
+                        Some(GetWindowLongW(focus, GWL_STYLE) as u32),
                     )
                 }
                 FocusProcessRoute::UseUia => Win32EditRoute::UseUia,
@@ -465,20 +722,18 @@ pub(in crate::platform::windows) fn current_focus_observation() -> FocusObservat
             };
 
         match route {
-            Win32EditRoute::Editable => FocusObservation::Editable(FocusTarget::win32(
+            Win32EditRoute::Editable => strict_observation_if_compatibility_is_disabled(
+                FocusObservation::Editable(FocusTarget::win32(foreground, focus, process_id)),
                 foreground,
-                information.hwndFocus,
-                process_id,
-            )),
-            Win32EditRoute::Ineligible => FocusObservation::Ineligible(FocusTarget::win32(
+            ),
+            Win32EditRoute::Ineligible => strict_observation_if_compatibility_is_disabled(
+                FocusObservation::Ineligible(FocusTarget::win32(foreground, focus, process_id)),
                 foreground,
-                information.hwndFocus,
-                process_id,
-            )),
+            ),
             Win32EditRoute::Scintilla => {
                 let mut read_only = 0usize;
                 let result = SendMessageTimeoutW(
-                    information.hwndFocus,
+                    focus,
                     SCI_GETREADONLY,
                     0,
                     0,
@@ -491,16 +746,18 @@ pub(in crate::platform::windows) fn current_focus_observation() -> FocusObservat
                 }
 
                 match classify_scintilla_read_only(Some(read_only)) {
-                    Win32EditRoute::Editable => FocusObservation::Editable(FocusTarget::win32(
+                    Win32EditRoute::Editable => strict_observation_if_compatibility_is_disabled(
+                        FocusObservation::Editable(FocusTarget::win32(
+                            foreground, focus, process_id,
+                        )),
                         foreground,
-                        information.hwndFocus,
-                        process_id,
-                    )),
-                    Win32EditRoute::Ineligible => FocusObservation::Ineligible(FocusTarget::win32(
+                    ),
+                    Win32EditRoute::Ineligible => strict_observation_if_compatibility_is_disabled(
+                        FocusObservation::Ineligible(FocusTarget::win32(
+                            foreground, focus, process_id,
+                        )),
                         foreground,
-                        information.hwndFocus,
-                        process_id,
-                    )),
+                    ),
                     Win32EditRoute::Scintilla
                     | Win32EditRoute::UseUia
                     | Win32EditRoute::Unavailable => FocusObservation::Unavailable { foreground },
@@ -512,15 +769,22 @@ pub(in crate::platform::windows) fn current_focus_observation() -> FocusObservat
                     return FocusObservation::Unavailable { foreground };
                 }
                 match browser_focus::probe_foreground_edit(foreground) {
-                    ProbeResult::Editable(token) => FocusObservation::Editable(FocusTarget::uia(
-                        foreground,
-                        information.hwndFocus,
-                        process_id,
-                        token,
-                    )),
-                    ProbeResult::Ineligible(token) => FocusObservation::Ineligible(
-                        FocusTarget::uia(foreground, information.hwndFocus, process_id, token),
-                    ),
+                    ProbeResult::Editable(token) => {
+                        strict_observation_if_compatibility_is_disabled(
+                            FocusObservation::Editable(FocusTarget::uia(
+                                foreground, focus, process_id, token,
+                            )),
+                            foreground,
+                        )
+                    }
+                    ProbeResult::Ineligible(token) => {
+                        strict_observation_if_compatibility_is_disabled(
+                            FocusObservation::Ineligible(FocusTarget::uia(
+                                foreground, focus, process_id, token,
+                            )),
+                            foreground,
+                        )
+                    }
                     ProbeResult::Unavailable => FocusObservation::Unavailable { foreground },
                     ProbeResult::Timeout => FocusObservation::Timeout { foreground },
                 }
