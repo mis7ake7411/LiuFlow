@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$DictionaryPath
+    [string]$DictionaryPath,
+    [string]$PinyinPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,16 +64,23 @@ function Assert-SafeDirectChildPath {
 function Assert-PortableContents {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][bool]$RequireComplete
+        [Parameter(Mandatory = $true)][bool]$RequireComplete,
+        [Parameter(Mandatory = $true)][bool]$IncludePinyin
     )
 
     Assert-SafeDirectChildPath -Path $Path -Parent $releaseDirectory -Description 'Portable package directory' -ExpectedKind Directory
     $entries = @(Get-ChildItem -LiteralPath $Path -Force)
     $expectedNames = @('liuflow.exe', 'liu.json')
+    if ($IncludePinyin) {
+        $expectedNames += 'pinyi.txt'
+    }
 
-    if ($RequireComplete -and $entries.Count -ne $expectedNames.Count) {
+    if ($RequireComplete -and
+        ($entries.Count -lt 2 -or $entries.Count -gt $expectedNames.Count -or
+            -not ($entries.Name -ccontains 'liuflow.exe') -or
+            -not ($entries.Name -ccontains 'liu.json'))) {
         $entryNames = ($entries | ForEach-Object { $_.Name }) -join ', '
-        throw "Existing portable package must contain exactly liuflow.exe and liu.json; found: $entryNames"
+        throw "Existing portable package must contain liuflow.exe, liu.json and only the explicitly requested optional files; found: $entryNames. Supply -PinyinPath explicitly when replacing a package that contains pinyi.txt."
     }
 
     foreach ($entry in $entries) {
@@ -93,6 +101,7 @@ $portableDirectory = Join-Path $releaseDirectory 'portable'
 $stagingDirectory = $null
 $replacementStarted = $false
 $locationPushed = $false
+$pinyinFullPath = $null
 
 try {
     if ([string]::IsNullOrWhiteSpace($DictionaryPath)) {
@@ -104,6 +113,12 @@ try {
     }
 
     $dictionaryFullPath = (Resolve-Path -LiteralPath $DictionaryPath -ErrorAction Stop).ProviderPath
+    if (-not [string]::IsNullOrWhiteSpace($PinyinPath)) {
+        if (-not (Test-Path -LiteralPath $PinyinPath -PathType Leaf)) {
+            throw "Pinyin file does not exist or is not a file: $PinyinPath"
+        }
+        $pinyinFullPath = (Resolve-Path -LiteralPath $PinyinPath -ErrorAction Stop).ProviderPath
+    }
     $rustSetupScript = Join-Path $projectRoot 'scripts\use-rust.ps1'
     if (-not (Test-Path -LiteralPath $rustSetupScript -PathType Leaf)) {
         throw "Project-local Rust setup script was not found: $rustSetupScript"
@@ -148,20 +163,26 @@ try {
     New-Item -ItemType Directory -Path $stagingDirectory -ErrorAction Stop | Out-Null
     Copy-Item -LiteralPath $executablePath -Destination (Join-Path $stagingDirectory 'liuflow.exe') -ErrorAction Stop
     Copy-Item -LiteralPath $dictionaryFullPath -Destination (Join-Path $stagingDirectory 'liu.json') -ErrorAction Stop
+    if ($pinyinFullPath) {
+        Copy-Item -LiteralPath $pinyinFullPath -Destination (Join-Path $stagingDirectory 'pinyi.txt') -ErrorAction Stop
+    }
 
     if (-not (Test-Path -LiteralPath (Join-Path $stagingDirectory 'liuflow.exe') -PathType Leaf) -or
         -not (Test-Path -LiteralPath (Join-Path $stagingDirectory 'liu.json') -PathType Leaf)) {
         throw 'The staged package is missing liuflow.exe or liu.json.'
     }
+    if ($pinyinFullPath -and -not (Test-Path -LiteralPath (Join-Path $stagingDirectory 'pinyi.txt') -PathType Leaf)) {
+        throw 'The staged package is missing the explicitly requested pinyi.txt.'
+    }
 
     Assert-SafeDirectChildPath -Path $portableDirectory -Parent $releaseDirectory -Description 'Portable package directory' -ExpectedKind Directory
     if (Test-Path -LiteralPath $portableDirectory) {
-        Assert-PortableContents -Path $portableDirectory -RequireComplete $true
+        Assert-PortableContents -Path $portableDirectory -RequireComplete $true -IncludePinyin ([bool]$pinyinFullPath)
     }
 
     $replacementStarted = $true
     if (Test-Path -LiteralPath $portableDirectory) {
-        Assert-PortableContents -Path $portableDirectory -RequireComplete $true
+        Assert-PortableContents -Path $portableDirectory -RequireComplete $true -IncludePinyin ([bool]$pinyinFullPath)
         Remove-Item -LiteralPath $portableDirectory -Recurse -Force -ErrorAction Stop
     }
 
@@ -190,7 +211,7 @@ catch {
 
     if ($replacementStarted -and (Test-Path -LiteralPath $portableDirectory)) {
         try {
-            Assert-PortableContents -Path $portableDirectory -RequireComplete $false
+            Assert-PortableContents -Path $portableDirectory -RequireComplete $false -IncludePinyin ([bool]$pinyinFullPath)
             Remove-Item -LiteralPath $portableDirectory -Recurse -Force -ErrorAction Stop
         }
         catch {
