@@ -20,6 +20,7 @@ use windows_sys::Win32::{
 use liuflow::core::{
     dictionary::Dictionary,
     engine::{Command, Engine, Mode, OutputScript},
+    settings::{ModeSwitchKey, Settings},
 };
 
 use super::{
@@ -35,6 +36,7 @@ use super::{
         keyboard::{CtrlSpaceKeyTracker, ShiftTapTracker, current_modifier_keys},
     },
     pinyin_files::{self, PinyinLoad},
+    settings_files::{self, SettingsFile},
     tray::{self, TrayCommand},
 };
 
@@ -181,6 +183,7 @@ pub(super) struct Runtime {
     pub(super) candidate_width: i32,
     pub(super) candidate_default_font: HFONT,
     pub(super) candidate_zoom_steps: i32,
+    pub(super) candidate_zoom_preference_steps: i32,
     pub(super) candidate_zoom_font: HFONT,
     pub(super) focus_event_hook: FocusEventHook,
     pub(super) modifier_keys_down: [bool; 256],
@@ -190,6 +193,9 @@ pub(super) struct Runtime {
     pub(super) status: String,
     pub(super) tray: tray::TrayIcon,
     pub(super) tray_status: Option<String>,
+    pub(super) settings_file: SettingsFile,
+    pub(super) saved_settings: Settings,
+    pub(super) settings_warning: Option<String>,
 }
 
 thread_local! {
@@ -269,6 +275,11 @@ pub fn run() {
     if let Some(warning) = pinyin_warning {
         unsafe { show_message(&warning, "LiuFlow：注音字庫警告") };
     }
+    let loaded_settings = settings_files::load(&executable_path);
+    if let Some(warning) = loaded_settings.warning.as_deref() {
+        unsafe { show_message(warning, "LiuFlow：設定檔警告") };
+    }
+    let settings = loaded_settings.settings;
 
     unsafe {
         let instance = GetModuleHandleW(null());
@@ -401,7 +412,7 @@ pub fn run() {
             return;
         }
 
-        let runtime = Runtime {
+        let mut runtime = Runtime {
             engine,
             executable_path,
             dictionary_path: dictionary_path.clone(),
@@ -427,6 +438,7 @@ pub fn run() {
             candidate_width: candidate::DEFAULT_POPUP_WIDTH,
             candidate_default_font: candidate::initial_font(candidate_label),
             candidate_zoom_steps: candidate::DEFAULT_ZOOM_STEPS,
+            candidate_zoom_preference_steps: candidate::DEFAULT_ZOOM_STEPS,
             candidate_zoom_font: 0,
             focus_event_hook: 0,
             modifier_keys_down: [false; 256],
@@ -439,8 +451,26 @@ pub fn run() {
             ),
             tray: tray::TrayIcon::new(main_window),
             tray_status: None,
+            settings_file: loaded_settings.file,
+            saved_settings: settings.clone(),
+            settings_warning: loaded_settings.warning,
         };
+        let requested_zoom_steps = apply_startup_settings(&mut runtime, &settings);
         RUNTIME.with(|state| *state.borrow_mut() = Some(runtime));
+        let zoom_applied = RUNTIME.with(|state| {
+            let mut state = state.borrow_mut();
+            state
+                .as_mut()
+                .is_some_and(|runtime| candidate::set_zoom(runtime, requested_zoom_steps).is_ok())
+        });
+        if !zoom_applied {
+            RUNTIME.with(|state| {
+                if let Some(runtime) = state.borrow_mut().as_mut() {
+                    runtime.status =
+                        "無法套用設定的候選視窗縮放；本次使用預設縮放，設定值仍保留。".to_owned();
+                }
+            });
+        }
         match focus_events::install(main_window) {
             Ok(focus_event_hook) => {
                 RUNTIME.with(|state| {
@@ -496,11 +526,15 @@ pub(super) fn refresh_window() {
             }
         }
         let input_state = format_input_state(runtime);
+        let visible_warning = merge_visible_warnings(
+            runtime.tray_status.as_deref(),
+            runtime.settings_warning.as_deref(),
+        );
         let status = format_window_status(
             &runtime.status,
             &input_state,
             runtime.engine.enabled(),
-            runtime.tray_status.as_deref(),
+            visible_warning.as_deref(),
         );
         let status = wide(&status);
         let toggle = wide(if runtime.engine.enabled() {
@@ -542,6 +576,69 @@ fn format_window_status(
         format!("{runtime_status}\n{input_state}\n空白提交首候選；Enter 提交原碼；Esc 取消。")
     } else {
         format!("{runtime_status}\n{input_state}")
+    }
+}
+
+fn merge_visible_warnings(
+    tray_warning: Option<&str>,
+    settings_warning: Option<&str>,
+) -> Option<String> {
+    match (tray_warning, settings_warning) {
+        (Some(tray), Some(settings)) => Some(format!("{tray}；{settings}")),
+        (Some(tray), None) => Some(tray.to_owned()),
+        (None, Some(settings)) => Some(settings.to_owned()),
+        (None, None) => None,
+    }
+}
+
+fn apply_startup_settings(runtime: &mut Runtime, settings: &Settings) -> i32 {
+    if runtime.engine.mode() != settings.startup_mode {
+        let _discarded_raw_code = runtime.engine.toggle_mode();
+    }
+    runtime.engine.set_output_script(settings.output_script);
+    runtime.engine.set_mixed_input(settings.mixed_input);
+    runtime.startup_mode = settings.startup_mode;
+    runtime.mode_switch = match settings.mode_switch {
+        ModeSwitchKey::ShiftTap => ModeSwitchShortcut::ShiftTap,
+        ModeSwitchKey::CtrlSpace => ModeSwitchShortcut::CtrlSpace,
+    };
+    runtime.candidate_width = settings.candidate_width;
+    runtime.candidate_zoom_preference_steps = settings.candidate_zoom_steps;
+    runtime.display_options = candidate::DisplayOptions {
+        show_short_code: settings.show_short_code,
+        show_pronunciation: settings.show_pronunciation,
+    };
+    settings.candidate_zoom_steps
+}
+
+fn capture_preferences(runtime: &Runtime) -> Settings {
+    Settings {
+        startup_mode: runtime.startup_mode,
+        output_script: runtime.engine.output_script(),
+        mixed_input: runtime.engine.mixed_input(),
+        mode_switch: match runtime.mode_switch {
+            ModeSwitchShortcut::ShiftTap => ModeSwitchKey::ShiftTap,
+            ModeSwitchShortcut::CtrlSpace => ModeSwitchKey::CtrlSpace,
+        },
+        candidate_width: runtime.candidate_width,
+        candidate_zoom_steps: runtime.candidate_zoom_preference_steps,
+        show_short_code: runtime.display_options.show_short_code,
+        show_pronunciation: runtime.display_options.show_pronunciation,
+    }
+}
+
+fn persist_preferences(runtime: &mut Runtime) {
+    let settings = capture_preferences(runtime);
+    if settings == runtime.saved_settings {
+        return;
+    }
+
+    match runtime.settings_file.save(&settings) {
+        Ok(()) => {
+            runtime.saved_settings = settings;
+            runtime.settings_warning = None;
+        }
+        Err(error) => runtime.settings_warning = Some(error),
     }
 }
 
@@ -788,6 +885,7 @@ fn execute_command(command: Command) {
         let Some(runtime) = state.as_mut() else {
             return;
         };
+        let mut save_preferences = false;
         runtime.target = None;
         match command {
             Command::About => {
@@ -796,6 +894,7 @@ fn execute_command(command: Command) {
             }
             Command::ShortWindow | Command::LongWindow => {
                 if let Some(width) = candidate::candidate_width_for_command(command) {
+                    save_preferences = width != runtime.candidate_width;
                     runtime.candidate_width = width;
                     runtime.status = format!("候選視窗寬度已設為 {width} px。");
                 }
@@ -812,6 +911,8 @@ fn execute_command(command: Command) {
                     };
                     runtime.status = format!("候選視窗縮放已達 {bound}% 邊界。");
                 } else if candidate::set_zoom(runtime, next).is_ok() {
+                    runtime.candidate_zoom_preference_steps = runtime.candidate_zoom_steps;
+                    save_preferences = true;
                     runtime.status = format!(
                         "候選視窗縮放已設為 {}%。",
                         runtime.candidate_zoom_steps * 10
@@ -822,10 +923,14 @@ fn execute_command(command: Command) {
             }
             Command::SimplifiedOutput | Command::TraditionalOutput => {
                 runtime.status = output_script_status(runtime.engine.output_script()).to_owned();
+                save_preferences = true;
             }
             Command::OpenCustomDictionary => {
                 open_custom_dictionary = true;
             }
+        }
+        if save_preferences {
+            persist_preferences(runtime);
         }
     });
     refresh_window();
@@ -954,7 +1059,11 @@ fn select_output_script(script: OutputScript) {
         let Some(runtime) = state.as_mut() else {
             return;
         };
+        let changed = runtime.engine.output_script() != script;
         select_output_script_state(runtime, script);
+        if changed {
+            persist_preferences(runtime);
+        }
     });
     refresh_window();
 }
@@ -1232,6 +1341,7 @@ fn toggle_mixed_input() {
         } else {
             "混合輸入已關閉。".to_owned()
         };
+        persist_preferences(runtime);
     });
     refresh_window();
 }
@@ -1240,6 +1350,7 @@ fn toggle_startup_mode() {
     RUNTIME.with(|state| {
         if let Some(runtime) = state.borrow_mut().as_mut() {
             toggle_startup_mode_state(runtime);
+            persist_preferences(runtime);
         }
     });
     refresh_window();
@@ -1260,6 +1371,7 @@ fn toggle_short_code() {
     RUNTIME.with(|state| {
         if let Some(runtime) = state.borrow_mut().as_mut() {
             toggle_short_code_state(runtime);
+            persist_preferences(runtime);
         }
     });
     refresh_window();
@@ -1278,6 +1390,7 @@ fn toggle_pronunciation() {
     RUNTIME.with(|state| {
         if let Some(runtime) = state.borrow_mut().as_mut() {
             toggle_pronunciation_state(runtime);
+            persist_preferences(runtime);
         }
     });
     refresh_window();
@@ -1315,6 +1428,7 @@ fn toggle_mode_switch_shortcut() {
                 "模式切換鍵已設為 Ctrl+Space；組字與待送文字已清除。".to_owned()
             }
         };
+        persist_preferences(runtime);
     });
     refresh_window();
 }

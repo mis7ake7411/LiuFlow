@@ -1,7 +1,9 @@
 use super::*;
 use liuflow::core::{
     dictionary::Dictionary,
-    engine::{Action, Key, OutputScript},
+    engine::{Action, Key, Mode, OutputScript},
+    pinyin::PinyinDictionary,
+    settings::{ModeSwitchKey, Settings},
 };
 use std::{
     fs,
@@ -37,6 +39,7 @@ fn test_runtime() -> Runtime {
         candidate_width: candidate::DEFAULT_POPUP_WIDTH,
         candidate_default_font: 0,
         candidate_zoom_steps: candidate::DEFAULT_ZOOM_STEPS,
+        candidate_zoom_preference_steps: candidate::DEFAULT_ZOOM_STEPS,
         candidate_zoom_font: 0,
         focus_event_hook: 0,
         modifier_keys_down: [false; 256],
@@ -46,6 +49,12 @@ fn test_runtime() -> Runtime {
         status: String::new(),
         tray: tray::TrayIcon::new(0),
         tray_status: None,
+        settings_file: super::super::settings_files::SettingsFile::blocked(
+            PathBuf::from("test-liuflow.json"),
+            "tests must not access settings files".to_owned(),
+        ),
+        saved_settings: Settings::default(),
+        settings_warning: None,
     }
 }
 
@@ -351,6 +360,214 @@ fn startup_mode_preference_toggles_without_changing_current_input_or_queued_text
             target: focus,
             text: "已排隊文字".to_owned(),
         })
+    );
+}
+
+#[test]
+fn startup_settings_apply_preferences_without_enabling_or_restoring_session_state() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    fs::write(
+        directory.path().join("liuflow.json"),
+        r#"{"version":1,"startup_mode":"english","output_script":"simplified","mixed_input":true,"mode_switch":"ctrl_space","candidate_width":500,"candidate_zoom_steps":12,"show_short_code":false,"show_pronunciation":true}"#,
+    )
+    .unwrap();
+    let loaded = super::super::settings_files::load(&executable);
+    let mut runtime = test_runtime();
+    runtime.engine.set_pinyin_dictionary(Some(
+        PinyinDictionary::from_text(TEST_PINYI_SOURCE).expect("pinyin test data should be valid"),
+    ));
+
+    let requested_zoom = apply_startup_settings(&mut runtime, &loaded.settings);
+
+    assert!(!runtime.engine.enabled());
+    assert_eq!(runtime.engine.mode(), Mode::English);
+    assert_eq!(runtime.engine.output_script(), OutputScript::Simplified);
+    assert!(runtime.engine.mixed_input());
+    assert!(runtime.engine.pinyin_available());
+    assert_eq!(runtime.startup_mode, Mode::English);
+    assert_eq!(runtime.mode_switch, ModeSwitchShortcut::CtrlSpace);
+    assert_eq!(runtime.candidate_width, 500);
+    assert_eq!(runtime.candidate_zoom_steps, candidate::DEFAULT_ZOOM_STEPS);
+    assert_eq!(runtime.candidate_zoom_preference_steps, 12);
+    assert_eq!(requested_zoom, 12);
+    assert_eq!(
+        runtime.display_options,
+        candidate::DisplayOptions {
+            show_short_code: false,
+            show_pronunciation: true,
+        }
+    );
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.pending_commits.pop_front(), None);
+    assert!(!runtime.game_mode);
+}
+
+#[test]
+fn captured_preferences_exclude_current_mode_game_and_input_session_state() {
+    let mut runtime = test_runtime();
+    let before = capture_preferences(&runtime);
+    runtime.engine.set_enabled(true);
+    let _discarded_raw_code = runtime.engine.toggle_mode();
+    runtime.game_mode = true;
+    assert_eq!(runtime.engine.mode(), Mode::English);
+    assert_eq!(capture_preferences(&runtime), before);
+
+    runtime.game_mode = false;
+    runtime.engine.toggle_mode();
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    let focus = FocusTarget::win32(1, 2, 3);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target: focus,
+                text: "不可保存的待送文字".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+
+    assert_eq!(capture_preferences(&runtime), before);
+    assert_eq!(runtime.engine.code(), Some("a"));
+    assert!(runtime.pending_commits.pop_front().is_some());
+}
+
+#[test]
+fn changed_preferences_save_and_reload_without_persisting_current_input_mode() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let loaded = super::super::settings_files::load(&executable);
+    let mut runtime = test_runtime();
+    runtime.settings_file = loaded.file;
+    runtime.saved_settings = loaded.settings.clone();
+    runtime.settings_warning = loaded.warning;
+    apply_startup_settings(&mut runtime, &loaded.settings);
+
+    runtime.startup_mode = Mode::English;
+    runtime.engine.set_mixed_input(true);
+    runtime.engine.set_output_script(OutputScript::Simplified);
+    runtime.mode_switch = ModeSwitchShortcut::CtrlSpace;
+    runtime.candidate_width = 500;
+    runtime.candidate_zoom_preference_steps = 14;
+    runtime.display_options = candidate::DisplayOptions {
+        show_short_code: false,
+        show_pronunciation: true,
+    };
+    persist_preferences(&mut runtime);
+
+    let reloaded = super::super::settings_files::load(&executable);
+    assert_eq!(
+        reloaded.settings,
+        Settings {
+            startup_mode: Mode::English,
+            output_script: OutputScript::Simplified,
+            mixed_input: true,
+            mode_switch: ModeSwitchKey::CtrlSpace,
+            candidate_width: 500,
+            candidate_zoom_steps: 14,
+            show_short_code: false,
+            show_pronunciation: true,
+        }
+    );
+    assert_eq!(runtime.engine.mode(), Mode::Chinese);
+    assert_eq!(runtime.saved_settings, reloaded.settings);
+    assert_eq!(runtime.settings_warning, None);
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.pending_commits.pop_front(), None);
+}
+
+#[test]
+fn unchanged_preferences_do_not_create_a_settings_file() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let loaded = super::super::settings_files::load(&executable);
+    let settings_path = loaded.file.path().to_path_buf();
+    let mut runtime = test_runtime();
+    runtime.settings_file = loaded.file;
+    runtime.saved_settings = loaded.settings.clone();
+    apply_startup_settings(&mut runtime, &loaded.settings);
+
+    persist_preferences(&mut runtime);
+
+    assert!(!settings_path.exists());
+}
+
+#[test]
+fn external_settings_edit_is_preserved_and_failed_save_keeps_session_preferences() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let loaded = super::super::settings_files::load(&executable);
+    let settings_path = loaded.file.path().to_path_buf();
+    let mut runtime = test_runtime();
+    runtime.settings_file = loaded.file;
+    runtime.saved_settings = loaded.settings.clone();
+    apply_startup_settings(&mut runtime, &loaded.settings);
+    let external_contents = br#"{"version":1,"startup_mode":"english"}"#;
+    fs::write(&settings_path, external_contents).unwrap();
+    runtime.startup_mode = Mode::English;
+    runtime.engine.set_mixed_input(true);
+
+    persist_preferences(&mut runtime);
+
+    assert_eq!(fs::read(&settings_path).unwrap(), external_contents);
+    assert!(runtime.engine.mixed_input());
+    assert_eq!(runtime.startup_mode, Mode::English);
+    assert_eq!(runtime.saved_settings, Settings::default());
+    let warning = runtime
+        .settings_warning
+        .as_deref()
+        .expect("failed saves should remain visible");
+    assert!(warning.contains("僅在本次工作階段生效"));
+    assert!(warning.contains(&settings_path.display().to_string()));
+}
+
+#[test]
+fn invalid_startup_settings_are_preserved_and_preferences_remain_session_only() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let settings_path = directory.path().join("liuflow.json");
+    let original_contents = b"{not-json";
+    fs::write(&settings_path, original_contents).unwrap();
+    let loaded = super::super::settings_files::load(&executable);
+    let mut runtime = test_runtime();
+    runtime.settings_file = loaded.file;
+    runtime.saved_settings = loaded.settings.clone();
+    runtime.settings_warning = loaded.warning;
+    apply_startup_settings(&mut runtime, &loaded.settings);
+    runtime.startup_mode = Mode::English;
+
+    persist_preferences(&mut runtime);
+
+    assert_eq!(fs::read(&settings_path).unwrap(), original_contents);
+    assert_eq!(runtime.startup_mode, Mode::English);
+    let warning = runtime
+        .settings_warning
+        .as_deref()
+        .expect("invalid startup settings should keep a visible warning");
+    assert!(warning.contains("僅在本次工作階段生效"));
+    assert!(warning.contains(&settings_path.display().to_string()));
+}
+
+#[test]
+fn a_successful_preference_save_clears_the_settings_warning() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let loaded = super::super::settings_files::load(&executable);
+    let mut runtime = test_runtime();
+    runtime.settings_file = loaded.file;
+    runtime.saved_settings = loaded.settings.clone();
+    runtime.settings_warning = Some("previous transient save warning".to_owned());
+    runtime.startup_mode = Mode::English;
+
+    persist_preferences(&mut runtime);
+
+    assert_eq!(runtime.settings_warning, None);
+    assert_eq!(
+        super::super::settings_files::load(&executable)
+            .settings
+            .startup_mode,
+        Mode::English
     );
 }
 
@@ -687,6 +904,28 @@ fn tray_failure_is_first_and_status_stays_within_three_lines() {
     assert_eq!(lines[1], "模式：中文；混合輸入：關閉");
     assert_eq!(lines[2], "已啟用。");
     assert!(!status.contains("空白提交首候選"));
+}
+
+#[test]
+fn tray_and_settings_warnings_share_the_first_status_line() {
+    let warning = merge_visible_warnings(
+        Some("系統匣圖示新增失敗（Windows 錯誤碼 5）。"),
+        Some("偏好設定僅在本次工作階段生效；無法保存設定檔 C:\\LiuFlow\\liuflow.json。"),
+    )
+    .expect("either warning should be visible");
+    let status = format_window_status(
+        "已啟用。",
+        "模式：中文；混合輸入：關閉",
+        true,
+        Some(&warning),
+    );
+    let lines: Vec<_> = status.lines().collect();
+
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].contains("系統匣圖示新增失敗"));
+    assert!(lines[0].contains("偏好設定僅在本次工作階段生效"));
+    assert_eq!(lines[1], "模式：中文；混合輸入：關閉");
+    assert_eq!(lines[2], "已啟用。");
 }
 
 #[test]
