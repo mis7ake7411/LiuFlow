@@ -79,6 +79,66 @@ impl Dictionary {
         })
     }
 
+    /// Merges a UCL-style custom dictionary after the existing candidates.
+    pub fn merge_custom_json_str(&mut self, source: &str) -> Result<(), DictionaryError> {
+        let root: serde_json::Value =
+            serde_json::from_str(source).map_err(|_| DictionaryError::InvalidJson)?;
+        let definitions = root
+            .as_object()
+            .ok_or(DictionaryError::InvalidSchema("頂層必須是物件"))?;
+
+        let mut custom_entries = Vec::with_capacity(definitions.len());
+        for (code, raw_candidates) in definitions {
+            if code.is_empty() || !code.is_ascii() || code.len() > 5 {
+                return Err(DictionaryError::InvalidSchema(
+                    "自訂字碼必須是 1 到 5 個 ASCII 字元",
+                ));
+            }
+
+            let candidates = raw_candidates
+                .as_array()
+                .ok_or(DictionaryError::InvalidSchema("每個字碼的候選值必須是陣列"))?;
+            let mut values = Vec::with_capacity(candidates.len());
+            for candidate in candidates {
+                values.push(
+                    candidate
+                        .as_str()
+                        .ok_or(DictionaryError::InvalidSchema("候選值必須是字串"))?
+                        .to_owned(),
+                );
+            }
+            custom_entries.push((code.to_ascii_lowercase(), values));
+        }
+
+        for (code, candidates) in custom_entries {
+            let entry = self.entries.entry(code.clone()).or_default();
+            for candidate in candidates {
+                if entry.contains(&candidate) {
+                    continue;
+                }
+
+                let index = entry.len();
+                let representation = if index == 0 {
+                    code.clone()
+                } else {
+                    format!("{code}{index}")
+                };
+                entry.push(candidate.clone());
+
+                let should_replace = self
+                    .reverse_index
+                    .get(&candidate)
+                    .map(|current| representation.len() < current.len())
+                    .unwrap_or(true);
+                if should_replace {
+                    self.reverse_index.insert(candidate, representation);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, DictionaryError> {
         let source = fs::read_to_string(path).map_err(DictionaryError::Io)?;
         Self::from_json_str(&source)

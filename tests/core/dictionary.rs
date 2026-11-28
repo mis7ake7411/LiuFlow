@@ -121,6 +121,83 @@ fn shortest_code_returns_none_for_unknown_text() {
 }
 
 #[test]
+fn merges_custom_candidates_after_base_candidates_and_refreshes_reverse_index() {
+    let mut dictionary =
+        Dictionary::from_json_str(r#"{"chardefs":{"a":["base-a"],"long":["long-base","shared"]}}"#)
+            .expect("valid dictionary should load");
+
+    dictionary
+        .merge_custom_json_str(
+            r#"{"A":["custom-a","base-a","custom-a"],"b":["custom-b","shared"]}"#,
+        )
+        .expect("valid custom dictionary should merge");
+
+    assert_eq!(dictionary.lookup("a").unwrap(), ["base-a", "custom-a"]);
+    assert_eq!(dictionary.lookup("b").unwrap(), ["custom-b", "shared"]);
+    assert_eq!(dictionary.shortest_code_for("custom-a"), Some("a1"));
+    assert_eq!(dictionary.shortest_code_for("custom-b"), Some("b"));
+    assert_eq!(dictionary.shortest_code_for("shared"), Some("b1"));
+    assert_eq!(dictionary.shortest_code_for("base-a"), Some("a"));
+}
+
+#[test]
+fn merges_case_colliding_custom_codes_in_json_iteration_order() {
+    let mut dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["base"]}}"#)
+        .expect("valid dictionary should load");
+
+    dictionary
+        .merge_custom_json_str(
+            r#"{"A":["upper-first","shared"],"a":["lower-second","upper-first","last","shared"]}"#,
+        )
+        .expect("valid custom dictionary should merge");
+
+    assert_eq!(
+        dictionary.lookup("a").unwrap(),
+        ["base", "upper-first", "shared", "lower-second", "last"]
+    );
+}
+
+#[test]
+fn merge_keeps_the_existing_shortest_code_when_a_custom_code_ties() {
+    let mut dictionary =
+        Dictionary::from_json_str(r#"{"chardefs":{"aa":["shared"],"b":["other"]}}"#)
+            .expect("valid dictionary should load");
+
+    dictionary
+        .merge_custom_json_str(r#"{"a":["custom","shared"]}"#)
+        .expect("valid custom dictionary should merge");
+
+    assert_eq!(dictionary.shortest_code_for("shared"), Some("aa"));
+}
+
+#[test]
+fn rejects_invalid_custom_json_without_mutating_the_dictionary() {
+    let mut dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["base"]}}"#)
+        .expect("valid dictionary should load");
+    let invalid_sources = [
+        r#"{"b":["added"],"zabcdef":["invalid"]}"#,
+        r#"{"b":["added"],"z":"not an array"}"#,
+        r#"{"b":["added"],"z":["valid",2]}"#,
+        r#"{"b":["added"],"注":["invalid"]}"#,
+        r#"{"b":["added"],"": ["invalid"]}"#,
+        r#"{"b":["added"],"abcdef":["invalid"]}"#,
+        r#"{"b":["added"],"#,
+        r#"[]"#,
+    ];
+
+    for source in invalid_sources {
+        assert!(
+            dictionary.merge_custom_json_str(source).is_err(),
+            "invalid custom dictionary should be rejected: {source}"
+        );
+        assert_eq!(dictionary.lookup("a").unwrap(), ["base"]);
+        assert!(dictionary.lookup("b").is_none());
+        assert_eq!(dictionary.shortest_code_for("base"), Some("a"));
+        assert_eq!(dictionary.shortest_code_for("added"), None);
+    }
+}
+
+#[test]
 fn loads_local_dictionary_and_keeps_real_candidate_order_when_available() {
     let path = Path::new("docs/liu.json");
     if !path.exists() {
