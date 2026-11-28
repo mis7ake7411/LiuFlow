@@ -14,7 +14,7 @@ use windows_sys::Win32::{
     },
 };
 
-use liuflow::core::engine::Command;
+use liuflow::core::engine::{Command, Engine, QueryKind};
 
 use super::runtime::{Runtime, wide};
 
@@ -209,6 +209,88 @@ fn format_candidate_row(index: usize, candidate: &str, short_code: Option<&str>)
     }
 }
 
+fn composition_lines(engine: &Engine) -> Vec<String> {
+    let query_kind = engine.query_kind();
+    let display = engine.composition_display();
+    let heading = match query_kind {
+        QueryKind::Liu => format!("字碼：{display}"),
+        QueryKind::SameSound => format!("同音：{display}"),
+        QueryKind::Zhuyin => format!("注音：{display}"),
+    };
+    let mut lines = vec![heading];
+
+    let (page, page_count) = engine.candidate_page_info();
+    if page_count > 1 {
+        let page_hint = if query_kind == QueryKind::SameSound {
+            "空白查詢／翻頁"
+        } else {
+            "Shift+Space 翻頁"
+        };
+        lines.push(format!(
+            "第 {} / {} 頁（{page_hint}）",
+            page + 1,
+            page_count
+        ));
+    }
+
+    match query_kind {
+        QueryKind::SameSound if !engine.pinyin_available() => {
+            lines.push("未載入 pinyi.txt；Esc 取消。".to_owned());
+        }
+        QueryKind::SameSound => {
+            append_candidate_rows(&mut lines, engine);
+            lines.push("空白查詢／翻頁；數字選字；Esc 取消。".to_owned());
+        }
+        QueryKind::Zhuyin if !engine.pinyin_available() => {
+            lines.push("未載入 pinyi.txt；Esc 取消。".to_owned());
+        }
+        QueryKind::Zhuyin => {
+            if engine
+                .visible_candidates()
+                .is_some_and(|candidates| !candidates.is_empty())
+            {
+                append_candidate_rows(&mut lines, engine);
+                lines.push("數字選字；空白選字；Esc 取消。".to_owned());
+            } else {
+                lines.push("輸入聲調或按空白查詢；Esc 取消。".to_owned());
+            }
+        }
+        QueryKind::Liu if engine.code().is_some_and(|code| code.starts_with(",,,")) => {
+            lines.push("保留命令；Esc 取消。".to_owned());
+        }
+        QueryKind::Liu => {
+            if let Some(candidates) = engine.visible_candidates() {
+                for (index, candidate) in candidates.iter().take(6).enumerate() {
+                    lines.push(format_candidate_row(
+                        index,
+                        candidate,
+                        engine.shortest_code_for(candidate),
+                    ));
+                }
+                if candidates.is_empty() {
+                    lines.push("無候選；Enter 提交原碼，Esc 取消。".to_owned());
+                }
+            } else {
+                lines.push("無候選；Enter 提交原碼，Esc 取消。".to_owned());
+            }
+        }
+    }
+
+    lines
+}
+
+fn append_candidate_rows(lines: &mut Vec<String>, engine: &Engine) {
+    if let Some(candidates) = engine.visible_candidates() {
+        for (index, candidate) in candidates.iter().take(6).enumerate() {
+            lines.push(format_candidate_row(
+                index,
+                candidate,
+                engine.shortest_code_for(candidate),
+            ));
+        }
+    }
+}
+
 pub(super) unsafe fn create(instance: HINSTANCE, owner: HWND) -> (HWND, HWND) {
     let class = wide("STATIC");
     let title = wide("");
@@ -259,7 +341,7 @@ pub(super) fn refresh(runtime: &Runtime) {
     }
     let geometry = popup_geometry(runtime.candidate_width, runtime.candidate_zoom_steps);
     resize_label(runtime, geometry);
-    let Some(code) = runtime.engine.code() else {
+    let Some(_) = runtime.engine.code() else {
         unsafe {
             SetWindowPos(
                 runtime.candidate_window,
@@ -275,29 +357,7 @@ pub(super) fn refresh(runtime: &Runtime) {
         return;
     };
 
-    let mut lines = vec![format!("字碼：{code}")];
-    let (page, page_count) = runtime.engine.candidate_page_info();
-    if page_count > 1 {
-        lines.push(format!(
-            "第 {} / {} 頁（Shift+Space 翻頁）",
-            page + 1,
-            page_count
-        ));
-    }
-    if let Some(candidates) = runtime.engine.visible_candidates() {
-        for (index, candidate) in candidates.iter().take(6).enumerate() {
-            lines.push(format_candidate_row(
-                index,
-                candidate,
-                runtime.engine.shortest_code_for(candidate),
-            ));
-        }
-        if candidates.is_empty() {
-            lines.push("無候選；Enter 提交原碼，Esc 取消。".to_owned());
-        }
-    } else {
-        lines.push("無候選；Enter 提交原碼，Esc 取消。".to_owned());
-    }
+    let lines = composition_lines(&runtime.engine);
 
     let text = wide(&lines.join("\r\n"));
     let mut point: POINT = unsafe { zeroed() };

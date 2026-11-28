@@ -3,10 +3,42 @@ use std::mem::{size_of, zeroed};
 use super::{
     DEFAULT_POPUP_WIDTH, DEFAULT_ZOOM_STEPS, DeleteObject, GetObjectW, GetStockObject, HFONT,
     HGDIOBJ, LOGFONTW, LONG_POPUP_WIDTH, MAX_ZOOM_STEPS, MIN_ZOOM_STEPS, SHORT_POPUP_WIDTH,
-    SYSTEM_FONT, candidate_width_for_command, create_zoom_font, format_candidate_row,
-    popup_geometry, scaled_font_dimensions, zoom_steps_after_command,
+    SYSTEM_FONT, candidate_width_for_command, composition_lines, create_zoom_font,
+    format_candidate_row, popup_geometry, scaled_font_dimensions, zoom_steps_after_command,
 };
-use liuflow::core::engine::Command;
+use liuflow::core::{
+    dictionary::Dictionary,
+    engine::{Action, Command, Engine, Key},
+    pinyin::PinyinDictionary,
+};
+
+const PINYIN_SOURCE: &str = "VERSION_0.01\n\
+a b z 6 3\n\
+ㄅ ㄆ ㄗ ˊ ˇ\n\
+a 甲 乙 丙 丁 戊 己 庚 辛\n\
+b 壬 甲 癸\n\
+z6 之 注音\n";
+
+fn candidate_engine(candidates: &[&str], with_pinyin: bool) -> Engine {
+    let dictionary = Dictionary::from_json_str(
+        &serde_json::json!({ "chardefs": { "a": candidates } }).to_string(),
+    )
+    .expect("test dictionary should load");
+    let mut engine = Engine::new(dictionary);
+    engine.set_enabled(true);
+    if with_pinyin {
+        engine.set_pinyin_dictionary(Some(
+            PinyinDictionary::from_text(PINYIN_SOURCE).expect("test pinyin data should load"),
+        ));
+    }
+    engine
+}
+
+fn type_code(engine: &mut Engine, code: &str) {
+    for character in code.chars() {
+        engine.process(Key::Character(character));
+    }
+}
 
 #[test]
 fn popup_width_tracks_short_and_long_window_commands() {
@@ -142,4 +174,112 @@ fn candidate_row_keeps_index_and_unicode_text_with_short_code() {
 #[test]
 fn candidate_row_keeps_index_and_unicode_text_without_short_code() {
     assert_eq!(format_candidate_row(2, "中文候選", None), "2. 中文候選");
+}
+
+#[test]
+fn composition_lines_keep_ordinary_liu_code_and_raw_submit_hint() {
+    let mut engine = candidate_engine(&[], false);
+    type_code(&mut engine, "x");
+
+    let lines = composition_lines(&engine);
+
+    assert_eq!(lines[0], "字碼：x");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "無候選；Enter 提交原碼，Esc 取消。")
+    );
+}
+
+#[test]
+fn missing_pinyin_same_sound_query_explains_file_and_never_prompts_raw_submit() {
+    let mut engine = candidate_engine(&["甲", "乙"], false);
+    type_code(&mut engine, "'a");
+
+    let lines = composition_lines(&engine);
+
+    assert_eq!(lines[0], "同音：'a");
+    assert!(lines.iter().any(|line| line.contains("pinyi.txt")));
+    assert!(lines.iter().any(|line| line.contains("Esc 取消")));
+    assert!(!lines.iter().any(|line| line.contains("Enter")));
+}
+
+#[test]
+fn missing_pinyin_zhuyin_query_explains_file_without_tone_or_raw_submit_hint() {
+    let mut engine = candidate_engine(&[], false);
+    type_code(&mut engine, "';z");
+
+    let lines = composition_lines(&engine);
+
+    assert_eq!(lines[0], "注音：");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "未載入 pinyi.txt；Esc 取消。")
+    );
+    assert!(!lines.iter().any(|line| line.contains("聲調")));
+    assert!(!lines.iter().any(|line| line.contains("Enter")));
+}
+
+#[test]
+fn same_sound_lines_show_seed_then_expanded_candidates_and_space_page_hint() {
+    let mut engine = candidate_engine(&["甲", "乙", "丙", "丁", "戊", "己", "庚"], true);
+    type_code(&mut engine, "'a");
+
+    let seed_lines = composition_lines(&engine);
+    assert_eq!(seed_lines[0], "同音：'a");
+    assert!(seed_lines.iter().any(|line| line == "0. 甲  簡:a"));
+    assert!(
+        seed_lines
+            .iter()
+            .any(|line| line.contains("空白查詢／翻頁"))
+    );
+
+    assert_eq!(engine.process(Key::Space), Action::Updated);
+    let expanded_lines = composition_lines(&engine);
+
+    assert!(
+        expanded_lines
+            .iter()
+            .any(|line| line == "第 1 / 2 頁（空白查詢／翻頁）")
+    );
+    assert!(expanded_lines.iter().any(|line| line.starts_with("0. 甲")));
+    assert!(expanded_lines.iter().any(|line| line.contains("數字選字")));
+    assert!(!expanded_lines.iter().any(|line| line.contains("Enter")));
+}
+
+#[test]
+fn zhuyin_lines_show_display_input_then_lookup_and_selection_hints() {
+    let mut engine = candidate_engine(&[], true);
+    type_code(&mut engine, "';z");
+
+    let composing_lines = composition_lines(&engine);
+    assert_eq!(composing_lines[0], "注音：ㄗ");
+    assert!(composing_lines.iter().any(|line| line.contains("聲調")));
+    assert!(composing_lines.iter().any(|line| line.contains("空白")));
+    assert!(!composing_lines.iter().any(|line| line.contains("Enter")));
+
+    assert_eq!(engine.process(Key::Character('6')), Action::Updated);
+    let candidate_lines = composition_lines(&engine);
+    assert_eq!(candidate_lines[0], "注音：ㄗˊ");
+    assert!(candidate_lines.iter().any(|line| line.starts_with("0. 之")));
+    assert!(
+        candidate_lines
+            .iter()
+            .any(|line| line.contains("數字選字；空白選字"))
+    );
+    assert!(!candidate_lines.iter().any(|line| line.contains("Enter")));
+}
+
+#[test]
+fn unknown_reserved_command_never_prompts_to_submit_raw_code() {
+    let mut engine = candidate_engine(&[], false);
+    type_code(&mut engine, ",,,");
+
+    let lines = composition_lines(&engine);
+
+    assert_eq!(lines[0], "字碼：,,,");
+    assert!(lines.iter().any(|line| line.contains("保留命令")));
+    assert!(lines.iter().any(|line| line.contains("Esc 取消")));
+    assert!(!lines.iter().any(|line| line.contains("Enter")));
 }
