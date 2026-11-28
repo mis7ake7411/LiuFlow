@@ -6,7 +6,7 @@ LiuFlow 目前是以 Rust 撰寫的可攜式輸入原型。第一階段先驗證
 
 - `src/core/` 處理字庫、組字狀態、注音資料解析及繁簡轉換，不依賴 Windows API；對應測試放在 `tests/core/`。
 - `src/platform/windows/input/` 處理鍵盤按鍵與快捷鍵、焦點判定及遊戲模式辨識。這些模組只向 Windows 接合層提供判定結果。
-- `src/platform/windows/` 的 `hook.rs` 與 `runtime.rs` 協調鍵盤事件、控制視窗及輸入狀態；`browser_focus.rs`、`send_text.rs`、`commit_queue.rs`、`candidate.rs`、`tray.rs` 分別處理瀏覽器焦點探測、送字、待送文字、候選視窗及系統匣。Windows 私有單元測試放在各模組旁的 `tests.rs` 子檔。
+- `src/platform/windows/` 的 `hook/` 與 `runtime/` 協調鍵盤事件、控制視窗及輸入狀態；`browser_focus/`、`send_text.rs`、`commit_queue/`、`candidate/`、`tray/` 分別處理瀏覽器焦點探測、送字、待送文字、候選視窗及系統匣。有私有單元測試的 Windows 模組將執行程式碼與 `tests.rs` 放在同一資料夾。
 
 ## Windows 原型
 
