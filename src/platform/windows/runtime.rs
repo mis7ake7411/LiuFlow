@@ -33,6 +33,7 @@ const ID_TOGGLE: usize = 1001;
 const ID_EXIT: usize = 1002;
 const ID_MODE: usize = 1003;
 const ID_MIXED_INPUT: usize = 1004;
+const ID_MODE_SWITCH_SHORTCUT: usize = 1005;
 const BN_CLICKED: usize = 0;
 pub(super) const WM_REFRESH: u32 = WM_APP + 1;
 pub(super) const WM_SUBMIT: u32 = WM_APP + 2;
@@ -42,6 +43,45 @@ pub(super) const WM_RUN_COMMAND: u32 = WM_APP + 4;
 const COMMAND_ID_ABOUT: usize = 1;
 const COMMAND_ID_SHORT_WINDOW: usize = 2;
 const COMMAND_ID_LONG_WINDOW: usize = 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ModeSwitchShortcut {
+    ShiftTap,
+    CtrlSpace,
+}
+
+impl Default for ModeSwitchShortcut {
+    fn default() -> Self {
+        Self::ShiftTap
+    }
+}
+
+impl ModeSwitchShortcut {
+    fn toggle(self) -> Self {
+        match self {
+            Self::ShiftTap => Self::CtrlSpace,
+            Self::CtrlSpace => Self::ShiftTap,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::ShiftTap => "Shift",
+            Self::CtrlSpace => "Ctrl+Space",
+        }
+    }
+
+    fn toggle_button_label(self) -> &'static str {
+        match self {
+            Self::ShiftTap => "改用 Ctrl+Space",
+            Self::CtrlSpace => "改用短按 Shift",
+        }
+    }
+
+    pub(super) fn shift_enabled(self) -> bool {
+        self == Self::ShiftTap
+    }
+}
 
 pub(super) fn command_message_id(command: Command) -> WPARAM {
     match command {
@@ -86,7 +126,7 @@ impl CommandKeyRepeatState {
 
 const MAIN_CLASS: &[u16] = &[76, 105, 117, 70, 108, 111, 119, 77, 97, 105, 110, 0];
 const WINDOW_TITLE: &[u16] = &[
-    76, 105, 117, 70, 108, 111, 119, 32, 45, 32, 23255, 20837, 27861, 0,
+    76, 105, 117, 70, 108, 111, 119, 32, 45, 32, 22072, 34662, 31859, 36664, 20837, 27861, 0,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,6 +143,7 @@ pub(super) struct Runtime {
     pub(super) toggle_button: HWND,
     pub(super) mode_button: HWND,
     pub(super) mixed_input_button: HWND,
+    pub(super) mode_switch_button: HWND,
     pub(super) candidate_window: HWND,
     pub(super) candidate_label: HWND,
     pub(super) hook: HHOOK,
@@ -114,6 +155,8 @@ pub(super) struct Runtime {
     pub(super) candidate_width: i32,
     pub(super) modifier_keys_down: [bool; 256],
     pub(super) shift_taps: hook::ShiftTapTracker,
+    pub(super) ctrl_space_keys: hook::CtrlSpaceKeyTracker,
+    pub(super) mode_switch: ModeSwitchShortcut,
     pub(super) status: String,
     pub(super) tray: tray::TrayIcon,
     pub(super) tray_status: Option<String>,
@@ -186,7 +229,7 @@ pub fn run() {
             200,
             200,
             460,
-            270,
+            300,
             0,
             0,
             instance,
@@ -257,12 +300,25 @@ pub fn run() {
             34,
             ID_EXIT,
         );
+        let mode_switch_button = create_control(
+            instance,
+            main_window,
+            "BUTTON",
+            "改用 Ctrl+Space",
+            WS_CHILD | WS_VISIBLE,
+            18,
+            192,
+            220,
+            34,
+            ID_MODE_SWITCH_SHORTCUT,
+        );
         let (candidate_window, candidate_label) = candidate::create(instance, main_window);
         if status_label == 0
             || toggle_button == 0
             || mode_button == 0
             || mixed_input_button == 0
             || exit_button == 0
+            || mode_switch_button == 0
             || candidate_window == 0
             || candidate_label == 0
         {
@@ -278,6 +334,7 @@ pub fn run() {
             toggle_button,
             mode_button,
             mixed_input_button,
+            mode_switch_button,
             candidate_window,
             candidate_label,
             hook: 0,
@@ -289,6 +346,8 @@ pub fn run() {
             candidate_width: candidate::DEFAULT_POPUP_WIDTH,
             modifier_keys_down: [false; 256],
             shift_taps: hook::ShiftTapTracker::default(),
+            ctrl_space_keys: hook::CtrlSpaceKeyTracker::default(),
+            mode_switch: ModeSwitchShortcut::default(),
             status: format!(
                 "已載入字庫：{} 筆字碼。按「啟用」開始。",
                 dictionary_path.display()
@@ -341,7 +400,10 @@ pub(super) fn refresh_window() {
         } else {
             "關閉"
         };
-        let input_state = format!("模式：{mode}；混合輸入：{mixed_input}");
+        let input_state = format!(
+            "模式：{mode}；混合輸入：{mixed_input}；切換鍵：{}",
+            runtime.mode_switch.label()
+        );
         let status = format_window_status(
             &runtime.status,
             &input_state,
@@ -363,11 +425,13 @@ pub(super) fn refresh_window() {
         } else {
             "混合輸入：關閉"
         });
+        let mode_switch_button = wide(runtime.mode_switch.toggle_button_label());
         unsafe {
             SetWindowTextW(runtime.status_label, status.as_ptr());
             SetWindowTextW(runtime.toggle_button, toggle.as_ptr());
             SetWindowTextW(runtime.mode_button, mode_button.as_ptr());
             SetWindowTextW(runtime.mixed_input_button, mixed_input_button.as_ptr());
+            SetWindowTextW(runtime.mode_switch_button, mode_switch_button.as_ptr());
         }
         candidate::refresh(runtime);
     });
@@ -491,6 +555,7 @@ unsafe extern "system" fn window_proc(
                     ID_TOGGLE => toggle_enabled(),
                     ID_MODE => toggle_input_mode(),
                     ID_MIXED_INPUT => toggle_mixed_input(),
+                    ID_MODE_SWITCH_SHORTCUT => toggle_mode_switch_shortcut(),
                     ID_EXIT => unsafe {
                         DestroyWindow(window);
                     },
@@ -692,9 +757,22 @@ pub(super) fn enqueue_commit(
     };
 }
 
-fn clear_pending_commits(runtime: &mut Runtime) {
+pub(super) fn clear_pending_commits(runtime: &mut Runtime) {
     runtime.pending_commits.clear();
     runtime.pending_commit_warning = None;
+}
+
+fn clear_shortcut_change_state(
+    engine: &mut Engine,
+    target: &mut Option<FocusTarget>,
+    pending_commits: &mut PendingCommitQueue<FocusTarget>,
+    pending_commit_warning: &mut Option<String>,
+) {
+    let enabled = engine.enabled();
+    engine.set_enabled(enabled);
+    *target = None;
+    pending_commits.clear();
+    *pending_commit_warning = None;
 }
 
 fn toggle_enabled() {
@@ -769,6 +847,33 @@ fn toggle_mixed_input() {
     refresh_window();
 }
 
+fn toggle_mode_switch_shortcut() {
+    RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(runtime) = state.as_mut() else {
+            return;
+        };
+
+        runtime.shift_taps.invalidate_pending();
+        clear_shortcut_change_state(
+            &mut runtime.engine,
+            &mut runtime.target,
+            &mut runtime.pending_commits,
+            &mut runtime.pending_commit_warning,
+        );
+        runtime.mode_switch = runtime.mode_switch.toggle();
+        runtime.status = match runtime.mode_switch {
+            ModeSwitchShortcut::ShiftTap => {
+                "模式切換鍵已設為 Shift；組字與待送文字已清除。".to_owned()
+            }
+            ModeSwitchShortcut::CtrlSpace => {
+                "模式切換鍵已設為 Ctrl+Space；組字與待送文字已清除。".to_owned()
+            }
+        };
+    });
+    refresh_window();
+}
+
 fn is_button_click(wparam: WPARAM, lparam: LPARAM, button: HWND) -> bool {
     let notification = (wparam >> 16) & 0xffff;
     button != 0 && lparam != 0 && lparam as HWND == button && notification == BN_CLICKED
@@ -777,6 +882,71 @@ fn is_button_click(wparam: WPARAM, lparam: LPARAM, button: HWND) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use liuflow::core::{
+        dictionary::Dictionary,
+        engine::{Action, Key},
+    };
+
+    #[test]
+    fn mode_switch_shortcut_defaults_to_shift_and_can_be_changed_to_ctrl_space() {
+        let shortcut = ModeSwitchShortcut::default();
+
+        assert_eq!(shortcut, ModeSwitchShortcut::ShiftTap);
+        assert!(shortcut.shift_enabled());
+        assert_eq!(shortcut.toggle_button_label(), "改用 Ctrl+Space");
+        assert_eq!(shortcut.toggle(), ModeSwitchShortcut::CtrlSpace);
+        assert!(!shortcut.toggle().shift_enabled());
+        assert_eq!(shortcut.toggle().toggle_button_label(), "改用短按 Shift");
+        assert_eq!(shortcut.toggle().toggle(), ModeSwitchShortcut::ShiftTap);
+    }
+
+    #[test]
+    fn changing_shortcut_clears_composition_target_and_queued_commits() {
+        let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
+            .expect("test dictionary should be valid");
+        let mut engine = Engine::new(dictionary);
+        engine.set_enabled(true);
+        assert_eq!(engine.process(Key::Character('a')), Action::Updated);
+        let focus = FocusTarget {
+            foreground: 1,
+            focus: 2,
+            process_id: 3,
+        };
+        let mut target = Some(focus);
+        let mut pending_commits = PendingCommitQueue::default();
+        pending_commits
+            .enqueue(
+                PendingCommit {
+                    target: focus,
+                    text: "a".to_owned(),
+                },
+                || Ok(()),
+            )
+            .expect("test commit should be queued");
+        let mut pending_commit_warning = Some("old warning".to_owned());
+
+        clear_shortcut_change_state(
+            &mut engine,
+            &mut target,
+            &mut pending_commits,
+            &mut pending_commit_warning,
+        );
+
+        assert!(engine.enabled());
+        assert_eq!(engine.mode(), Mode::Chinese);
+        assert_eq!(engine.code(), None);
+        assert_eq!(target, None);
+        assert_eq!(pending_commits.pop_front(), None);
+        assert_eq!(pending_commit_warning, None);
+    }
+
+    #[test]
+    fn window_title_is_liu_flow_wu_xia_mi_input_method() {
+        let title = String::from_utf16(&WINDOW_TITLE[..WINDOW_TITLE.len() - 1])
+            .expect("window title should be valid UTF-16");
+
+        assert_eq!(title, "LiuFlow - 嘸蝦米輸入法");
+    }
 
     #[test]
     fn app_command_message_ids_round_trip_without_accepting_unknown_ids() {

@@ -21,7 +21,10 @@ use windows_sys::Win32::{
     },
 };
 
-use liuflow::core::engine::{Action, Key};
+use liuflow::core::{
+    dictionary::Dictionary,
+    engine::{Action, Engine, Key, Mode},
+};
 
 use super::{
     runtime::{FocusTarget, RUNTIME, WM_REFRESH, WM_RUN_COMMAND, command_message_id},
@@ -42,6 +45,82 @@ pub(super) fn uninstall(hook: HHOOK) {
     if hook != 0 {
         unsafe { UnhookWindowsHookEx(hook) };
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CtrlSpaceAction {
+    PassThrough,
+    Consume,
+    ToggleMode,
+}
+
+#[derive(Default)]
+pub(super) struct CtrlSpaceKeyTracker {
+    space_down: bool,
+    swallowed_space: bool,
+}
+
+impl CtrlSpaceKeyTracker {
+    pub(super) fn update(
+        &mut self,
+        is_down: bool,
+        shortcut_enabled: bool,
+        plain_ctrl_space: bool,
+    ) -> CtrlSpaceAction {
+        if is_down {
+            if self.space_down {
+                if self.swallowed_space {
+                    CtrlSpaceAction::Consume
+                } else {
+                    CtrlSpaceAction::PassThrough
+                }
+            } else if shortcut_enabled && plain_ctrl_space {
+                self.space_down = true;
+                self.swallowed_space = true;
+                CtrlSpaceAction::ToggleMode
+            } else {
+                self.space_down = true;
+                CtrlSpaceAction::PassThrough
+            }
+        } else if self.space_down {
+            self.space_down = false;
+            if self.swallowed_space {
+                self.swallowed_space = false;
+                CtrlSpaceAction::Consume
+            } else {
+                CtrlSpaceAction::PassThrough
+            }
+        } else {
+            CtrlSpaceAction::PassThrough
+        }
+    }
+}
+
+fn is_plain_ctrl_space(modifiers: KeyModifiers) -> bool {
+    modifiers.control && !modifiers.alt && !modifiers.windows && !modifiers.shift
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CtrlSpaceModeSwitchOutcome {
+    Toggled,
+    CancelledComposition,
+}
+
+fn apply_ctrl_space_mode_switch(
+    engine: &mut Engine,
+    expected_target: Option<FocusTarget>,
+    current_target: Option<FocusTarget>,
+) -> CtrlSpaceModeSwitchOutcome {
+    if shift_toggle_decision(engine.code().is_some(), expected_target, current_target)
+        == ShiftToggleDecision::CancelComposition
+    {
+        let enabled = engine.enabled();
+        engine.set_enabled(enabled);
+        return CtrlSpaceModeSwitchOutcome::CancelledComposition;
+    }
+
+    let _discarded_raw_code = engine.toggle_mode();
+    CtrlSpaceModeSwitchOutcome::Toggled
 }
 
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -82,7 +161,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     event.time,
                     &mut runtime.modifier_keys_down,
                 );
-                if shift_tap && runtime.engine.enabled() {
+                if shift_tap && runtime.engine.enabled() && runtime.mode_switch.shift_enabled() {
                     toggle_mode_from_shift(runtime);
                 }
             }
@@ -97,6 +176,31 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             runtime.shift_taps.invalidate_pending();
         }
     });
+
+    if virtual_key as u16 == VK_SPACE {
+        let ctrl_space_action = RUNTIME.with(|state| {
+            let mut binding = state.borrow_mut();
+            let Some(runtime) = binding.as_mut() else {
+                return CtrlSpaceAction::PassThrough;
+            };
+            let modifiers = key_modifiers(virtual_key, event.flags, &runtime.modifier_keys_down);
+            let shortcut_enabled = runtime.engine.enabled()
+                && runtime.mode_switch == super::runtime::ModeSwitchShortcut::CtrlSpace;
+            let action = runtime.ctrl_space_keys.update(
+                is_down,
+                shortcut_enabled,
+                is_plain_ctrl_space(modifiers),
+            );
+            if action == CtrlSpaceAction::ToggleMode {
+                toggle_mode_from_ctrl_space(runtime);
+            }
+            action
+        });
+        match ctrl_space_action {
+            CtrlSpaceAction::ToggleMode | CtrlSpaceAction::Consume => return 1,
+            CtrlSpaceAction::PassThrough => {}
+        }
+    }
 
     if is_up {
         let swallowed = RUNTIME.with(|state| {
@@ -264,6 +368,23 @@ fn toggle_mode_from_shift(runtime: &mut super::runtime::Runtime) {
     unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
 }
 
+fn toggle_mode_from_ctrl_space(runtime: &mut super::runtime::Runtime) {
+    let current_target = current_focus_target();
+    let outcome = apply_ctrl_space_mode_switch(&mut runtime.engine, runtime.target, current_target);
+    runtime.target = None;
+    super::runtime::clear_pending_commits(runtime);
+    runtime.status = match outcome {
+        CtrlSpaceModeSwitchOutcome::Toggled => match runtime.engine.mode() {
+            Mode::Chinese => "已切換至中文模式。".to_owned(),
+            Mode::English => "已切換至英文模式。".to_owned(),
+        },
+        CtrlSpaceModeSwitchOutcome::CancelledComposition => {
+            "組字已取消：前景視窗或焦點已變更，未切換模式。".to_owned()
+        }
+    };
+    unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ShiftToggleDecision {
     ToggleMode,
@@ -368,15 +489,18 @@ pub(super) fn current_modifier_keys() -> [bool; 256] {
 }
 
 fn map_key(virtual_key: u32, flags: u32, pressed: &[bool; 256]) -> Key {
+    map_key_with_modifiers(virtual_key, key_modifiers(virtual_key, flags, pressed))
+}
+
+fn key_modifiers(virtual_key: u32, flags: u32, pressed: &[bool; 256]) -> KeyModifiers {
     let is_letter = (b'A' as u32..=b'Z' as u32).contains(&virtual_key);
-    let modifiers = KeyModifiers {
+    KeyModifiers {
         control: any_key_down(&[VK_CONTROL, VK_LCONTROL, VK_RCONTROL], pressed),
         alt: flags & 0x20 != 0 || any_key_down(&[VK_MENU, VK_LMENU, VK_RMENU], pressed),
         shift: any_key_down(&[VK_SHIFT, VK_LSHIFT, VK_RSHIFT], pressed),
         windows: any_key_down(&[VK_LWIN, VK_RWIN], pressed),
         caps_lock: is_letter && unsafe { GetKeyState(VK_CAPITAL as i32) } & 1 != 0,
-    };
-    map_key_with_modifiers(virtual_key, modifiers)
+    }
 }
 
 fn any_key_down(keys: &[u16], pressed: &[bool; 256]) -> bool {
@@ -1109,5 +1233,129 @@ mod tests {
         assert!(pressed[VK_LCONTROL as usize]);
         tracker.update(VK_LCONTROL, false, 20, &mut pressed);
         assert!(!pressed[VK_LCONTROL as usize]);
+    }
+
+    #[test]
+    fn plain_ctrl_space_rejects_alt_windows_and_shift_modifiers() {
+        assert!(is_plain_ctrl_space(KeyModifiers {
+            control: true,
+            ..KeyModifiers::default()
+        }));
+        for modifier in [
+            KeyModifiers {
+                control: true,
+                alt: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers {
+                control: true,
+                windows: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers {
+                control: true,
+                shift: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers::default(),
+        ] {
+            assert!(!is_plain_ctrl_space(modifier));
+        }
+    }
+
+    #[test]
+    fn disabled_ctrl_space_setting_passes_space_press_and_release() {
+        let mut tracker = CtrlSpaceKeyTracker::default();
+
+        assert_eq!(
+            tracker.update(true, false, true),
+            CtrlSpaceAction::PassThrough
+        );
+        assert_eq!(
+            tracker.update(false, false, false),
+            CtrlSpaceAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn modified_space_press_does_not_become_ctrl_space_on_a_repeat() {
+        let mut tracker = CtrlSpaceKeyTracker::default();
+
+        assert_eq!(
+            tracker.update(true, true, false),
+            CtrlSpaceAction::PassThrough
+        );
+        assert_eq!(
+            tracker.update(true, true, true),
+            CtrlSpaceAction::PassThrough
+        );
+        assert_eq!(
+            tracker.update(false, true, true),
+            CtrlSpaceAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn ctrl_space_switches_once_and_consumes_repeats_and_key_up() {
+        let mut tracker = CtrlSpaceKeyTracker::default();
+
+        assert_eq!(
+            tracker.update(true, true, true),
+            CtrlSpaceAction::ToggleMode
+        );
+        assert_eq!(tracker.update(true, true, true), CtrlSpaceAction::Consume);
+        assert_eq!(tracker.update(true, true, false), CtrlSpaceAction::Consume);
+        assert_eq!(
+            tracker.update(false, false, false),
+            CtrlSpaceAction::Consume
+        );
+        assert_eq!(
+            tracker.update(false, true, false),
+            CtrlSpaceAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn ctrl_space_mode_switch_discards_raw_code_and_clears_composition() {
+        let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
+            .expect("test dictionary should be valid");
+        let mut engine = Engine::new(dictionary);
+        engine.set_enabled(true);
+        assert_eq!(engine.process(Key::Character('a')), Action::Updated);
+        assert_eq!(engine.code(), Some("a"));
+        let target = FocusTarget {
+            foreground: 1,
+            focus: 2,
+            process_id: 3,
+        };
+
+        assert_eq!(
+            apply_ctrl_space_mode_switch(&mut engine, Some(target), Some(target)),
+            CtrlSpaceModeSwitchOutcome::Toggled
+        );
+        assert_eq!(engine.mode(), Mode::English);
+        assert_eq!(engine.code(), None);
+    }
+
+    #[test]
+    fn ctrl_space_cancels_composition_without_switching_after_focus_changes() {
+        let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
+            .expect("test dictionary should be valid");
+        let mut engine = Engine::new(dictionary);
+        engine.set_enabled(true);
+        assert_eq!(engine.process(Key::Character('a')), Action::Updated);
+        let target = FocusTarget {
+            foreground: 1,
+            focus: 2,
+            process_id: 3,
+        };
+        let changed_target = FocusTarget { focus: 4, ..target };
+
+        assert_eq!(
+            apply_ctrl_space_mode_switch(&mut engine, Some(target), Some(changed_target)),
+            CtrlSpaceModeSwitchOutcome::CancelledComposition
+        );
+        assert_eq!(engine.mode(), Mode::Chinese);
+        assert_eq!(engine.code(), None);
     }
 }
