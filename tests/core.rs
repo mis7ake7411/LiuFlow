@@ -12,3 +12,5 @@ mod phonetic;
 mod phonetic_tests;
 #[path = "core/pinyin.rs"]
 mod pinyin;
+#[path = "core/settings.rs"]
+mod settings;
