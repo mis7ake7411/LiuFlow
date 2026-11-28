@@ -11,6 +11,7 @@ pub struct PinyinDictionary {
     entries: HashMap<String, Vec<String>>,
     rows: Vec<PinyinRow>,
     reverse_index: HashMap<String, Vec<String>>,
+    key_to_pronunciation: HashMap<char, String>,
 }
 
 #[derive(Debug)]
@@ -146,6 +147,7 @@ impl PinyinDictionary {
             entries: HashMap::new(),
             rows: Vec::new(),
             reverse_index: HashMap::new(),
+            key_to_pronunciation: HashMap::new(),
         };
 
         for (zero_based_line, line) in lines {
@@ -191,6 +193,8 @@ impl PinyinDictionary {
             dictionary.entries.insert(code.to_owned(), candidates);
         }
 
+        dictionary.key_to_pronunciation = key_to_pronunciation;
+
         Ok(dictionary)
     }
 
@@ -202,6 +206,19 @@ impl PinyinDictionary {
     /// Returns the distinct Zhuyin pronunciations recorded for an exact candidate.
     pub fn pronunciations_for(&self, candidate: &str) -> Option<&[String]> {
         self.reverse_index.get(candidate).map(Vec::as_slice)
+    }
+
+    /// Converts physical keys to the Zhuyin symbols declared by the source header.
+    pub fn display_code(&self, code: &str) -> String {
+        let mut display = String::new();
+        for key in code.chars() {
+            if let Some(symbol) = self.key_to_pronunciation.get(&key.to_ascii_lowercase()) {
+                display.push_str(symbol);
+            } else {
+                display.push(key);
+            }
+        }
+        display
     }
 
     /// Returns same-sound candidates in source behavior order.

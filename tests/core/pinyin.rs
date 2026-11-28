@@ -16,6 +16,16 @@ fn parses_crlf_and_preserves_candidate_file_order() {
 }
 
 #[test]
+fn displays_key_codes_using_the_original_zhuyin_header() {
+    let source = format!("{HEADER}ab 甲\n");
+    let dictionary = PinyinDictionary::from_text(&source).expect("valid dictionary should load");
+
+    assert_eq!(dictionary.display_code("ab"), "ㄅㄆ");
+    assert_eq!(dictionary.display_code("AB"), "ㄅㄆ");
+    assert_eq!(dictionary.display_code("a?b"), "ㄅ?ㄆ");
+}
+
+#[test]
 fn reverse_lookup_maps_candidates_to_unique_pronunciations_in_source_order() {
     let source = format!("{HEADER}a 甲 乙\nb 丙 甲\na 丁 甲\n");
     let dictionary = PinyinDictionary::from_text(&source).expect("valid dictionary should load");

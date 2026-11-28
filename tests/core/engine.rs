@@ -1,6 +1,7 @@
 use liuflow::core::{
     dictionary::Dictionary,
     engine::{Action, Command, Engine, Key, Mode, OutputScript},
+    pinyin::PinyinDictionary,
 };
 
 fn engine() -> Engine {
@@ -23,6 +24,22 @@ fn engine_with_candidates(count: usize) -> Engine {
     .expect("test dictionary should load");
     let mut engine = Engine::new(dictionary);
     engine.set_enabled(true);
+    engine
+}
+
+fn pinyin_dictionary() -> PinyinDictionary {
+    let source = "VERSION_0.01\nz o 6 2 j 4 - 3 a b q u 8\nㄗ ㄛ ˊ ㄉ ㄧ ˋ ㄦ ˇ ㄅ ㄆ ㄍ ㄨ ㄚ\nzo6 肥\nzo 無調\n2jo4 對\n-3 爾\nzj86 候選\nqj86 新候選\na 甲 乙 丙 丁 戊 己 庚 辛\nb 壬 甲 癸\n";
+    PinyinDictionary::from_text(source).expect("test pinyin dictionary should load")
+}
+
+fn engine_with_pinyin() -> Engine {
+    let dictionary = Dictionary::from_json_str(
+        r#"{"chardefs":{"a":["甲","乙","丙","丁","戊","己","庚"],"b":["乙"]}}"#,
+    )
+    .expect("test dictionary should load");
+    let mut engine = Engine::new(dictionary);
+    engine.set_enabled(true);
+    engine.set_pinyin_dictionary(Some(pinyin_dictionary()));
     engine
 }
 
@@ -440,7 +457,28 @@ fn reserved_prefixes_are_never_committed_by_enter_even_on_repeat() {
         assert_eq!(engine.code(), Some(prefix), "{prefix}");
         assert_eq!(engine.process(Key::Enter), Action::Updated, "{prefix}");
         assert_eq!(engine.code(), Some(prefix), "{prefix}");
+        assert_eq!(
+            engine.process(Key::Shortcut),
+            Action::PassThrough,
+            "{prefix}"
+        );
+        assert_eq!(engine.code(), Some(prefix), "{prefix}");
     }
+}
+
+#[test]
+fn single_quote_queries_without_pinyin_data_never_expose_candidates_or_raw_commits() {
+    let mut engine = engine();
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character('a'));
+
+    assert!(!engine.pinyin_available());
+    assert_eq!(engine.candidates(), None);
+    assert_eq!(engine.process(Key::Space), Action::Updated);
+    assert_eq!(engine.process(Key::Digit(0)), Action::Updated);
+    assert_eq!(engine.process(Key::Enter), Action::Updated);
+    assert_eq!(engine.code(), Some("'a"));
+    assert_eq!(engine.toggle_mode(), None);
 }
 
 #[test]
@@ -456,6 +494,317 @@ fn reserved_prefixes_are_not_committed_when_toggling_from_chinese_mode() {
         assert_eq!(engine.code(), None);
         assert_eq!(engine.toggle_mode(), None, "{prefix}");
         assert_eq!(engine.mode(), Mode::Chinese);
+    }
+}
+
+#[test]
+fn optional_pinyin_data_exposes_query_metadata_and_pronunciations() {
+    let mut engine = engine_with_pinyin();
+    assert!(engine.pinyin_available());
+    assert_eq!(engine.query_kind(), liuflow::core::engine::QueryKind::Liu);
+    assert_eq!(
+        engine.pronunciations_for("肥"),
+        Some(["ㄗㄛˊ".to_owned()].as_slice())
+    );
+
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character('a'));
+    assert_eq!(
+        engine.query_kind(),
+        liuflow::core::engine::QueryKind::SameSound
+    );
+    assert_eq!(engine.composition_display(), "'a");
+}
+
+#[test]
+fn same_sound_space_expands_visible_seed_pages_and_then_cycles_cached_pages() {
+    let mut engine = engine_with_pinyin();
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character('a'));
+
+    assert_eq!(engine.candidates().unwrap()[0], "甲");
+    assert_eq!(engine.process(Key::Space), Action::Updated);
+    assert_eq!(
+        engine.visible_candidates().unwrap(),
+        ["甲", "乙", "丙", "丁", "戊", "己"]
+    );
+    assert_eq!(engine.candidate_page_info(), (0, 2));
+
+    assert_eq!(engine.process(Key::Space), Action::Updated);
+    assert_eq!(
+        engine.visible_candidates().unwrap(),
+        ["庚", "辛", "壬", "癸"]
+    );
+    assert_eq!(engine.candidate_page_info(), (1, 2));
+    assert_eq!(engine.process(Key::NextPage), Action::Updated);
+    assert_eq!(engine.visible_candidates().unwrap()[0], "甲");
+    assert_eq!(
+        engine.process(Key::Digit(0)),
+        Action::Commit("甲".to_owned())
+    );
+}
+
+#[test]
+fn same_sound_expansion_uses_the_first_seed_visible_on_the_current_page() {
+    let dictionary = Dictionary::from_json_str(
+        r#"{"chardefs":{"a":["seed-0","seed-1","seed-2","seed-3","seed-4","seed-5","seed-6"]}}"#,
+    )
+    .expect("test dictionary should load");
+    let pinyin = PinyinDictionary::from_text(
+        "VERSION_0.01\nb c\nㄅ ㄆ\nc seed-6 related-0 related-1 related-2 related-3 related-4 related-5\n",
+    )
+    .expect("test pinyin dictionary should load");
+    let mut engine = Engine::new(dictionary);
+    engine.set_enabled(true);
+    engine.set_pinyin_dictionary(Some(pinyin));
+
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character('a'));
+    engine.process(Key::NextPage);
+    assert_eq!(engine.visible_candidates().unwrap(), ["seed-6"]);
+    assert_eq!(engine.process(Key::Space), Action::Updated);
+    assert_eq!(engine.visible_candidates().unwrap()[0], "seed-6");
+}
+
+#[test]
+fn same_sound_seed_selection_suffix_lookup_edit_and_cancel_keep_legacy_rules() {
+    let mut engine = engine_with_pinyin();
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character('a'));
+    assert_eq!(
+        engine.process(Key::Digit(1)),
+        Action::Commit("乙".to_owned())
+    );
+
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character('a'));
+    engine.process(Key::Space);
+    engine.process(Key::Backspace);
+    assert_eq!(engine.code(), Some("'"));
+    assert_eq!(engine.candidates(), None);
+    assert_eq!(engine.process(Key::Escape), Action::Cancelled);
+    assert_eq!(engine.code(), None);
+
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character('a'));
+    engine.process(Key::Character('v'));
+    assert_eq!(engine.visible_candidates().unwrap(), ["乙"]);
+    assert_eq!(
+        engine.process(Key::Digit(0)),
+        Action::Commit("乙".to_owned())
+    );
+}
+
+#[test]
+fn zhuyin_numeric_keys_build_until_tone_then_select_and_use_output_script() {
+    let mut engine = engine_with_pinyin();
+    engine.set_output_script(OutputScript::Simplified);
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character(';'));
+    assert_eq!(
+        engine.query_kind(),
+        liuflow::core::engine::QueryKind::Zhuyin
+    );
+
+    assert_eq!(engine.process(Key::Digit(2)), Action::Updated);
+    assert_eq!(engine.process(Key::Character('J')), Action::Updated);
+    assert_eq!(engine.process(Key::Character('o')), Action::Updated);
+    assert_eq!(engine.candidates(), None);
+    assert_eq!(engine.process(Key::Digit(4)), Action::Updated);
+    assert_eq!(engine.composition_display(), "ㄉㄧㄛˋ");
+    assert_eq!(engine.visible_candidates().unwrap(), ["對"]);
+    let ready_code = engine.code().unwrap().to_owned();
+    assert_eq!(engine.process(Key::Digit(9)), Action::Updated);
+    assert_eq!(engine.process(Key::Character('q')), Action::Updated);
+    assert_eq!(engine.code(), Some(ready_code.as_str()));
+    assert_eq!(
+        engine.process(Key::Digit(0)),
+        Action::Commit("对".to_owned())
+    );
+}
+
+#[test]
+fn zhuyin_first_tone_requires_two_spaces_and_queries_without_a_tone_suffix() {
+    let mut engine = engine_with_pinyin();
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character(';'));
+    engine.process(Key::Character('Z'));
+    engine.process(Key::Character('o'));
+
+    assert_eq!(engine.process(Key::Space), Action::Updated);
+    assert_eq!(engine.visible_candidates().unwrap(), ["無調"]);
+    assert_eq!(
+        engine.process(Key::Space),
+        Action::Commit("無調".to_owned())
+    );
+}
+
+#[test]
+fn zhuyin_other_key_cancels_and_passes_through_before_and_after_lookup() {
+    for ready in [false, true] {
+        let mut engine = engine_with_pinyin();
+        engine.process(Key::Character('\''));
+        engine.process(Key::Character(';'));
+        engine.process(Key::Character('z'));
+        if ready {
+            engine.process(Key::Character('o'));
+            engine.process(Key::Digit(6));
+            assert_eq!(engine.visible_candidates().unwrap(), ["肥"]);
+        } else {
+            assert_eq!(engine.candidates(), None);
+        }
+
+        let code = engine.code().unwrap().to_owned();
+        let display = engine.composition_display();
+        let candidates = engine.candidates().map(<[String]>::to_vec);
+        assert_eq!(engine.process(Key::Shortcut), Action::PassThrough);
+        assert_eq!(engine.code(), Some(code.as_str()), "ready={ready}");
+        assert_eq!(engine.composition_display(), display, "ready={ready}");
+        assert_eq!(engine.candidates(), candidates.as_deref(), "ready={ready}");
+        assert_eq!(engine.process(Key::Enter), Action::Updated);
+        assert_eq!(engine.code(), Some(code.as_str()), "ready={ready}");
+        assert_eq!(engine.candidates(), candidates.as_deref(), "ready={ready}");
+
+        assert_eq!(
+            engine.process(Key::Other),
+            Action::CancelledPassThrough,
+            "ready={ready}"
+        );
+        assert_eq!(engine.code(), None, "ready={ready}");
+        assert_eq!(engine.candidates(), None, "ready={ready}");
+        assert_eq!(engine.composition_display(), "", "ready={ready}");
+        assert_eq!(
+            engine.query_kind(),
+            liuflow::core::engine::QueryKind::Liu,
+            "ready={ready}"
+        );
+    }
+}
+
+#[test]
+fn zhuyin_keys_normalize_category_order_replace_duplicates_and_backspace() {
+    let mut engine = engine_with_pinyin();
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character(';'));
+    engine.process(Key::Character('8'));
+    engine.process(Key::Character('j'));
+    engine.process(Key::Character('z'));
+    engine.process(Key::Character('q'));
+    assert_eq!(engine.composition_display(), "ㄍㄧㄚ");
+    assert_eq!(engine.code(), Some("';qj8"));
+
+    assert_eq!(engine.process(Key::Digit(6)), Action::Updated);
+    assert_eq!(engine.candidates().unwrap(), ["新候選"]);
+    assert_eq!(engine.process(Key::Backspace), Action::Updated);
+    assert_eq!(engine.composition_display(), "ㄍㄧㄚ");
+    assert_eq!(engine.candidates(), None);
+    assert_eq!(engine.process(Key::Backspace), Action::Updated);
+    assert_eq!(engine.composition_display(), "ㄍㄧ");
+}
+
+#[test]
+fn zhuyin_escape_enter_settings_and_missing_data_never_commit_raw_prefixes() {
+    let mut engine = engine_with_pinyin();
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character(';'));
+    engine.process(Key::Character('z'));
+    assert_eq!(engine.process(Key::Enter), Action::Updated);
+    assert_eq!(engine.code(), Some("';z"));
+    assert_eq!(engine.process(Key::Backspace), Action::Updated);
+    assert_eq!(engine.process(Key::Backspace), Action::Updated);
+    assert_eq!(
+        engine.query_kind(),
+        liuflow::core::engine::QueryKind::SameSound
+    );
+    assert_eq!(engine.process(Key::Backspace), Action::Cancelled);
+
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character(';'));
+    engine.process(Key::Character('z'));
+    engine.set_pinyin_dictionary(None);
+    assert!(!engine.pinyin_available());
+    assert_eq!(engine.code(), None);
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character(';'));
+    engine.process(Key::Character('z'));
+    assert_eq!(engine.candidates(), None);
+    assert_eq!(engine.process(Key::Enter), Action::Updated);
+    assert_eq!(engine.process(Key::Escape), Action::Cancelled);
+}
+
+#[test]
+fn mode_enable_output_and_dictionary_settings_clear_phonetic_composition() {
+    let mut engine = engine_with_pinyin();
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character(';'));
+    engine.process(Key::Character('z'));
+    engine.set_mixed_input(true);
+    assert_eq!(engine.code(), None);
+
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character(';'));
+    engine.process(Key::Character('z'));
+    engine.set_output_script(OutputScript::Simplified);
+    assert_eq!(engine.code(), None);
+
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character(';'));
+    engine.process(Key::Character('z'));
+    assert_eq!(engine.toggle_mode(), None);
+    assert_eq!(engine.code(), None);
+    engine.toggle_mode();
+
+    engine.process(Key::Character('\''));
+    engine.process(Key::Character(';'));
+    engine.process(Key::Character('z'));
+    engine.set_enabled(false);
+    assert_eq!(engine.code(), None);
+}
+
+#[test]
+fn real_local_pinyi_rows_support_zhuyin_codes_when_fixture_is_available() {
+    use std::{fs, path::Path};
+
+    let path = Path::new("docs/pinyi.txt");
+    if !path.exists() {
+        return;
+    }
+    let pinyin = PinyinDictionary::from_text(
+        &fs::read_to_string(path).expect("local pinyi file should be readable"),
+    )
+    .expect("local pinyi file should parse");
+    let dictionary =
+        Dictionary::from_json_str(r#"{"chardefs":{}}"#).expect("test dictionary should load");
+    let mut engine = Engine::new(dictionary);
+    engine.set_enabled(true);
+    engine.set_pinyin_dictionary(Some(pinyin));
+
+    for (keys, expected, display) in [
+        (vec![Key::Character('-'), Key::Digit(3)], "爾", "ㄦˇ"),
+        (
+            vec![
+                Key::Digit(2),
+                Key::Character('j'),
+                Key::Character('o'),
+                Key::Digit(4),
+            ],
+            "對",
+            "ㄉㄨㄟˋ",
+        ),
+        (
+            vec![Key::Character('z'), Key::Character('o'), Key::Digit(6)],
+            "肥",
+            "ㄈㄟˊ",
+        ),
+    ] {
+        engine.process(Key::Character('\''));
+        engine.process(Key::Character(';'));
+        for key in keys {
+            assert_eq!(engine.process(key), Action::Updated);
+        }
+        assert_eq!(engine.composition_display(), display);
+        assert_eq!(engine.visible_candidates().unwrap()[0], expected);
+        engine.process(Key::Escape);
     }
 }
 
