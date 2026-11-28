@@ -9,8 +9,8 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDI_APPLICATION, LoadIconW,
-            MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, SetForegroundWindow, TPM_RETURNCMD,
-            TPM_RIGHTBUTTON, TrackPopupMenu, WM_CONTEXTMENU, WM_NULL, WM_RBUTTONUP,
+            MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, SetForegroundWindow,
+            TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_CONTEXTMENU, WM_NULL, WM_RBUTTONUP,
         },
     },
 };
@@ -26,6 +26,7 @@ const ID_SELECT_CHINESE: u32 = 4003;
 const ID_SELECT_ENGLISH: u32 = 4004;
 const ID_TOGGLE_MIXED_INPUT: u32 = 4005;
 const ID_EXIT: u32 = 4006;
+const ID_TOGGLE_GAME_MODE: u32 = 4007;
 const TASKBAR_CREATED: &[u16] = &[
     84, 97, 115, 107, 98, 97, 114, 67, 114, 101, 97, 116, 101, 100, 0,
 ];
@@ -34,6 +35,7 @@ const TASKBAR_CREATED: &[u16] = &[
 pub(super) enum TrayCommand {
     ShowMainWindow,
     ToggleEnabled,
+    ToggleGameMode,
     SelectChinese,
     SelectEnglish,
     ToggleMixedInput,
@@ -51,6 +53,7 @@ struct MenuEntry {
     id: u32,
     separator: bool,
     checked: bool,
+    enabled: bool,
 }
 
 impl MenuEntry {
@@ -60,6 +63,17 @@ impl MenuEntry {
             id,
             separator: false,
             checked,
+            enabled: true,
+        }
+    }
+
+    fn disabled_item(label: &'static str, id: u32, checked: bool) -> Self {
+        Self {
+            label,
+            id,
+            separator: false,
+            checked,
+            enabled: false,
         }
     }
 
@@ -69,6 +83,7 @@ impl MenuEntry {
             id: 0,
             separator: true,
             checked: false,
+            enabled: true,
         }
     }
 }
@@ -174,13 +189,14 @@ pub(super) fn show_context_menu(
     enabled: bool,
     mode: Mode,
     mixed_input: bool,
+    game_mode: bool,
 ) -> Option<TrayCommand> {
     let menu = unsafe { CreatePopupMenu() };
     if menu == 0 {
         return None;
     }
 
-    for entry in menu_entries(enabled, mode, mixed_input) {
+    for entry in menu_entries(enabled, mode, mixed_input, game_mode) {
         let added = if entry.separator {
             unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, null()) }
         } else {
@@ -189,7 +205,9 @@ pub(super) fn show_context_menu(
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
-            let flags = MF_STRING | if entry.checked { MF_CHECKED } else { 0 };
+            let flags = MF_STRING
+                | if entry.checked { MF_CHECKED } else { 0 }
+                | if entry.enabled { 0 } else { MF_GRAYED };
             unsafe { AppendMenuW(menu, flags, entry.id as usize, label.as_ptr()) }
         };
         if added == 0 {
@@ -223,7 +241,7 @@ pub(super) fn show_context_menu(
     command_from_menu_id(selected as u32)
 }
 
-fn menu_entries(enabled: bool, mode: Mode, mixed_input: bool) -> [MenuEntry; 8] {
+fn menu_entries(enabled: bool, mode: Mode, mixed_input: bool, game_mode: bool) -> [MenuEntry; 9] {
     let toggle_label = if enabled {
         "停用 LiuFlow"
     } else {
@@ -235,10 +253,16 @@ fn menu_entries(enabled: bool, mode: Mode, mixed_input: bool) -> [MenuEntry; 8] 
         "混合輸入：開啟"
     };
     let [chinese_mode, english_mode] = mode_menu_entries(mode);
+    let game_mode_item = if enabled {
+        MenuEntry::item("遊戲模式", ID_TOGGLE_GAME_MODE, game_mode)
+    } else {
+        MenuEntry::disabled_item("遊戲模式", ID_TOGGLE_GAME_MODE, game_mode)
+    };
     [
         MenuEntry::item("顯示主視窗", ID_SHOW_MAIN_WINDOW, false),
         MenuEntry::separator(),
         MenuEntry::item(toggle_label, ID_TOGGLE_ENABLED, false),
+        game_mode_item,
         chinese_mode,
         english_mode,
         MenuEntry::item(mixed_input_label, ID_TOGGLE_MIXED_INPUT, false),
@@ -258,6 +282,7 @@ pub(super) fn command_from_menu_id(id: u32) -> Option<TrayCommand> {
     match id {
         ID_SHOW_MAIN_WINDOW => Some(TrayCommand::ShowMainWindow),
         ID_TOGGLE_ENABLED => Some(TrayCommand::ToggleEnabled),
+        ID_TOGGLE_GAME_MODE => Some(TrayCommand::ToggleGameMode),
         ID_SELECT_CHINESE => Some(TrayCommand::SelectChinese),
         ID_SELECT_ENGLISH => Some(TrayCommand::SelectEnglish),
         ID_TOGGLE_MIXED_INPUT => Some(TrayCommand::ToggleMixedInput),
@@ -289,6 +314,10 @@ mod tests {
             Some(TrayCommand::ToggleEnabled)
         );
         assert_eq!(
+            command_from_menu_id(ID_TOGGLE_GAME_MODE),
+            Some(TrayCommand::ToggleGameMode)
+        );
+        assert_eq!(
             command_from_menu_id(ID_SELECT_CHINESE),
             Some(TrayCommand::SelectChinese)
         );
@@ -302,7 +331,7 @@ mod tests {
         );
         assert_eq!(command_from_menu_id(ID_EXIT), Some(TrayCommand::Exit));
         assert_eq!(command_from_menu_id(0), None);
-        for button_id in 1001..=1004 {
+        for button_id in 1001..=1005 {
             assert_eq!(command_from_menu_id(button_id), None);
         }
     }
@@ -333,6 +362,29 @@ mod tests {
                 (ID_SELECT_ENGLISH, "英文模式", false, english_checked)
             );
         }
+    }
+
+    #[test]
+    fn game_mode_menu_item_reflects_lock_state_and_requires_enabled_input() {
+        for (enabled, game_mode, item_enabled) in [
+            (true, false, true),
+            (true, true, true),
+            (false, false, false),
+        ] {
+            let entries = menu_entries(enabled, Mode::English, false, game_mode);
+            let item = entries
+                .iter()
+                .find(|entry| entry.id == ID_TOGGLE_GAME_MODE)
+                .expect("game mode menu item should be present");
+
+            assert_eq!(item.label, "遊戲模式");
+            assert_eq!(item.checked, game_mode);
+            assert_eq!(item.enabled, item_enabled);
+        }
+        assert_eq!(
+            command_from_menu_id(ID_TOGGLE_GAME_MODE),
+            Some(TrayCommand::ToggleGameMode)
+        );
     }
 
     #[test]

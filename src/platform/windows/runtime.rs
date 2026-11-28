@@ -39,6 +39,7 @@ pub(super) const WM_REFRESH: u32 = WM_APP + 1;
 pub(super) const WM_SUBMIT: u32 = WM_APP + 2;
 pub(super) const WM_TRAY_CALLBACK: u32 = WM_APP + 3;
 pub(super) const WM_RUN_COMMAND: u32 = WM_APP + 4;
+pub(super) const WM_SET_GAME_MODE: u32 = WM_APP + 5;
 
 const COMMAND_ID_ABOUT: usize = 1;
 const COMMAND_ID_SHORT_WINDOW: usize = 2;
@@ -186,6 +187,8 @@ impl FocusTarget {
 
 pub(super) struct Runtime {
     pub(super) engine: Engine,
+    pub(super) game_mode: bool,
+    pub(super) game_mode_commands: hook::GameModeCommandRecognizer,
     pub(super) main_window: HWND,
     pub(super) status_label: HWND,
     pub(super) toggle_button: HWND,
@@ -381,6 +384,8 @@ pub fn run() {
 
         let runtime = Runtime {
             engine: Engine::new(dictionary),
+            game_mode: false,
+            game_mode_commands: hook::GameModeCommandRecognizer::default(),
             main_window,
             status_label,
             toggle_button,
@@ -622,9 +627,9 @@ unsafe extern "system" fn window_proc(
         }
         WM_TRAY_CALLBACK => {
             if tray::is_context_menu_notification(lparam) {
-                if let Some((enabled, mode, mixed_input)) = tray_menu_state() {
+                if let Some((enabled, mode, mixed_input, game_mode)) = tray_menu_state() {
                     if let Some(command) =
-                        tray::show_context_menu(window, enabled, mode, mixed_input)
+                        tray::show_context_menu(window, enabled, mode, mixed_input, game_mode)
                     {
                         dispatch_tray_command(command, window);
                     }
@@ -651,6 +656,15 @@ unsafe extern "system" fn window_proc(
                 });
                 refresh_window();
             }
+            0
+        }
+        WM_SET_GAME_MODE => {
+            RUNTIME.with(|state| {
+                if let Some(runtime) = state.borrow_mut().as_mut() {
+                    set_game_mode(runtime, wparam != 0);
+                }
+            });
+            refresh_window();
             0
         }
         WM_CLOSE => {
@@ -726,13 +740,14 @@ fn execute_command(command: Command) {
     }
 }
 
-fn tray_menu_state() -> Option<(bool, Mode, bool)> {
+fn tray_menu_state() -> Option<(bool, Mode, bool, bool)> {
     RUNTIME.with(|state| {
         state.borrow().as_ref().map(|runtime| {
             (
                 runtime.engine.enabled(),
                 runtime.engine.mode(),
                 runtime.engine.mixed_input(),
+                runtime.game_mode,
             )
         })
     })
@@ -745,6 +760,7 @@ fn dispatch_tray_command(command: TrayCommand, window: HWND) {
             SetForegroundWindow(window);
         },
         TrayCommand::ToggleEnabled => toggle_enabled(),
+        TrayCommand::ToggleGameMode => toggle_game_mode(),
         TrayCommand::SelectChinese => select_input_mode(Mode::Chinese),
         TrayCommand::SelectEnglish => select_input_mode(Mode::English),
         TrayCommand::ToggleMixedInput => toggle_mixed_input(),
@@ -755,14 +771,32 @@ fn dispatch_tray_command(command: TrayCommand, window: HWND) {
 }
 
 fn select_input_mode(mode: Mode) {
-    let needs_toggle = RUNTIME.with(|state| {
-        state
-            .borrow()
-            .as_ref()
-            .is_some_and(|runtime| runtime.engine.mode() != mode)
+    RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(runtime) = state.as_mut() else {
+            return;
+        };
+        select_input_mode_state(runtime, mode);
     });
-    if needs_toggle {
-        toggle_input_mode();
+    refresh_window();
+}
+
+fn select_input_mode_state(runtime: &mut Runtime, mode: Mode) {
+    runtime.game_mode_commands.reset();
+    let was_game_mode = runtime.game_mode;
+    if was_game_mode {
+        set_game_mode(runtime, false);
+    }
+    if runtime.engine.mode() != mode {
+        runtime.shift_taps.invalidate_pending();
+        let _discarded_raw_code = runtime.engine.toggle_mode();
+        runtime.target = None;
+        runtime.focus_passthrough.reset();
+        clear_pending_commits(runtime);
+        runtime.status = match mode {
+            Mode::Chinese => "已切換至中文模式。".to_owned(),
+            Mode::English => "已切換至英文模式。".to_owned(),
+        };
     }
 }
 
@@ -856,6 +890,56 @@ fn clear_shortcut_change_state(
     *pending_commit_warning = None;
 }
 
+pub(super) fn set_game_mode(runtime: &mut Runtime, game_mode: bool) -> bool {
+    if game_mode && !runtime.engine.enabled() {
+        return false;
+    }
+    if !game_mode && !runtime.game_mode {
+        return false;
+    }
+
+    let needs_english = runtime.engine.mode() != Mode::English;
+    if runtime.game_mode == game_mode && !needs_english {
+        return false;
+    }
+
+    runtime.game_mode = game_mode;
+    let enabled = runtime.engine.enabled();
+    runtime.engine.set_enabled(enabled);
+    if needs_english {
+        let _discarded_raw_code = runtime.engine.toggle_mode();
+    }
+    runtime.target = None;
+    runtime.focus_passthrough.reset();
+    clear_pending_commits(runtime);
+    runtime.shift_taps.reset();
+    runtime.ctrl_space_keys.reset();
+    runtime.game_mode_commands.reset();
+    runtime.status = if game_mode {
+        "已進入遊戲模式；按鍵將直接送至目前視窗。".to_owned()
+    } else {
+        "遊戲模式已解除；目前為英文模式。".to_owned()
+    };
+    true
+}
+
+fn reset_game_mode(runtime: &mut Runtime) {
+    runtime.game_mode = false;
+    runtime.game_mode_commands.reset();
+    runtime.shift_taps.reset();
+    runtime.ctrl_space_keys.reset();
+}
+
+fn toggle_game_mode() {
+    RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        if let Some(runtime) = state.as_mut() {
+            set_game_mode(runtime, !runtime.game_mode);
+        }
+    });
+    refresh_window();
+}
+
 fn toggle_enabled() {
     RUNTIME.with(|state| {
         let mut state = state.borrow_mut();
@@ -865,6 +949,7 @@ fn toggle_enabled() {
         runtime.shift_taps.invalidate_pending();
 
         if runtime.engine.enabled() {
+            reset_game_mode(runtime);
             runtime.engine.set_enabled(false);
             runtime.target = None;
             runtime.focus_passthrough.reset();
@@ -906,6 +991,10 @@ fn toggle_input_mode() {
             return;
         };
 
+        if runtime.game_mode {
+            set_game_mode(runtime, false);
+        }
+        runtime.game_mode_commands.reset();
         runtime.shift_taps.invalidate_pending();
         let _discarded_raw_code = runtime.engine.toggle_mode();
         runtime.target = None;
@@ -978,6 +1067,42 @@ mod tests {
         dictionary::Dictionary,
         engine::{Action, Key},
     };
+
+    fn test_runtime() -> Runtime {
+        let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
+            .expect("test dictionary should be valid");
+        Runtime {
+            engine: Engine::new(dictionary),
+            game_mode: false,
+            game_mode_commands: hook::GameModeCommandRecognizer::default(),
+            main_window: 0,
+            status_label: 0,
+            toggle_button: 0,
+            mode_button: 0,
+            mixed_input_button: 0,
+            mode_switch_button: 0,
+            candidate_window: 0,
+            candidate_label: 0,
+            hook: 0,
+            target: None,
+            focus_passthrough: hook::FocusPassThroughGuard::default(),
+            pending_commits: PendingCommitQueue::default(),
+            pending_commit_warning: None,
+            swallowed_keys: [false; 256],
+            command_key_repeat: CommandKeyRepeatState::default(),
+            candidate_width: candidate::DEFAULT_POPUP_WIDTH,
+            candidate_default_font: 0,
+            candidate_zoom_steps: candidate::DEFAULT_ZOOM_STEPS,
+            candidate_zoom_font: 0,
+            modifier_keys_down: [false; 256],
+            shift_taps: hook::ShiftTapTracker::default(),
+            ctrl_space_keys: hook::CtrlSpaceKeyTracker::default(),
+            mode_switch: ModeSwitchShortcut::default(),
+            status: String::new(),
+            tray: tray::TrayIcon::new(0),
+            tray_status: None,
+        }
+    }
 
     #[test]
     fn mode_switch_shortcut_defaults_to_shift_and_can_be_changed_to_ctrl_space() {
@@ -1053,8 +1178,88 @@ mod tests {
             assert_eq!(command_message_id(command), id);
             assert_eq!(command_from_message_id(id), Some(command));
         }
-        assert_eq!(command_from_message_id(0), None);
-        assert_eq!(command_from_message_id(6), None);
+        for unknown_id in [0, 6, 7, 8] {
+            assert_eq!(command_from_message_id(unknown_id), None);
+        }
+    }
+
+    #[test]
+    fn game_mode_transition_clears_input_state_and_unlocks_in_english() {
+        let mut runtime = test_runtime();
+        runtime.engine.set_enabled(true);
+        assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+        let focus = FocusTarget::win32(1, 2, 3);
+        runtime.target = Some(focus);
+        runtime
+            .focus_passthrough
+            .block_after_passthrough(hook::FocusObservation::Editable(focus));
+        runtime
+            .pending_commits
+            .enqueue(
+                PendingCommit {
+                    target: focus,
+                    text: "queued".to_owned(),
+                },
+                || Ok(()),
+            )
+            .expect("test commit should be queued");
+        runtime.pending_commit_warning = Some("warning".to_owned());
+
+        assert!(set_game_mode(&mut runtime, true));
+        assert!(runtime.game_mode);
+        assert_eq!(runtime.engine.mode(), Mode::English);
+        assert_eq!(runtime.engine.code(), None);
+        assert_eq!(runtime.target, None);
+        assert_eq!(runtime.pending_commits.pop_front(), None);
+        assert_eq!(runtime.pending_commit_warning, None);
+        assert!(
+            !runtime
+                .focus_passthrough
+                .must_pass_through(hook::FocusObservation::Editable(focus))
+        );
+
+        assert!(!set_game_mode(&mut runtime, true));
+        assert!(set_game_mode(&mut runtime, false));
+        assert!(!runtime.game_mode);
+        assert_eq!(runtime.engine.mode(), Mode::English);
+        assert!(!set_game_mode(&mut runtime, false));
+    }
+
+    #[test]
+    fn explicit_mode_selection_exits_game_mode_and_applies_the_selected_mode() {
+        let mut runtime = test_runtime();
+        runtime.engine.set_enabled(true);
+        assert!(set_game_mode(&mut runtime, true));
+
+        select_input_mode_state(&mut runtime, Mode::Chinese);
+        assert!(!runtime.game_mode);
+        assert_eq!(runtime.engine.mode(), Mode::Chinese);
+
+        assert!(set_game_mode(&mut runtime, true));
+        select_input_mode_state(&mut runtime, Mode::English);
+        assert!(!runtime.game_mode);
+        assert_eq!(runtime.engine.mode(), Mode::English);
+    }
+
+    #[test]
+    fn disabling_input_resets_game_mode_without_changing_english_mode() {
+        let mut runtime = test_runtime();
+        runtime.engine.set_enabled(true);
+        set_game_mode(&mut runtime, true);
+
+        reset_game_mode(&mut runtime);
+
+        assert!(!runtime.game_mode);
+        assert_eq!(runtime.engine.mode(), Mode::English);
+    }
+
+    #[test]
+    fn repeated_unlock_does_not_change_an_explicitly_selected_chinese_mode() {
+        let mut runtime = test_runtime();
+        runtime.engine.set_enabled(true);
+        assert!(!set_game_mode(&mut runtime, false));
+        assert_eq!(runtime.engine.mode(), Mode::Chinese);
+        assert!(!runtime.game_mode);
     }
 
     #[test]

@@ -127,6 +127,24 @@ fn comma_commands_dispatch_on_the_final_character_and_clear_composition() {
 }
 
 #[test]
+fn long_window_alias_still_dispatches_before_lock_suffix_and_buffers_ock() {
+    for (input, expected_suffix) in [(",,,lock", "ock"), (",,,LOCK", "OCK"), (",,,LoCk", "oCk")] {
+        let mut engine = engine();
+
+        for (index, character) in input.chars().enumerate() {
+            let action = engine.process(Key::Character(character));
+            if index == 3 {
+                assert_eq!(action, Action::Command(Command::LongWindow), "{input}");
+            } else {
+                assert_eq!(action, Action::Updated, "{input}");
+            }
+        }
+
+        assert_eq!(engine.code(), Some(expected_suffix), "{input}");
+    }
+}
+
+#[test]
 fn comma_zoom_commands_dispatch_on_plus_or_minus_and_clear_composition() {
     for (final_key, expected_command) in [
         (Key::Character('+'), Command::IncreaseZoom),

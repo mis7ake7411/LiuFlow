@@ -27,7 +27,9 @@ use liuflow::core::engine::{Action, Engine, Key, Mode};
 
 use super::{
     browser_focus::{self, ProbeResult},
-    runtime::{FocusTarget, RUNTIME, WM_REFRESH, WM_RUN_COMMAND, command_message_id},
+    runtime::{
+        FocusTarget, RUNTIME, WM_REFRESH, WM_RUN_COMMAND, WM_SET_GAME_MODE, command_message_id,
+    },
     send_text::INJECTION_TAG,
 };
 
@@ -61,6 +63,11 @@ pub(super) struct CtrlSpaceKeyTracker {
 }
 
 impl CtrlSpaceKeyTracker {
+    pub(super) fn reset(&mut self) {
+        self.space_down = false;
+        self.swallowed_space = false;
+    }
+
     pub(super) fn update(
         &mut self,
         is_down: bool,
@@ -96,6 +103,191 @@ impl CtrlSpaceKeyTracker {
     }
 }
 
+const GAME_MODE_LOCK_SEQUENCE: &str = ",,,lock";
+pub(super) const GAME_MODE_UNLOCK_SUFFIX: &str = ",,,unlock";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GameModeSequence {
+    Lock,
+    Unlock,
+}
+
+pub(super) struct GameModeCommandRecognizer {
+    suffix: String,
+    foreground: Option<HWND>,
+    lock_focus: Option<FocusTarget>,
+    sequence: Option<GameModeSequence>,
+    keys_down: [bool; 256],
+}
+
+impl Default for GameModeCommandRecognizer {
+    fn default() -> Self {
+        Self {
+            suffix: String::new(),
+            foreground: None,
+            lock_focus: None,
+            sequence: None,
+            keys_down: [false; 256],
+        }
+    }
+}
+
+impl GameModeCommandRecognizer {
+    pub(super) fn begin_lock_suffix(
+        &mut self,
+        foreground: HWND,
+        focus: Option<FocusTarget>,
+        trigger: Key,
+        trigger_virtual_key: u16,
+    ) -> bool {
+        let Key::Character(character) = trigger else {
+            self.reset();
+            return false;
+        };
+        let Some(focus) = focus else {
+            self.reset();
+            return false;
+        };
+        if foreground == 0
+            || focus.foreground != foreground
+            || !character.eq_ignore_ascii_case(&'l')
+        {
+            self.reset();
+            return false;
+        }
+
+        self.reset();
+        self.suffix.push_str(",,,l");
+        self.foreground = Some(foreground);
+        self.lock_focus = Some(focus);
+        self.sequence = Some(GameModeSequence::Lock);
+        self.mark_key_down(trigger_virtual_key);
+        true
+    }
+
+    pub(super) fn is_lock_pending(&self) -> bool {
+        self.sequence == Some(GameModeSequence::Lock)
+    }
+
+    pub(super) fn observe_lock_suffix_keydown(
+        &mut self,
+        foreground: HWND,
+        focus: Option<FocusTarget>,
+        virtual_key: u16,
+        key: Key,
+        engine_updated: bool,
+    ) -> bool {
+        if !self.is_lock_pending() {
+            return false;
+        }
+        if !self.keep_lock_focus(foreground, focus) {
+            return false;
+        }
+        if !self.mark_key_down(virtual_key) {
+            return false;
+        }
+        if !engine_updated {
+            self.reset();
+            return false;
+        }
+
+        self.append_key_and_match(key, GAME_MODE_LOCK_SEQUENCE)
+    }
+
+    pub(super) fn observe_unlock_keydown(
+        &mut self,
+        foreground: HWND,
+        virtual_key: u16,
+        key: Key,
+        shortcut_modifiers_clear: bool,
+    ) -> bool {
+        if foreground == 0 || !shortcut_modifiers_clear {
+            self.reset();
+            return false;
+        }
+        if self.sequence == Some(GameModeSequence::Unlock)
+            && self
+                .foreground
+                .is_some_and(|previous| previous != foreground)
+        {
+            self.reset();
+            return false;
+        }
+        if self.sequence != Some(GameModeSequence::Unlock) {
+            self.reset();
+            self.foreground = Some(foreground);
+            self.sequence = Some(GameModeSequence::Unlock);
+        }
+        if !self.mark_key_down(virtual_key) {
+            return false;
+        }
+
+        self.append_key_and_match(key, GAME_MODE_UNLOCK_SUFFIX)
+    }
+
+    pub(super) fn release_key(&mut self, virtual_key: u16) {
+        if let Some(is_down) = self.keys_down.get_mut(virtual_key as usize) {
+            *is_down = false;
+        }
+    }
+
+    fn mark_key_down(&mut self, virtual_key: u16) -> bool {
+        let Some(is_down) = self.keys_down.get_mut(virtual_key as usize) else {
+            return false;
+        };
+        if *is_down {
+            false
+        } else {
+            *is_down = true;
+            true
+        }
+    }
+
+    fn keep_lock_focus(&mut self, foreground: HWND, focus: Option<FocusTarget>) -> bool {
+        if foreground == 0 || self.foreground != Some(foreground) || self.lock_focus != focus {
+            self.reset();
+            false
+        } else {
+            true
+        }
+    }
+
+    fn append_key_and_match(&mut self, key: Key, expected: &str) -> bool {
+        let Key::Character(character) = key else {
+            self.reset();
+            return false;
+        };
+        if !(character.is_ascii_alphabetic() || character == ',') {
+            self.reset();
+            return false;
+        }
+
+        self.suffix.push(character.to_ascii_lowercase());
+        let excess = self.suffix.len().saturating_sub(expected.len());
+        if excess > 0 {
+            self.suffix.drain(..excess);
+        }
+        if self.suffix.ends_with(expected) {
+            self.reset();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.suffix.clear();
+        self.foreground = None;
+        self.lock_focus = None;
+        self.sequence = None;
+        self.keys_down.fill(false);
+    }
+}
+
+pub(super) fn mode_switch_allowed(engine_enabled: bool, game_mode: bool) -> bool {
+    engine_enabled && !game_mode
+}
+
 fn is_plain_ctrl_space(modifiers: KeyModifiers) -> bool {
     modifiers.control && !modifiers.alt && !modifiers.windows && !modifiers.shift
 }
@@ -128,7 +320,15 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         return unsafe { CallNextHookEx(0, code, wparam, lparam) };
     }
     let event = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-    if event.dwExtraInfo == INJECTION_TAG {
+    let event_origin = keyboard_event_origin(event.dwExtraInfo, event.flags);
+    if event_origin.resets_game_mode_recognizer() {
+        RUNTIME.with(|state| {
+            if let Some(runtime) = state.borrow_mut().as_mut() {
+                runtime.game_mode_commands.reset();
+            }
+        });
+    }
+    if event_origin.bypasses_engine() {
         return unsafe { CallNextHookEx(0, code, wparam, lparam) };
     }
 
@@ -161,7 +361,16 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     event.time,
                     &mut runtime.modifier_keys_down,
                 );
-                if shift_tap && runtime.engine.enabled() && runtime.mode_switch.shift_enabled() {
+                if modifier_breaks_game_mode_command(modifier) {
+                    runtime.game_mode_commands.reset();
+                }
+                if runtime.game_mode {
+                    runtime.shift_taps.invalidate_pending();
+                }
+                if shift_tap
+                    && mode_switch_allowed(runtime.engine.enabled(), runtime.game_mode)
+                    && runtime.mode_switch.shift_enabled()
+                {
                     toggle_mode_from_shift(runtime);
                 }
             }
@@ -169,6 +378,48 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     });
     if modifier_event.is_some() {
         return unsafe { CallNextHookEx(0, code, wparam, lparam) };
+    }
+
+    let game_mode_result = RUNTIME.with(|state| {
+        let mut binding = state.borrow_mut();
+        let Some(runtime) = binding.as_mut() else {
+            return None;
+        };
+        if !runtime.game_mode {
+            return None;
+        }
+
+        if is_up {
+            runtime.game_mode_commands.release_key(virtual_key as u16);
+            let swallowed_command_key = runtime.command_key_repeat.release(vk);
+            let swallowed = runtime.swallowed_keys[vk] || swallowed_command_key;
+            runtime.swallowed_keys[vk] = false;
+            Some(swallowed)
+        } else {
+            let key = map_key(virtual_key, event.flags, &runtime.modifier_keys_down);
+            let modifiers = key_modifiers(virtual_key, event.flags, &runtime.modifier_keys_down);
+            let shortcut_modifiers_clear =
+                !modifiers.control && !modifiers.alt && !modifiers.windows;
+            let foreground = unsafe { GetForegroundWindow() };
+            if event_origin.can_feed_game_mode_recognizer()
+                && runtime.game_mode_commands.observe_unlock_keydown(
+                    foreground,
+                    virtual_key as u16,
+                    key,
+                    shortcut_modifiers_clear,
+                )
+            {
+                post_game_mode_change(runtime, false);
+            }
+            Some(false)
+        }
+    });
+    if let Some(swallowed) = game_mode_result {
+        return if swallowed {
+            1
+        } else {
+            unsafe { CallNextHookEx(0, code, wparam, lparam) }
+        };
     }
 
     RUNTIME.with(|state| {
@@ -185,6 +436,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             };
             let modifiers = key_modifiers(virtual_key, event.flags, &runtime.modifier_keys_down);
             let shortcut_enabled = runtime.engine.enabled()
+                && mode_switch_allowed(runtime.engine.enabled(), runtime.game_mode)
                 && runtime.mode_switch == super::runtime::ModeSwitchShortcut::CtrlSpace;
             let action = runtime.ctrl_space_keys.update(
                 is_down,
@@ -208,6 +460,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             let Some(runtime) = binding.as_mut() else {
                 return false;
             };
+            runtime.game_mode_commands.release_key(virtual_key as u16);
             let swallowed_command_key = runtime.command_key_repeat.release(vk);
             let swallowed = runtime.swallowed_keys[vk] || swallowed_command_key;
             runtime.swallowed_keys[vk] = false;
@@ -230,6 +483,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             return;
         }
         if !runtime.engine.enabled() {
+            runtime.game_mode_commands.reset();
             return;
         }
 
@@ -249,6 +503,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 .focus_passthrough
                 .must_pass_through(focus_observation.expect("character needs focus state"))
         {
+            runtime.game_mode_commands.reset();
             return;
         }
 
@@ -259,6 +514,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     runtime.engine.set_enabled(true);
                     runtime.target = None;
                     runtime.status = "組字已取消：前景視窗或焦點已變更。".to_owned();
+                    runtime.game_mode_commands.reset();
                     if matches!(key, Key::Character(_)) && !was_swallowed {
                         remember_focus_passthrough(runtime, observation);
                     }
@@ -271,10 +527,12 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             let observation = focus_observation.expect("character needs focus state");
             let Some(target) = observation.editable_target() else {
                 remember_focus_passthrough(runtime, observation);
+                runtime.game_mode_commands.reset();
                 return;
             };
             runtime.target = Some(target);
         } else {
+            runtime.game_mode_commands.reset();
             return;
         }
 
@@ -286,6 +544,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         let action = runtime.engine.process(key);
         match action {
             Action::PassThrough => {
+                runtime.game_mode_commands.reset();
                 if was_swallowed {
                     result = 1;
                 }
@@ -293,17 +552,38 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             Action::Updated => {
                 runtime.swallowed_keys[vk] = true;
                 result = 1;
+                if event_origin.can_feed_game_mode_recognizer()
+                    && runtime.game_mode_commands.is_lock_pending()
+                {
+                    if runtime.engine.enabled() && runtime.engine.mode() == Mode::Chinese {
+                        let foreground = unsafe { GetForegroundWindow() };
+                        if runtime.game_mode_commands.observe_lock_suffix_keydown(
+                            foreground,
+                            focus_observation.and_then(FocusObservation::editable_target),
+                            virtual_key as u16,
+                            key,
+                            true,
+                        ) {
+                            post_game_mode_change(runtime, true);
+                        }
+                    } else {
+                        runtime.game_mode_commands.reset();
+                    }
+                }
             }
             Action::Cancelled => {
+                runtime.game_mode_commands.reset();
                 runtime.swallowed_keys[vk] = true;
                 runtime.target = None;
                 result = 1;
             }
             Action::CancelledPassThrough => {
+                runtime.game_mode_commands.reset();
                 runtime.target = None;
                 result = if was_swallowed { 1 } else { 0 };
             }
             Action::Commit(text) => {
+                runtime.game_mode_commands.reset();
                 runtime.swallowed_keys[vk] = true;
                 let target = runtime.target.take();
                 match target {
@@ -317,9 +597,22 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 result = 1;
             }
             Action::Command(command) => {
+                runtime.game_mode_commands.reset();
                 runtime.swallowed_keys[vk] = true;
                 runtime.command_key_repeat.begin(vk);
+                let command_focus = runtime.target;
                 runtime.target = None;
+                if command == liuflow::core::engine::Command::LongWindow
+                    && event_origin.can_feed_game_mode_recognizer()
+                {
+                    let foreground = unsafe { GetForegroundWindow() };
+                    runtime.game_mode_commands.begin_lock_suffix(
+                        foreground,
+                        command_focus,
+                        key,
+                        virtual_key as u16,
+                    );
+                }
                 let posted = unsafe {
                     PostMessageW(
                         runtime.main_window,
@@ -346,6 +639,61 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     }
 }
 
+fn is_injected_event(flags: u32) -> bool {
+    flags & (0x10 | 0x02) != 0
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KeyboardEventOrigin {
+    Physical,
+    ForeignInjected,
+    LiuFlowInjected,
+}
+
+impl KeyboardEventOrigin {
+    fn bypasses_engine(self) -> bool {
+        self == Self::LiuFlowInjected
+    }
+
+    fn resets_game_mode_recognizer(self) -> bool {
+        self != Self::Physical
+    }
+
+    fn can_feed_game_mode_recognizer(self) -> bool {
+        self == Self::Physical
+    }
+}
+
+fn keyboard_event_origin(extra_info: usize, flags: u32) -> KeyboardEventOrigin {
+    if extra_info == INJECTION_TAG {
+        KeyboardEventOrigin::LiuFlowInjected
+    } else if is_injected_event(flags) {
+        KeyboardEventOrigin::ForeignInjected
+    } else {
+        KeyboardEventOrigin::Physical
+    }
+}
+
+fn modifier_breaks_game_mode_command(virtual_key: u16) -> bool {
+    !is_shift_key(virtual_key)
+}
+
+fn post_game_mode_change(runtime: &mut super::runtime::Runtime, locked: bool) {
+    let posted = unsafe {
+        PostMessageW(
+            runtime.main_window,
+            WM_SET_GAME_MODE,
+            usize::from(locked),
+            0,
+        )
+    };
+    if posted == 0 {
+        let error = unsafe { GetLastError() };
+        runtime.status = format!("遊戲模式切換無法排入執行（Windows 錯誤碼 {error}）。");
+        unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+    }
+}
+
 fn remember_focus_passthrough(
     runtime: &mut super::runtime::Runtime,
     observation: FocusObservation,
@@ -365,6 +713,7 @@ fn remember_focus_passthrough(
 }
 
 fn toggle_mode_from_shift(runtime: &mut super::runtime::Runtime) {
+    runtime.game_mode_commands.reset();
     let composing = runtime.engine.code().is_some();
     let current_target = current_focus_target();
     if shift_toggle_decision(composing, runtime.target, current_target)
@@ -405,6 +754,7 @@ fn toggle_mode_from_shift(runtime: &mut super::runtime::Runtime) {
 }
 
 fn toggle_mode_from_ctrl_space(runtime: &mut super::runtime::Runtime) {
+    runtime.game_mode_commands.reset();
     let current_target = current_focus_target();
     let outcome = apply_ctrl_space_mode_switch(&mut runtime.engine, runtime.target, current_target);
     runtime.target = None;
@@ -801,6 +1151,10 @@ impl Default for ShiftTapTracker {
 }
 
 impl ShiftTapTracker {
+    pub(super) fn reset(&mut self) {
+        self.taps = [None; 256];
+    }
+
     pub(super) fn update(
         &mut self,
         virtual_key: u16,
@@ -1014,6 +1368,340 @@ fn is_alt_key(key: u16) -> bool {
 mod tests {
     use super::*;
     use liuflow::core::dictionary::Dictionary;
+
+    fn lock_focus(foreground: HWND) -> Option<FocusTarget> {
+        Some(FocusTarget::win32(foreground, foreground, 1))
+    }
+
+    fn feed_game_mode_unlock(
+        recognizer: &mut GameModeCommandRecognizer,
+        foreground: HWND,
+        input: &str,
+    ) -> bool {
+        input.chars().fold(false, |matched, character| {
+            let virtual_key = character.to_ascii_uppercase() as u16;
+            let unlocked = recognizer.observe_unlock_keydown(
+                foreground,
+                virtual_key,
+                Key::Character(character),
+                true,
+            );
+            recognizer.release_key(virtual_key);
+            unlocked || matched
+        })
+    }
+
+    #[test]
+    fn game_mode_unlock_recognizes_ascii_case_insensitive_bounded_suffix() {
+        let mut recognizer = GameModeCommandRecognizer::default();
+
+        assert!(feed_game_mode_unlock(&mut recognizer, 1, "game,,,unlock"));
+        assert!(!feed_game_mode_unlock(&mut recognizer, 1, "unlock"));
+        assert!(feed_game_mode_unlock(&mut recognizer, 1, ",,,UNLOCK"));
+        assert!(feed_game_mode_unlock(&mut recognizer, 1, ",,,UnLoCk"));
+
+        for _ in 0..100 {
+            recognizer.observe_unlock_keydown(1, 'X' as u16, Key::Character('x'), true);
+            recognizer.release_key('X' as u16);
+        }
+        assert!(recognizer.suffix.len() <= GAME_MODE_UNLOCK_SUFFIX.len());
+    }
+
+    #[test]
+    fn game_mode_unlock_does_not_span_foreground_windows_or_unrelated_keys() {
+        let mut recognizer = GameModeCommandRecognizer::default();
+
+        assert!(!feed_game_mode_unlock(&mut recognizer, 1, ",,,un"));
+        assert!(!feed_game_mode_unlock(&mut recognizer, 2, "lock"));
+        assert!(!feed_game_mode_unlock(&mut recognizer, 2, ",,,un"));
+        assert!(!recognizer.observe_unlock_keydown(2, VK_SPACE, Key::Space, true));
+        assert!(!feed_game_mode_unlock(&mut recognizer, 2, "lock"));
+        assert!(!feed_game_mode_unlock(&mut recognizer, 2, ",,,un"));
+        assert!(!recognizer.observe_unlock_keydown(2, 'L' as u16, Key::Character('l'), false));
+        assert!(!feed_game_mode_unlock(&mut recognizer, 2, "lock"));
+        assert!(!feed_game_mode_unlock(&mut recognizer, 2, ",,,un"));
+        assert!(!recognizer.observe_unlock_keydown(2, 'L' as u16, Key::Shortcut, true));
+        assert!(!feed_game_mode_unlock(&mut recognizer, 2, "lock"));
+        assert!(feed_game_mode_unlock(&mut recognizer, 2, ",,,unlock"));
+    }
+
+    #[test]
+    fn game_mode_lock_recognizes_suffix_after_immediate_long_window_alias() {
+        for (trigger, suffix) in [('l', "ock"), ('L', "OCK"), ('L', "oCk")] {
+            let mut recognizer = GameModeCommandRecognizer::default();
+            assert!(recognizer.begin_lock_suffix(
+                1,
+                lock_focus(1),
+                Key::Character(trigger),
+                'L' as u16
+            ));
+            recognizer.release_key('L' as u16);
+
+            let matched = suffix.chars().fold(false, |matched, character| {
+                let virtual_key = character.to_ascii_uppercase() as u16;
+                let locked = recognizer.observe_lock_suffix_keydown(
+                    1,
+                    lock_focus(1),
+                    virtual_key,
+                    Key::Character(character),
+                    true,
+                );
+                recognizer.release_key(virtual_key);
+                locked || matched
+            });
+            assert!(matched, "{trigger}{suffix}");
+        }
+    }
+
+    #[test]
+    fn game_mode_lock_requires_each_suffix_key_to_be_consumed_in_same_window() {
+        let mut recognizer = GameModeCommandRecognizer::default();
+        assert!(recognizer.begin_lock_suffix(1, lock_focus(1), Key::Character('l'), 'L' as u16));
+        recognizer.release_key('L' as u16);
+
+        assert!(!recognizer.observe_lock_suffix_keydown(
+            1,
+            lock_focus(1),
+            'O' as u16,
+            Key::Character('o'),
+            false
+        ));
+        assert!(!recognizer.observe_lock_suffix_keydown(
+            1,
+            lock_focus(1),
+            'C' as u16,
+            Key::Character('c'),
+            true
+        ));
+        assert!(!recognizer.observe_lock_suffix_keydown(
+            1,
+            lock_focus(1),
+            'K' as u16,
+            Key::Character('k'),
+            true
+        ));
+
+        assert!(recognizer.begin_lock_suffix(1, lock_focus(1), Key::Character('l'), 'L' as u16));
+        recognizer.release_key('L' as u16);
+        assert!(!recognizer.observe_lock_suffix_keydown(
+            2,
+            lock_focus(2),
+            'O' as u16,
+            Key::Character('o'),
+            true
+        ));
+        assert!(!recognizer.observe_lock_suffix_keydown(
+            2,
+            lock_focus(2),
+            'C' as u16,
+            Key::Character('c'),
+            true
+        ));
+        assert!(!recognizer.observe_lock_suffix_keydown(
+            2,
+            lock_focus(2),
+            'K' as u16,
+            Key::Character('k'),
+            true
+        ));
+    }
+
+    #[test]
+    fn game_mode_lock_recognizes_suffix_in_keydown_order_across_rollover() {
+        let mut recognizer = GameModeCommandRecognizer::default();
+        assert!(recognizer.begin_lock_suffix(1, lock_focus(1), Key::Character('l'), 'L' as u16));
+
+        assert!(!recognizer.observe_lock_suffix_keydown(
+            1,
+            lock_focus(1),
+            'O' as u16,
+            Key::Character('o'),
+            true
+        ));
+        assert!(!recognizer.observe_lock_suffix_keydown(
+            1,
+            lock_focus(1),
+            'C' as u16,
+            Key::Character('c'),
+            true
+        ));
+        assert!(recognizer.observe_lock_suffix_keydown(
+            1,
+            lock_focus(1),
+            'K' as u16,
+            Key::Character('k'),
+            true
+        ));
+
+        recognizer.release_key('O' as u16);
+        recognizer.release_key('L' as u16);
+        recognizer.release_key('K' as u16);
+        recognizer.release_key('C' as u16);
+        assert!(!recognizer.is_lock_pending());
+    }
+
+    #[test]
+    fn game_mode_lock_ignores_repeated_keydowns_until_the_physical_key_is_released() {
+        let mut recognizer = GameModeCommandRecognizer::default();
+        assert!(recognizer.begin_lock_suffix(1, lock_focus(1), Key::Character('l'), 'L' as u16));
+        recognizer.release_key('L' as u16);
+
+        assert!(!recognizer.observe_lock_suffix_keydown(
+            1,
+            lock_focus(1),
+            'O' as u16,
+            Key::Character('o'),
+            true
+        ));
+        assert!(!recognizer.observe_lock_suffix_keydown(
+            1,
+            lock_focus(1),
+            'O' as u16,
+            Key::Character('o'),
+            true
+        ));
+        recognizer.release_key('O' as u16);
+        assert!(!recognizer.observe_lock_suffix_keydown(
+            1,
+            lock_focus(1),
+            'C' as u16,
+            Key::Character('c'),
+            true
+        ));
+        recognizer.release_key('C' as u16);
+        assert!(recognizer.observe_lock_suffix_keydown(
+            1,
+            lock_focus(1),
+            'K' as u16,
+            Key::Character('k'),
+            true
+        ));
+    }
+
+    #[test]
+    fn focus_change_cancels_lock_and_passes_unconsumed_suffix_to_new_host() {
+        let mut recognizer = GameModeCommandRecognizer::default();
+        assert!(recognizer.begin_lock_suffix(1, lock_focus(1), Key::Character('l'), 'L' as u16));
+        recognizer.release_key('L' as u16);
+
+        assert!(!recognizer.observe_lock_suffix_keydown(
+            2,
+            lock_focus(2),
+            'O' as u16,
+            Key::Character('o'),
+            false
+        ));
+        assert!(!recognizer.observe_lock_suffix_keydown(
+            2,
+            lock_focus(2),
+            'C' as u16,
+            Key::Character('c'),
+            false
+        ));
+        assert!(!recognizer.observe_lock_suffix_keydown(
+            2,
+            lock_focus(2),
+            'K' as u16,
+            Key::Character('k'),
+            false
+        ));
+        assert!(!recognizer.is_lock_pending());
+    }
+
+    #[test]
+    fn editable_focus_change_within_foreground_cancels_lock_suffix() {
+        let mut recognizer = GameModeCommandRecognizer::default();
+        let initial_focus = Some(FocusTarget::win32(1, 2, 3));
+        let changed_focus = Some(FocusTarget::win32(1, 4, 3));
+        assert!(recognizer.begin_lock_suffix(1, initial_focus, Key::Character('l'), 'L' as u16));
+        recognizer.release_key('L' as u16);
+
+        assert!(!recognizer.observe_lock_suffix_keydown(
+            1,
+            changed_focus,
+            'O' as u16,
+            Key::Character('o'),
+            true
+        ));
+        assert!(!recognizer.is_lock_pending());
+    }
+
+    #[test]
+    fn game_mode_unlock_recognizes_keydown_order_across_rollover() {
+        let mut recognizer = GameModeCommandRecognizer::default();
+        assert!(!feed_game_mode_unlock(&mut recognizer, 1, ",,,"));
+
+        assert!(!recognizer.observe_unlock_keydown(1, 'U' as u16, Key::Character('u'), true));
+        assert!(!recognizer.observe_unlock_keydown(1, 'N' as u16, Key::Character('n'), true));
+        assert!(!recognizer.observe_unlock_keydown(1, 'L' as u16, Key::Character('l'), true));
+        assert!(!recognizer.observe_unlock_keydown(1, 'O' as u16, Key::Character('o'), true));
+        assert!(!recognizer.observe_unlock_keydown(1, 'C' as u16, Key::Character('c'), true));
+        assert!(recognizer.observe_unlock_keydown(1, 'K' as u16, Key::Character('k'), true));
+
+        for key in ['O', 'U', 'C', 'N', 'K', 'L'] {
+            recognizer.release_key(key as u16);
+        }
+    }
+
+    #[test]
+    fn game_mode_unlock_ignores_repeated_keydowns_until_the_physical_key_is_released() {
+        let mut recognizer = GameModeCommandRecognizer::default();
+        assert!(!feed_game_mode_unlock(&mut recognizer, 1, ",,,"));
+
+        assert!(!recognizer.observe_unlock_keydown(1, 'U' as u16, Key::Character('u'), true));
+        assert!(!recognizer.observe_unlock_keydown(1, 'U' as u16, Key::Character('u'), true));
+        recognizer.release_key('U' as u16);
+        assert!(!recognizer.observe_unlock_keydown(1, 'N' as u16, Key::Character('n'), true));
+        recognizer.release_key('N' as u16);
+        assert!(!recognizer.observe_unlock_keydown(1, 'L' as u16, Key::Character('l'), true));
+        recognizer.release_key('L' as u16);
+        assert!(!recognizer.observe_unlock_keydown(1, 'O' as u16, Key::Character('o'), true));
+        recognizer.release_key('O' as u16);
+        assert!(!recognizer.observe_unlock_keydown(1, 'C' as u16, Key::Character('c'), true));
+        recognizer.release_key('C' as u16);
+        assert!(recognizer.observe_unlock_keydown(1, 'K' as u16, Key::Character('k'), true));
+    }
+
+    #[test]
+    fn game_mode_disables_both_input_mode_shortcuts() {
+        assert!(mode_switch_allowed(true, false));
+        assert!(!mode_switch_allowed(false, false));
+        assert!(!mode_switch_allowed(true, true));
+    }
+
+    #[test]
+    fn injected_keyboard_flags_are_detected() {
+        assert!(!is_injected_event(0));
+        assert!(is_injected_event(0x10));
+        assert!(is_injected_event(0x02));
+    }
+
+    #[test]
+    fn injected_event_routing_preserves_foreign_engine_input_but_excludes_game_mode_scanner() {
+        let physical = keyboard_event_origin(0, 0);
+        assert!(!physical.bypasses_engine());
+        assert!(!physical.resets_game_mode_recognizer());
+        assert!(physical.can_feed_game_mode_recognizer());
+
+        let foreign_injected = keyboard_event_origin(1, 0x10);
+        assert!(!foreign_injected.bypasses_engine());
+        assert!(foreign_injected.resets_game_mode_recognizer());
+        assert!(!foreign_injected.can_feed_game_mode_recognizer());
+
+        let liuflow_injected = keyboard_event_origin(INJECTION_TAG, 0x10);
+        assert!(liuflow_injected.bypasses_engine());
+        assert!(liuflow_injected.resets_game_mode_recognizer());
+        assert!(!liuflow_injected.can_feed_game_mode_recognizer());
+    }
+
+    #[test]
+    fn shift_can_type_ascii_uppercase_without_breaking_game_mode_suffix() {
+        assert!(!modifier_breaks_game_mode_command(VK_LSHIFT));
+        assert!(!modifier_breaks_game_mode_command(VK_RSHIFT));
+        assert!(modifier_breaks_game_mode_command(VK_LCONTROL));
+        assert!(modifier_breaks_game_mode_command(VK_LMENU));
+        assert!(modifier_breaks_game_mode_command(VK_LWIN));
+    }
 
     #[test]
     fn maps_period_key_when_unmodified() {
