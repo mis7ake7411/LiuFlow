@@ -343,7 +343,7 @@ fn plus_and_minus_pass_through_outside_the_exact_zoom_prefix() {
         assert_eq!(composing.code(), None);
 
         let mut reserved_unknown = engine();
-        for character in ",,,x".chars() {
+        for character in ",,,q".chars() {
             assert_eq!(
                 reserved_unknown.process(Key::Character(character)),
                 Action::Updated
@@ -382,14 +382,14 @@ fn zoom_commands_require_enabled_chinese_mode() {
 #[test]
 fn unknown_triple_comma_command_stays_reserved_until_escape() {
     let mut engine = engine();
-    for character in ",,,x".chars() {
+    for character in ",,,q".chars() {
         assert_eq!(engine.process(Key::Character(character)), Action::Updated);
     }
-    assert_eq!(engine.code(), Some(",,,x"));
+    assert_eq!(engine.code(), Some(",,,q"));
 
     for key in [Key::Enter, Key::Space, Key::Digit(0), Key::NextPage] {
         assert_eq!(engine.process(key), Action::Updated, "{key:?}");
-        assert_eq!(engine.code(), Some(",,,x"), "{key:?}");
+        assert_eq!(engine.code(), Some(",,,q"), "{key:?}");
     }
 
     assert_eq!(engine.process(Key::Escape), Action::Cancelled);
@@ -1273,4 +1273,52 @@ fn dictionary_snapshot_can_be_read_on_another_thread_after_replacement() {
         .expect("snapshot reader should exit after sending results");
     assert_eq!(lookup.as_deref(), Some(["alpha".to_owned()].as_slice()));
     assert_eq!(reverse.as_deref(), Some("a"));
+}
+
+#[test]
+fn selected_text_commands_accept_lower_and_uppercase_and_preserve_engine_state() {
+    for (text, expected) in [
+        (",,,x", Command::SelectedCodesToText),
+        (",,,X", Command::SelectedCodesToText),
+        (",,,z", Command::SelectedTextToCodes),
+        (",,,Z", Command::SelectedTextToCodes),
+    ] {
+        let mut engine = engine();
+        engine.set_output_script(OutputScript::Simplified);
+
+        assert_eq!(type_code(&mut engine, text), Action::Command(expected));
+        assert_eq!(engine.code(), None);
+        assert_eq!(engine.mode(), Mode::Chinese);
+        assert_eq!(engine.output_script(), OutputScript::Simplified);
+    }
+}
+
+#[test]
+fn selected_text_commands_are_not_recognized_while_disabled_or_in_english_mode() {
+    let mut disabled = engine();
+    disabled.set_enabled(false);
+    assert_eq!(type_code(&mut disabled, ",,,x"), Action::PassThrough);
+
+    let mut english = engine();
+    english.toggle_mode();
+    assert_eq!(english.mode(), Mode::English);
+    assert_eq!(type_code(&mut english, ",,,z"), Action::PassThrough);
+    assert_eq!(english.code(), None);
+}
+
+#[test]
+fn unfinished_comma_prefix_remains_reserved_and_is_not_committed() {
+    let mut engine = engine();
+    assert_eq!(type_code(&mut engine, ",,,"), Action::Updated);
+    assert_eq!(engine.code(), Some(",,,"));
+    assert_eq!(engine.process(Key::Space), Action::Updated);
+    assert_eq!(engine.code(), Some(",,,"));
+}
+
+fn type_code(engine: &mut Engine, text: &str) -> Action {
+    let mut action = Action::PassThrough;
+    for character in text.chars() {
+        action = engine.process(Key::Character(character));
+    }
+    action
 }

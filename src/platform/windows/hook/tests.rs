@@ -1,8 +1,43 @@
-use super::super::input::keyboard::{CtrlSpaceKeyTracker, KeyModifiers};
+use super::super::input::keyboard::{CtrlSpaceKeyTracker, KeyModifiers, KeyboardEventOrigin};
 use super::*;
 use liuflow::core::dictionary::Dictionary;
 use liuflow::core::pinyin::PinyinDictionary;
 use liuflow::core::width::{CharacterWidth, ShiftSpaceAction};
+
+#[test]
+fn selected_operation_cancels_on_nonself_keydowns_except_physical_finishing_repeat() {
+    assert!(!should_cancel_selected_operation(
+        KeyboardEventOrigin::Physical,
+        true,
+        true,
+    ));
+    assert!(should_cancel_selected_operation(
+        KeyboardEventOrigin::Physical,
+        true,
+        false,
+    ));
+    assert!(should_cancel_selected_operation(
+        KeyboardEventOrigin::ForeignInjected,
+        true,
+        true,
+    ));
+    // Modifier and ordinary keydowns share this early cancellation gate.
+    assert!(should_cancel_selected_operation(
+        KeyboardEventOrigin::Physical,
+        true,
+        false,
+    ));
+    assert!(!should_cancel_selected_operation(
+        KeyboardEventOrigin::Physical,
+        false,
+        false,
+    ));
+    assert!(!should_cancel_selected_operation(
+        KeyboardEventOrigin::LiuFlowInjected,
+        true,
+        false,
+    ));
+}
 
 #[test]
 fn shift_tap_with_changed_composition_focus_cancels_without_switching_mode() {

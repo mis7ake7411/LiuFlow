@@ -1,14 +1,17 @@
 use super::*;
 use liuflow::core::{
     dictionary::Dictionary,
-    engine::{Action, Key, Mode, OutputScript},
+    engine::{Action, Command, Key, Mode, OutputScript},
     pinyin::PinyinDictionary,
     settings::{ModeSwitchKey, Settings},
     width::CharacterWidth,
 };
 use std::{
     fs,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 fn test_runtime() -> Runtime {
@@ -16,6 +19,7 @@ fn test_runtime() -> Runtime {
         .expect("test dictionary should be valid");
     Runtime {
         engine: Engine::new(dictionary),
+        selected_text: selected_text::State::default(),
         executable_path: PathBuf::new(),
         dictionary_path: PathBuf::new(),
         startup_mode: Mode::Chinese,
@@ -71,6 +75,12 @@ fn test_runtime() -> Runtime {
         saved_settings: Settings::default(),
         settings_warning: None,
     }
+}
+
+fn seed_selected_operation(runtime: &mut Runtime) -> Arc<std::sync::atomic::AtomicBool> {
+    runtime
+        .selected_text
+        .seed_test_operation(Command::SelectedCodesToText)
 }
 
 struct ReloadTestDirectory(PathBuf);
@@ -146,9 +156,11 @@ fn saved_custom_dictionary_reloads_without_losing_mode_or_queued_text() {
             || Ok(()),
         )
         .unwrap();
+    let selected_cancelled = seed_selected_operation(&mut runtime);
 
     reload_dictionary_state(&mut runtime).expect("saved custom dictionary should reload");
 
+    assert!(selected_cancelled.load(Ordering::Acquire));
     assert!(runtime.engine.enabled());
     assert!(runtime.engine.mixed_input());
     assert_eq!(runtime.engine.output_script(), OutputScript::Simplified);
@@ -318,6 +330,63 @@ fn changing_shortcut_clears_composition_target_and_queued_commits() {
 }
 
 #[test]
+fn clear_pending_commits_cancels_selected_operation_and_normal_queue() {
+    let mut runtime = test_runtime();
+    let target = FocusTarget::win32(1, 2, 3);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target,
+                text: "ordinary queued text".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+    let cancelled = seed_selected_operation(&mut runtime);
+
+    clear_pending_commits(&mut runtime);
+
+    assert!(cancelled.load(Ordering::Acquire));
+    assert_eq!(runtime.pending_commits.pop_front(), None);
+    assert_eq!(runtime.pending_commit_warning, None);
+}
+
+#[test]
+fn input_mode_change_cancels_selected_operation_through_the_existing_queue_clear() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    let cancelled = seed_selected_operation(&mut runtime);
+
+    select_input_mode_state(&mut runtime, Mode::English);
+
+    assert!(cancelled.load(Ordering::Acquire));
+    assert_eq!(runtime.engine.mode(), Mode::English);
+}
+
+#[test]
+fn mode_switch_shortcut_change_cancels_selected_operation() {
+    let mut runtime = test_runtime();
+    let cancelled = seed_selected_operation(&mut runtime);
+
+    toggle_mode_switch_shortcut_state(&mut runtime);
+
+    assert!(cancelled.load(Ordering::Acquire));
+    assert_eq!(runtime.mode_switch, ModeSwitchShortcut::CtrlSpace);
+}
+
+#[test]
+fn mixed_input_change_cancels_selected_operation() {
+    let mut runtime = test_runtime();
+    let cancelled = seed_selected_operation(&mut runtime);
+
+    toggle_mixed_input_state(&mut runtime);
+
+    assert!(cancelled.load(Ordering::Acquire));
+    assert!(runtime.engine.mixed_input());
+}
+
+#[test]
 fn window_title_is_liu_flow_wu_xia_mi_input_method() {
     let title = String::from_utf16(&WINDOW_TITLE[..WINDOW_TITLE.len() - 1])
         .expect("window title should be valid UTF-16");
@@ -336,11 +405,13 @@ fn app_command_message_ids_round_trip_without_accepting_unknown_ids() {
         (Command::SimplifiedOutput, 6),
         (Command::TraditionalOutput, 7),
         (Command::OpenCustomDictionary, 8),
+        (Command::SelectedCodesToText, 9),
+        (Command::SelectedTextToCodes, 10),
     ] {
         assert_eq!(command_message_id(command), id);
         assert_eq!(command_from_message_id(id), Some(command));
     }
-    for unknown_id in [0, 9] {
+    for unknown_id in [0, 11] {
         assert_eq!(command_from_message_id(unknown_id), None);
     }
 }
@@ -882,11 +953,13 @@ fn character_width_toggle_preserves_composition_page_target_queue_and_mode() {
         .pending_commits
         .enqueue(pending, || Ok(()))
         .expect("test commit should be queued");
+    let selected_cancelled = seed_selected_operation(&mut runtime);
     let code = runtime.engine.code().map(str::to_owned);
     let mode = runtime.engine.mode();
 
     toggle_character_width_state(&mut runtime);
 
+    assert!(selected_cancelled.load(Ordering::Acquire));
     assert_eq!(runtime.character_width, CharacterWidth::Full);
     assert!(runtime.engine.enabled());
     assert_eq!(runtime.engine.mode(), mode);
@@ -914,7 +987,9 @@ fn width_shortcut_permission_persists_while_current_width_stays_session_only() {
     apply_startup_settings(&mut runtime, &loaded.settings);
 
     runtime.character_width = CharacterWidth::Full;
+    let selected_cancelled = seed_selected_operation(&mut runtime);
     toggle_width_shortcut_state(&mut runtime);
+    assert!(selected_cancelled.load(Ordering::Acquire));
     persist_preferences(&mut runtime);
 
     let reloaded = super::super::settings_files::load(&executable);
@@ -980,9 +1055,11 @@ fn changing_output_script_clears_stale_input_state_and_preserves_queued_text() {
             || Ok(()),
         )
         .expect("test commit should be queued");
+    let selected_cancelled = seed_selected_operation(&mut runtime);
 
     select_output_script_state(&mut runtime, OutputScript::Simplified);
 
+    assert!(selected_cancelled.load(Ordering::Acquire));
     assert_eq!(runtime.engine.output_script(), OutputScript::Simplified);
     assert_eq!(runtime.status, "輸出字形已切換為簡體。");
     assert_eq!(runtime.engine.code(), None);
@@ -1528,6 +1605,7 @@ fn exclusion_cancels_composition_and_pending_text_without_changing_preferences()
         )
         .expect("test commit should be queued");
     runtime.pending_commit_warning = Some("prior warning".to_owned());
+    let selected_cancelled = seed_selected_operation(&mut runtime);
     assert!(runtime.game_mode_commands.begin_lock_suffix(
         1,
         Some(target),
@@ -1551,6 +1629,7 @@ fn exclusion_cancels_composition_and_pending_text_without_changing_preferences()
     ));
 
     assert!(runtime.engine.enabled());
+    assert!(selected_cancelled.load(Ordering::Acquire));
     assert_eq!(runtime.engine.mode(), Mode::Chinese);
     assert_eq!(runtime.engine.output_script(), OutputScript::Simplified);
     assert!(runtime.engine.mixed_input());
@@ -1660,6 +1739,18 @@ fn stale_focus_event_cannot_cancel_current_composition() {
         ),
     ));
     assert_eq!(runtime.engine.code(), Some("a"));
+}
+
+#[test]
+fn focus_event_cancels_only_selected_operations_not_newer_than_the_event() {
+    let mut runtime = test_runtime();
+    let cancelled = seed_selected_operation(&mut runtime);
+
+    assert!(!runtime.selected_text.cancel_for_focus_event(41));
+    assert!(!cancelled.load(Ordering::Acquire));
+
+    assert!(runtime.selected_text.cancel_for_focus_event(43));
+    assert!(cancelled.load(Ordering::Acquire));
 }
 
 #[test]

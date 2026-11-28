@@ -62,6 +62,14 @@ fn popup_width_tracks_short_and_long_window_commands() {
         None
     );
     assert_eq!(
+        candidate_width_for_command(Command::SelectedCodesToText),
+        None
+    );
+    assert_eq!(
+        candidate_width_for_command(Command::SelectedTextToCodes),
+        None
+    );
+    assert_eq!(
         candidate_width_for_command(Command::ShortWindow),
         Some(SHORT_POPUP_WIDTH)
     );

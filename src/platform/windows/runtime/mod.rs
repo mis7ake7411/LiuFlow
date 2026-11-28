@@ -11,9 +11,10 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem,
-        GetForegroundWindow, GetMessageW, HHOOK, LoadCursorW, PostMessageW, PostQuitMessage,
-        RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow, SetWindowTextW, ShowWindow, WM_APP,
-        WM_CLOSE, WM_COMMAND, WM_DESTROY, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        GetForegroundWindow, GetMessageW, HHOOK, KillTimer, LoadCursorW, PostMessageW,
+        PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow, SetTimer,
+        SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+        WM_TIMER, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     },
 };
 
@@ -44,6 +45,8 @@ use super::{
     typing_sound::{self, KeySoundQueue},
 };
 
+pub(super) mod selected_text;
+
 const ID_TOGGLE: usize = 1001;
 const ID_EXIT: usize = 1002;
 const ID_MODE: usize = 1003;
@@ -57,6 +60,8 @@ pub(super) const WM_RUN_COMMAND: u32 = WM_APP + 4;
 pub(super) const WM_SET_GAME_MODE: u32 = WM_APP + 5;
 pub(super) const WM_FOCUS_CHANGED: u32 = WM_APP + 6;
 pub(super) const WM_TYPING_SOUND: u32 = WM_APP + 7;
+const SELECTED_TEXT_TIMER_ID: usize = 0x5345;
+const SELECTED_TEXT_POLL_INTERVAL_MS: u32 = 20;
 
 const COMMAND_ID_ABOUT: usize = 1;
 const COMMAND_ID_SHORT_WINDOW: usize = 2;
@@ -66,6 +71,8 @@ const COMMAND_ID_DECREASE_ZOOM: usize = 5;
 const COMMAND_ID_SIMPLIFIED_OUTPUT: usize = 6;
 const COMMAND_ID_TRADITIONAL_OUTPUT: usize = 7;
 const COMMAND_ID_OPEN_CUSTOM_DICTIONARY: usize = 8;
+const COMMAND_ID_SELECTED_CODES_TO_TEXT: usize = 9;
+const COMMAND_ID_SELECTED_TEXT_TO_CODES: usize = 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ModeSwitchShortcut {
@@ -116,6 +123,8 @@ pub(super) fn command_message_id(command: Command) -> WPARAM {
         Command::SimplifiedOutput => COMMAND_ID_SIMPLIFIED_OUTPUT,
         Command::TraditionalOutput => COMMAND_ID_TRADITIONAL_OUTPUT,
         Command::OpenCustomDictionary => COMMAND_ID_OPEN_CUSTOM_DICTIONARY,
+        Command::SelectedCodesToText => COMMAND_ID_SELECTED_CODES_TO_TEXT,
+        Command::SelectedTextToCodes => COMMAND_ID_SELECTED_TEXT_TO_CODES,
     }
 }
 
@@ -129,6 +138,8 @@ fn command_from_message_id(message_id: WPARAM) -> Option<Command> {
         COMMAND_ID_SIMPLIFIED_OUTPUT => Some(Command::SimplifiedOutput),
         COMMAND_ID_TRADITIONAL_OUTPUT => Some(Command::TraditionalOutput),
         COMMAND_ID_OPEN_CUSTOM_DICTIONARY => Some(Command::OpenCustomDictionary),
+        COMMAND_ID_SELECTED_CODES_TO_TEXT => Some(Command::SelectedCodesToText),
+        COMMAND_ID_SELECTED_TEXT_TO_CODES => Some(Command::SelectedTextToCodes),
         _ => None,
     }
 }
@@ -164,6 +175,7 @@ const WINDOW_TITLE: &[u16] = &[
 
 pub(super) struct Runtime {
     pub(super) engine: Engine,
+    pub(super) selected_text: selected_text::State,
     pub(super) executable_path: PathBuf,
     pub(super) dictionary_path: PathBuf,
     pub(super) startup_mode: Mode,
@@ -433,6 +445,7 @@ pub fn run() {
 
         let mut runtime = Runtime {
             engine,
+            selected_text: selected_text::State::default(),
             executable_path,
             dictionary_path: dictionary_path.clone(),
             startup_mode: Mode::Chinese,
@@ -489,6 +502,9 @@ pub fn run() {
             settings_warning: loaded_settings.warning,
         };
         let requested_zoom_steps = apply_startup_settings(&mut runtime, &settings);
+        if runtime.selected_text.start_worker().is_err() {
+            runtime.status = "選取轉換背景工作未啟動；一般文字輸入仍可使用。".to_owned();
+        }
         RUNTIME.with(|state| *state.borrow_mut() = Some(runtime));
         RUNTIME.with(|state| {
             if let Some(runtime) = state.borrow_mut().as_mut() {
@@ -539,6 +555,7 @@ pub fn run() {
             if result <= 0 {
                 break;
             }
+            TranslateMessage(&message);
             DispatchMessageW(&message);
         }
     }
@@ -1027,7 +1044,19 @@ unsafe extern "system" fn window_proc(
         }
         WM_RUN_COMMAND => {
             if let Some(command) = command_from_message_id(wparam) {
-                execute_command(command);
+                if selected_text::conversion_kind(command).is_some() {
+                    if let Some(id) = selected_text::decode_operation_id(lparam) {
+                        run_selected_command(window, command, id);
+                    } else {
+                        set_status("選取轉換序號無效；命令文字未送出。");
+                        refresh_window();
+                    }
+                } else if lparam == 0 {
+                    execute_command(command);
+                } else {
+                    set_status("快速命令資料無效；命令文字未送出。");
+                    refresh_window();
+                }
             } else {
                 RUNTIME.with(|state| {
                     if let Some(runtime) = state.borrow_mut().as_mut() {
@@ -1036,6 +1065,10 @@ unsafe extern "system" fn window_proc(
                 });
                 refresh_window();
             }
+            0
+        }
+        WM_TIMER if wparam == SELECTED_TEXT_TIMER_ID => {
+            poll_selected_text(window);
             0
         }
         WM_SET_GAME_MODE => {
@@ -1048,6 +1081,12 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_FOCUS_CHANGED => {
+            let event_time = wparam as u32;
+            RUNTIME.with(|state| {
+                if let Some(runtime) = state.borrow_mut().as_mut() {
+                    runtime.selected_text.cancel_for_focus_event(event_time);
+                }
+            });
             let source_foreground = lparam as HWND;
             let current_foreground = unsafe { GetForegroundWindow() };
             if source_foreground == 0 || source_foreground != current_foreground {
@@ -1072,7 +1111,7 @@ unsafe extern "system" fn window_proc(
                     runtime,
                     source_foreground,
                     current_foreground,
-                    wparam as u32,
+                    event_time,
                     decision,
                 )
             });
@@ -1082,15 +1121,18 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_CLOSE => {
+            cancel_selected_text_for_close(window);
             if custom_dictionary_editor::close() {
                 unsafe { DestroyWindow(window) };
             }
             0
         }
         WM_DESTROY => {
+            unsafe { KillTimer(window, SELECTED_TEXT_TIMER_ID) };
             RUNTIME.with(|state| {
                 if let Some(mut runtime) = state.borrow_mut().take() {
                     clear_pending_commits(&mut runtime);
+                    let _ = runtime.selected_text.stop_mouse_guard();
                     runtime.typing_sound_queue.reset_keys();
                     let _ = typing_sound::stop();
                     runtime.tray.remove();
@@ -1148,6 +1190,189 @@ fn handle_focus_changed(
     }
 }
 
+fn set_status(message: &str) {
+    RUNTIME.with(|state| {
+        if let Some(runtime) = state.borrow_mut().as_mut() {
+            runtime.status = message.to_owned();
+        }
+    });
+}
+
+fn run_selected_command(window: HWND, command: Command, id: usize) {
+    let (readiness, timer_needed) = RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(runtime) = state.as_mut() else {
+            return (selected_text::SubmissionReadiness::Stale, false);
+        };
+        let readiness = runtime.selected_text.submission_readiness(id, command);
+        if readiness == selected_text::SubmissionReadiness::Expired {
+            runtime.selected_text.finish_matching(id);
+            runtime.status =
+                selected_text::message_error(selected_text::CompletionStatus::Expired).to_owned();
+        }
+        (readiness, runtime.selected_text.timer_needed())
+    });
+    match readiness {
+        selected_text::SubmissionReadiness::Ready => {}
+        selected_text::SubmissionReadiness::Expired => {
+            if !timer_needed {
+                unsafe { KillTimer(window, SELECTED_TEXT_TIMER_ID) };
+            }
+            refresh_window();
+            return;
+        }
+        selected_text::SubmissionReadiness::AlreadyStarted
+        | selected_text::SubmissionReadiness::Stale => return,
+    }
+
+    if unsafe {
+        SetTimer(
+            window,
+            SELECTED_TEXT_TIMER_ID,
+            SELECTED_TEXT_POLL_INTERVAL_MS,
+            None,
+        )
+    } == 0
+    {
+        let (cancelled, timer_needed) = RUNTIME.with(|state| {
+            let mut state = state.borrow_mut();
+            let Some(runtime) = state.as_mut() else {
+                return (false, false);
+            };
+            let cancelled = runtime.selected_text.cancel_matching(id);
+            if cancelled {
+                runtime.status = "選取轉換無法排程；原文未變更。".to_owned();
+            }
+            (cancelled, runtime.selected_text.timer_needed())
+        });
+        if !timer_needed {
+            unsafe { KillTimer(window, SELECTED_TEXT_TIMER_ID) };
+        }
+        if cancelled {
+            refresh_window();
+        }
+        return;
+    }
+
+    let (timer_needed, status_changed) = RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(runtime) = state.as_mut() else {
+            return (false, false);
+        };
+        let result = runtime.selected_text.submit(id, command);
+        let status_changed = match result {
+            selected_text::SubmissionResult::Expired => {
+                runtime.status =
+                    selected_text::message_error(selected_text::CompletionStatus::Expired)
+                        .to_owned();
+                true
+            }
+            selected_text::SubmissionResult::Failed(error) => {
+                runtime.status = selected_text::submit_error(error).to_owned();
+                true
+            }
+            selected_text::SubmissionResult::Started
+            | selected_text::SubmissionResult::AlreadyStarted
+            | selected_text::SubmissionResult::Stale => false,
+        };
+        (runtime.selected_text.timer_needed(), status_changed)
+    });
+
+    if !timer_needed {
+        unsafe { KillTimer(window, SELECTED_TEXT_TIMER_ID) };
+    }
+    if status_changed {
+        refresh_window();
+    }
+}
+
+fn poll_selected_text(window: HWND) {
+    let (action, rules) = RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(runtime) = state.as_mut() else {
+            return (selected_text::CompletionAction::Ignored, None);
+        };
+        let action = runtime.selected_text.poll();
+        if let selected_text::CompletionAction::Finished(status) = &action {
+            runtime.status = selected_text::message_error(*status).to_owned();
+        }
+        (action, Some(runtime.exclusion_rules.clone()))
+    });
+
+    let mut status_changed = matches!(&action, selected_text::CompletionAction::Finished(_));
+    if let selected_text::CompletionAction::Commit(task) = action {
+        let Some(rules) = rules else {
+            return;
+        };
+        let mouse = task.mouse.clone();
+        let result = selected_text::send_commit_with(
+            &task,
+            &rules,
+            |id, activity_current| {
+                RUNTIME.with(|state| {
+                    state.borrow().as_ref().is_some_and(|runtime| {
+                        runtime
+                            .selected_text
+                            .gate_is_committing(id, activity_current)
+                            && runtime.engine.enabled()
+                            && runtime.engine.mode() == Mode::Chinese
+                            && !runtime.game_mode
+                    })
+                })
+            },
+            || {
+                mouse.as_ref().is_some_and(
+                    crate::platform::windows::input::mouse_guard::MouseStamp::is_current,
+                )
+            },
+            |target, prepared, rules, still_current| {
+                super::send_text::send_prepared_text(target, prepared, rules, || still_current())
+            },
+        );
+        let message = match result {
+            Ok(()) => "選取轉換結果已送出。".to_owned(),
+            Err(error) => selected_text::send_error_message(&error),
+        };
+        let (finished, timer_needed) = RUNTIME.with(|state| {
+            let mut state = state.borrow_mut();
+            let Some(runtime) = state.as_mut() else {
+                return (false, false);
+            };
+            let finished = runtime.selected_text.finish_matching(task.id);
+            if finished {
+                runtime.status = message;
+            }
+            (finished, runtime.selected_text.timer_needed())
+        });
+        status_changed |= finished;
+        if !timer_needed {
+            unsafe { KillTimer(window, SELECTED_TEXT_TIMER_ID) };
+        }
+    } else {
+        let timer_needed = RUNTIME.with(|state| {
+            state
+                .borrow()
+                .as_ref()
+                .is_some_and(|runtime| runtime.selected_text.timer_needed())
+        });
+        if !timer_needed {
+            unsafe { KillTimer(window, SELECTED_TEXT_TIMER_ID) };
+        }
+    }
+    if status_changed {
+        refresh_window();
+    }
+}
+
+fn cancel_selected_text_for_close(window: HWND) {
+    RUNTIME.with(|state| {
+        if let Some(runtime) = state.borrow_mut().as_mut() {
+            runtime.selected_text.cancel();
+        }
+    });
+    unsafe { KillTimer(window, SELECTED_TEXT_TIMER_ID) };
+}
+
 fn execute_command(command: Command) {
     let mut show_about = false;
     let mut open_custom_dictionary = false;
@@ -1199,6 +1424,7 @@ fn execute_command(command: Command) {
             Command::OpenCustomDictionary => {
                 open_custom_dictionary = true;
             }
+            Command::SelectedCodesToText | Command::SelectedTextToCodes => {}
         }
         if save_preferences {
             persist_preferences(runtime);
@@ -1298,6 +1524,7 @@ fn set_typing_sound_volume(percent: i32) {
 }
 
 fn request_exit(window: HWND) {
+    cancel_selected_text_for_close(window);
     unsafe {
         PostMessageW(window, WM_CLOSE, 0, 0);
     }
@@ -1348,6 +1575,7 @@ fn reload_custom_dictionary_after_save() -> Result<(), String> {
 }
 
 fn reload_dictionary_state(runtime: &mut Runtime) -> Result<(), String> {
+    runtime.selected_text.cancel();
     let loaded =
         dictionary_files::load_with_custom_json(&runtime.dictionary_path, &runtime.executable_path)
             .map_err(|error| format!("重新載入基本字庫失敗：{error}"))?;
@@ -1391,6 +1619,7 @@ fn select_output_script_state(runtime: &mut Runtime, script: OutputScript) {
         return;
     }
 
+    runtime.selected_text.cancel();
     runtime.engine.set_output_script(script);
     runtime.target = None;
     runtime.focus_passthrough.reset();
@@ -1552,6 +1781,7 @@ pub(super) fn enqueue_commit(
 pub(super) fn clear_pending_commits(runtime: &mut Runtime) {
     runtime.pending_commits.clear();
     runtime.pending_commit_warning = None;
+    runtime.selected_text.cancel();
 }
 
 pub(super) fn apply_exclusion_decision(runtime: &mut Runtime, decision: ExclusionDecision) -> bool {
@@ -1684,7 +1914,13 @@ fn toggle_enabled() {
             runtime.focus_passthrough.reset();
             set_uia_ready(false);
             clear_pending_commits(runtime);
-            runtime.status = "已停用。".to_owned();
+            let mouse_stop_failed = runtime.selected_text.stop_mouse_guard().is_some();
+            unsafe { KillTimer(runtime.main_window, SELECTED_TEXT_TIMER_ID) };
+            runtime.status = if mouse_stop_failed {
+                "已停用；滑鼠選取監測停止時發生錯誤。".to_owned()
+            } else {
+                "已停用。".to_owned()
+            };
             hook::uninstall(runtime.hook);
             runtime.hook = 0;
         } else {
@@ -1698,7 +1934,13 @@ fn toggle_enabled() {
                     runtime.engine.set_enabled(true);
                     runtime.target = None;
                     runtime.focus_passthrough.reset();
-                    runtime.status = if uia_ready {
+                    let mouse_ready = runtime.selected_text.start_mouse_guard().is_ok();
+                    runtime.status = if !mouse_ready {
+                        "已啟用；滑鼠選取監測不可用，選取轉換無法使用。一般文字輸入仍可使用。"
+                            .to_owned()
+                    } else if !runtime.selected_text.worker_available() {
+                        "已啟用；選取轉換背景工作不可用。一般文字輸入仍可使用。".to_owned()
+                    } else if uia_ready {
                         "已啟用。請在可編輯文字欄位輸入英文字碼。".to_owned()
                     } else {
                         "已啟用；瀏覽器欄位探測不可用，一般文字欄仍可輸入。".to_owned()
@@ -1745,18 +1987,22 @@ fn toggle_mixed_input() {
             return;
         };
 
-        let mixed_input = !runtime.engine.mixed_input();
-        runtime.engine.set_mixed_input(mixed_input);
-        runtime.target = None;
-        clear_pending_commits(runtime);
-        runtime.status = if mixed_input {
-            "混合輸入已開啟。".to_owned()
-        } else {
-            "混合輸入已關閉。".to_owned()
-        };
+        toggle_mixed_input_state(runtime);
         persist_preferences(runtime);
     });
     refresh_window();
+}
+
+fn toggle_mixed_input_state(runtime: &mut Runtime) {
+    let mixed_input = !runtime.engine.mixed_input();
+    runtime.engine.set_mixed_input(mixed_input);
+    runtime.target = None;
+    clear_pending_commits(runtime);
+    runtime.status = if mixed_input {
+        "混合輸入已開啟。".to_owned()
+    } else {
+        "混合輸入已關閉。".to_owned()
+    };
 }
 
 fn toggle_startup_mode() {
@@ -1828,6 +2074,7 @@ fn toggle_character_width() {
 }
 
 pub(super) fn toggle_character_width_state(runtime: &mut Runtime) {
+    runtime.selected_text.cancel();
     runtime.character_width = match runtime.character_width {
         CharacterWidth::Half => CharacterWidth::Full,
         CharacterWidth::Full => CharacterWidth::Half,
@@ -1849,6 +2096,7 @@ fn toggle_width_shortcut() {
 }
 
 fn toggle_width_shortcut_state(runtime: &mut Runtime) {
+    runtime.selected_text.cancel();
     runtime.allow_width_switch = !runtime.allow_width_switch;
     runtime.status = if runtime.allow_width_switch {
         "已允許使用 Shift+Space 切換全半形。".to_owned()
@@ -1863,26 +2111,28 @@ fn toggle_mode_switch_shortcut() {
         let Some(runtime) = state.as_mut() else {
             return;
         };
-
-        runtime.shift_taps.invalidate_pending();
-        clear_shortcut_change_state(
-            &mut runtime.engine,
-            &mut runtime.target,
-            &mut runtime.pending_commits,
-            &mut runtime.pending_commit_warning,
-        );
-        runtime.mode_switch = runtime.mode_switch.toggle();
-        runtime.status = match runtime.mode_switch {
-            ModeSwitchShortcut::ShiftTap => {
-                "模式切換鍵已設為 Shift；組字與待送文字已清除。".to_owned()
-            }
-            ModeSwitchShortcut::CtrlSpace => {
-                "模式切換鍵已設為 Ctrl+Space；組字與待送文字已清除。".to_owned()
-            }
-        };
+        toggle_mode_switch_shortcut_state(runtime);
         persist_preferences(runtime);
     });
     refresh_window();
+}
+
+fn toggle_mode_switch_shortcut_state(runtime: &mut Runtime) {
+    runtime.shift_taps.invalidate_pending();
+    runtime.selected_text.cancel();
+    clear_shortcut_change_state(
+        &mut runtime.engine,
+        &mut runtime.target,
+        &mut runtime.pending_commits,
+        &mut runtime.pending_commit_warning,
+    );
+    runtime.mode_switch = runtime.mode_switch.toggle();
+    runtime.status = match runtime.mode_switch {
+        ModeSwitchShortcut::ShiftTap => "模式切換鍵已設為 Shift；組字與待送文字已清除。".to_owned(),
+        ModeSwitchShortcut::CtrlSpace => {
+            "模式切換鍵已設為 Ctrl+Space；組字與待送文字已清除。".to_owned()
+        }
+    };
 }
 
 fn is_button_click(wparam: WPARAM, lparam: LPARAM, button: HWND) -> bool {

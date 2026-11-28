@@ -49,6 +49,8 @@ pub enum Command {
     OpenCustomDictionary,
     SimplifiedOutput,
     TraditionalOutput,
+    SelectedCodesToText,
+    SelectedTextToCodes,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -578,6 +580,10 @@ fn comma_command(code: &str) -> Option<Command> {
         Some(Command::ShortWindow)
     } else if code.eq_ignore_ascii_case(",,,l") {
         Some(Command::LongWindow)
+    } else if code.eq_ignore_ascii_case(",,,x") {
+        Some(Command::SelectedCodesToText)
+    } else if code.eq_ignore_ascii_case(",,,z") {
+        Some(Command::SelectedTextToCodes)
     } else if code.eq_ignore_ascii_case(",,,version") {
         Some(Command::About)
     } else if code.eq_ignore_ascii_case(",,,box") {

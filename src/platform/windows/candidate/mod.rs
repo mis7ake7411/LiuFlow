@@ -112,7 +112,9 @@ pub(super) fn candidate_width_for_command(command: Command) -> Option<i32> {
         | Command::DecreaseZoom
         | Command::OpenCustomDictionary
         | Command::SimplifiedOutput
-        | Command::TraditionalOutput => None,
+        | Command::TraditionalOutput
+        | Command::SelectedCodesToText
+        | Command::SelectedTextToCodes => None,
         Command::ShortWindow => Some(SHORT_POPUP_WIDTH),
         Command::LongWindow => Some(LONG_POPUP_WIDTH),
     }

@@ -40,6 +40,16 @@ use super::{
     typing_sound::KeySoundQueue,
 };
 
+fn should_cancel_selected_operation(
+    origin: KeyboardEventOrigin,
+    is_down: bool,
+    finishing_key_repeat: bool,
+) -> bool {
+    is_down
+        && !origin.bypasses_engine()
+        && !(origin.can_feed_game_mode_recognizer() && finishing_key_repeat)
+}
+
 pub(super) fn install() -> Result<HHOOK, u32> {
     let module = unsafe { GetModuleHandleW(null()) };
     let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0) };
@@ -105,6 +115,19 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 
     let virtual_key = normalize_virtual_key(event.vkCode, event.scanCode);
     let vk = virtual_key as usize;
+    RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(runtime) = state.as_mut() else {
+            return false;
+        };
+        let finishing_key_repeat = runtime.command_key_repeat.swallows_keydown(vk);
+        let should_cancel =
+            should_cancel_selected_operation(event_origin, is_down, finishing_key_repeat);
+        if should_cancel {
+            runtime.selected_text.cancel();
+        }
+        should_cancel
+    });
     if vk >= 256 {
         return unsafe { CallNextHookEx(0, code, wparam, lparam) };
     }
@@ -560,18 +583,50 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                         virtual_key as u16,
                     );
                 }
-                let posted = unsafe {
-                    PostMessageW(
-                        runtime.main_window,
-                        WM_RUN_COMMAND,
-                        command_message_id(command),
-                        0,
-                    )
+                let is_selected_command =
+                    super::runtime::selected_text::conversion_kind(command).is_some();
+                let message_parameter = if is_selected_command {
+                    match runtime.selected_text.begin(
+                        command,
+                        event.time,
+                        command_focus,
+                        runtime.engine.dictionary_snapshot(),
+                        runtime.engine.output_script(),
+                    ) {
+                        Ok(id) => super::runtime::selected_text::encode_operation_id(id),
+                        Err(error) => {
+                            runtime.status = error.message().to_owned();
+                            None
+                        }
+                    }
+                } else {
+                    runtime.selected_text.cancel();
+                    Some(0)
                 };
-                if posted == 0 {
-                    let error = unsafe { GetLastError() };
-                    runtime.status =
-                        format!("快速命令無法排入執行（Windows 錯誤碼 {error}）；命令文字未送出。");
+                if let Some(message_parameter) = message_parameter {
+                    let posted = unsafe {
+                        PostMessageW(
+                            runtime.main_window,
+                            WM_RUN_COMMAND,
+                            command_message_id(command),
+                            message_parameter,
+                        )
+                    };
+                    if posted == 0 {
+                        let error = unsafe { GetLastError() };
+                        if is_selected_command {
+                            if let Some(id) = super::runtime::selected_text::decode_operation_id(
+                                message_parameter,
+                            ) {
+                                runtime.selected_text.cancel_matching(id);
+                            }
+                        }
+                        runtime.status = format!(
+                            "快速命令無法排入執行（Windows 錯誤碼 {error}）；命令文字未送出。"
+                        );
+                    } else if is_selected_command {
+                        runtime.status = "選取轉換已排程；正在檢查原欄位。".to_owned();
+                    }
                 }
                 result = 1;
             }

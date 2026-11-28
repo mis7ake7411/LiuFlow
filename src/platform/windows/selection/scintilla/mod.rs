@@ -55,10 +55,6 @@ impl Snapshot {
     pub(in crate::platform::windows) fn text(&self) -> &str {
         &self.text
     }
-
-    pub(in crate::platform::windows) fn into_text(self) -> String {
-        self.text
-    }
 }
 
 pub(in crate::platform::windows) fn capture(
