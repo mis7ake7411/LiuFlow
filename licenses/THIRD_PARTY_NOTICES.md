@@ -1,5 +1,31 @@
 # Third-party notices
 
+## Simplified-to-traditional phrase and character dictionaries
+
+`../src/core/data/opencc/STPhrases.txt` and `STCharacters.txt` are unmodified
+UTF-8 dictionary files copied from `UCL_LIU/opencc/dictionary/` at commit
+`59f8940eb16c0813207389ba1937009432ccd596`. UCL's bundled OpenCC-Python
+identifies its author as Yichen Huang (Eugene), with revisions by Hopkins1,
+and carries an Apache License 2.0 header. Its README attributes the dictionary
+data to [BYVoid/OpenCC](https://github.com/BYVoid/OpenCC).
+
+The retained upstream NOTICE reads:
+
+> OpenCC-Python
+> Copyright 2016
+>
+> This product includes dictionary data and configurations developed by
+> [OpenCC](https://github.com/BYVoid/OpenCC).
+
+The dictionary contents match UCL's embedded simplified-to-traditional tables
+after combining UTF-16 surrogate pairs into Unicode characters. These files
+contain script-conversion data, not the external Liu input-code dictionary.
+The Apache License 2.0 text is included in [`Apache-2.0.txt`](Apache-2.0.txt).
+
+Sources: [OpenCC-Python](https://github.com/yichen0831/opencc-python),
+[license](https://github.com/yichen0831/opencc-python/blob/master/LICENSE.txt),
+[NOTICE](https://github.com/yichen0831/opencc-python/blob/master/NOTICE.txt).
+
 ## Traditional-to-simplified character map
 
 `../src/core/data/trad2simple.tsv` contains character-pair data generated from the
