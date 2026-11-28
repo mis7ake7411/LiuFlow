@@ -2,9 +2,9 @@ use super::super::send_text::INJECTION_TAG;
 use liuflow::core::engine::Key;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LCONTROL,
-    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_1, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS,
-    VK_OEM_PERIOD, VK_OEM_PLUS, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
-    VK_SPACE,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_1, VK_OEM_2, VK_OEM_7, VK_OEM_COMMA,
+    VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT, VK_SPACE,
 };
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::platform::windows) enum CtrlSpaceAction {
@@ -192,6 +192,7 @@ fn map_key_with_modifiers(virtual_key: u32, modifiers: KeyModifiers) -> Key {
     match virtual_key as u16 {
         VK_OEM_COMMA => return map_ascii_punctuation(',', modifiers),
         VK_OEM_PERIOD => return map_ascii_punctuation('.', modifiers),
+        VK_OEM_2 => return map_ascii_punctuation('/', modifiers),
         VK_OEM_1 => return map_ascii_punctuation(';', modifiers),
         VK_OEM_7 => return map_ascii_punctuation('\'', modifiers),
         VK_OEM_PLUS => {

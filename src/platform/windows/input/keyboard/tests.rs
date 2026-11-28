@@ -1,4 +1,5 @@
 use super::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_OEM_2;
 #[test]
 fn injected_keyboard_flags_are_detected() {
     assert!(!is_injected_event(0));
@@ -91,6 +92,14 @@ fn maps_unmodified_ascii_raw_punctuation_keys() {
 }
 
 #[test]
+fn maps_unmodified_slash_key_to_raw_ascii() {
+    assert_eq!(
+        map_key_with_modifiers(VK_OEM_2 as u32, KeyModifiers::default()),
+        Key::Character('/')
+    );
+}
+
+#[test]
 fn maps_physical_plus_and_minus_keys_for_zoom_commands() {
     assert_eq!(
         map_key_with_modifiers(
@@ -152,6 +161,33 @@ fn modified_ascii_punctuation_passes_through_without_cancelling_composition() {
                 Key::Shortcut
             );
         }
+    }
+}
+
+#[test]
+fn modified_slash_passes_through_without_cancelling_composition() {
+    for modifier in [
+        KeyModifiers {
+            shift: true,
+            ..KeyModifiers::default()
+        },
+        KeyModifiers {
+            control: true,
+            ..KeyModifiers::default()
+        },
+        KeyModifiers {
+            alt: true,
+            ..KeyModifiers::default()
+        },
+        KeyModifiers {
+            windows: true,
+            ..KeyModifiers::default()
+        },
+    ] {
+        assert_eq!(
+            map_key_with_modifiers(VK_OEM_2 as u32, modifier),
+            Key::Shortcut
+        );
     }
 }
 
