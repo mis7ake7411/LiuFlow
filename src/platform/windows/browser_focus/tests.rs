@@ -4,10 +4,15 @@ use super::{
 };
 use std::sync::mpsc::{self, SyncSender};
 use std::time::{Duration, Instant};
+use windows::Win32::UI::Accessibility::{UIA_ComboBoxControlTypeId, UIA_EditControlTypeId};
 
 fn editable_properties() -> EditProperties {
+    editable_properties_for(UIA_EditControlTypeId.0 as i32)
+}
+
+fn editable_properties_for(control_type: i32) -> EditProperties {
     EditProperties {
-        control_type: Some(50004),
+        control_type: Some(control_type),
         has_keyboard_focus: Some(true),
         is_enabled: Some(true),
         is_password: Some(false),
@@ -16,52 +21,77 @@ fn editable_properties() -> EditProperties {
 }
 
 #[test]
-fn accepts_only_focused_enabled_non_password_writable_edit() {
-    assert_eq!(
-        classify_edit_properties(editable_properties()),
-        EditClassification::Editable
-    );
+fn accepts_only_focused_enabled_non_password_writable_edit_or_combo_box() {
+    for control_type in [
+        UIA_EditControlTypeId.0 as i32,
+        UIA_ComboBoxControlTypeId.0 as i32,
+    ] {
+        let properties = editable_properties_for(control_type);
+        assert_eq!(
+            classify_edit_properties(properties),
+            EditClassification::Editable
+        );
 
+        for properties in [
+            EditProperties {
+                has_keyboard_focus: Some(false),
+                ..properties
+            },
+            EditProperties {
+                is_enabled: Some(false),
+                ..properties
+            },
+            EditProperties {
+                is_password: Some(true),
+                ..properties
+            },
+            EditProperties {
+                value_is_read_only: Some(true),
+                ..properties
+            },
+        ] {
+            assert_eq!(
+                classify_edit_properties(properties),
+                EditClassification::Ineligible
+            );
+        }
+    }
+
+    assert_eq!(
+        classify_edit_properties(editable_properties_for(50000)),
+        EditClassification::Ineligible
+    );
+}
+
+#[test]
+fn missing_required_property_fails_closed_as_unavailable() {
     for properties in [
         EditProperties {
-            control_type: Some(50000),
+            control_type: None,
             ..editable_properties()
         },
         EditProperties {
-            has_keyboard_focus: Some(false),
+            has_keyboard_focus: None,
             ..editable_properties()
         },
         EditProperties {
-            is_enabled: Some(false),
+            is_enabled: None,
             ..editable_properties()
         },
         EditProperties {
-            is_password: Some(true),
+            is_password: None,
             ..editable_properties()
         },
         EditProperties {
-            value_is_read_only: Some(true),
+            value_is_read_only: None,
             ..editable_properties()
         },
     ] {
         assert_eq!(
             classify_edit_properties(properties),
-            EditClassification::Ineligible
+            EditClassification::Unavailable
         );
     }
-}
-
-#[test]
-fn missing_required_property_fails_closed_as_unavailable() {
-    let properties = EditProperties {
-        is_password: None,
-        ..editable_properties()
-    };
-
-    assert_eq!(
-        classify_edit_properties(properties),
-        EditClassification::Unavailable
-    );
 }
 
 #[test]

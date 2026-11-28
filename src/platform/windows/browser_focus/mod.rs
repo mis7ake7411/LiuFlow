@@ -9,7 +9,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, UIA_EditControlTypeId, UIA_ValuePatternId,
+    IUIAutomationValuePattern, UIA_ComboBoxControlTypeId, UIA_EditControlTypeId,
+    UIA_ValuePatternId,
 };
 use windows_sys::Win32::Foundation::HWND;
 
@@ -68,7 +69,7 @@ fn classify_edit_properties(properties: EditProperties) -> EditClassification {
         return EditClassification::Unavailable;
     };
 
-    if control_type == UIA_EditControlTypeId.0 as i32
+    if is_supported_value_edit_control_type(control_type)
         && has_keyboard_focus
         && is_enabled
         && !is_password
@@ -78,6 +79,11 @@ fn classify_edit_properties(properties: EditProperties) -> EditClassification {
     } else {
         EditClassification::Ineligible
     }
+}
+
+fn is_supported_value_edit_control_type(control_type: i32) -> bool {
+    control_type == UIA_EditControlTypeId.0 as i32
+        || control_type == UIA_ComboBoxControlTypeId.0 as i32
 }
 
 struct TokenRegistry<E> {
@@ -284,7 +290,7 @@ fn probe_one(
     let Ok(control_type) = (unsafe { focused.CurrentControlType() }) else {
         return ProbeResult::Unavailable;
     };
-    if control_type != UIA_EditControlTypeId {
+    if !is_supported_value_edit_control_type(control_type.0 as i32) {
         return ProbeResult::Ineligible(token);
     }
 
