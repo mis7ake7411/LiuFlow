@@ -22,6 +22,8 @@ fn test_runtime() -> Runtime {
         display_options: candidate::DisplayOptions::default(),
         allow_width_switch: true,
         candidate_opacity_percent: 100,
+        candidate_applied_opacity_percent: None,
+        candidate_opacity_warning: None,
         character_width: CharacterWidth::Half,
         full_width_keys: [false; 256],
         game_mode: false,
@@ -408,6 +410,200 @@ fn startup_settings_apply_preferences_without_enabling_or_restoring_session_stat
     assert_eq!(runtime.engine.code(), None);
     assert_eq!(runtime.pending_commits.pop_front(), None);
     assert!(!runtime.game_mode);
+}
+
+#[test]
+fn candidate_opacity_startup_failure_retains_the_loaded_preference_for_later_saves() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    fs::write(
+        directory.path().join("liuflow.json"),
+        r#"{"version":1,"candidate_opacity_percent":30}"#,
+    )
+    .unwrap();
+    let loaded = super::super::settings_files::load(&executable);
+    let mut runtime = test_runtime();
+    runtime.settings_file = loaded.file;
+    runtime.saved_settings = loaded.settings.clone();
+    runtime.settings_warning = loaded.warning;
+    apply_startup_settings(&mut runtime, &loaded.settings);
+
+    assert!(!apply_candidate_opacity(&mut runtime, 30, |_, _| {
+        Err("SetLayeredWindowAttributes failed (5)".to_owned())
+    }));
+
+    assert_eq!(runtime.candidate_opacity_percent, 30);
+    assert_eq!(runtime.candidate_applied_opacity_percent, None);
+    let warning = runtime
+        .candidate_opacity_warning
+        .as_deref()
+        .expect("a failed startup application should remain visible");
+    assert!(warning.contains("候選視窗不透明度"));
+    assert!(warning.contains("SetLayeredWindowAttributes failed (5)"));
+
+    runtime.startup_mode = Mode::English;
+    persist_preferences(&mut runtime);
+    let reloaded = super::super::settings_files::load(&executable);
+    assert_eq!(reloaded.settings.candidate_opacity_percent, 30);
+    assert_eq!(reloaded.settings.startup_mode, Mode::English);
+}
+
+#[test]
+fn candidate_opacity_selection_saves_successful_values_including_zero() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let loaded = super::super::settings_files::load(&executable);
+    let mut runtime = test_runtime();
+    runtime.settings_file = loaded.file;
+    runtime.saved_settings = loaded.settings.clone();
+    runtime.settings_warning = loaded.warning;
+    runtime.candidate_opacity_warning = Some("previous opacity warning".to_owned());
+    let mut applied = Vec::new();
+
+    assert!(select_candidate_opacity(
+        &mut runtime,
+        30,
+        |window, percent| {
+            applied.push((window, percent));
+            Ok(())
+        }
+    ));
+    assert_eq!(runtime.candidate_opacity_percent, 30);
+    assert_eq!(runtime.candidate_applied_opacity_percent, Some(30));
+    assert_eq!(runtime.candidate_opacity_warning, None);
+    assert_eq!(runtime.status, "候選視窗不透明度已設為 30%。");
+    assert_eq!(applied, [(0, 30)]);
+    assert_eq!(
+        super::super::settings_files::load(&executable)
+            .settings
+            .candidate_opacity_percent,
+        30
+    );
+
+    assert!(select_candidate_opacity(
+        &mut runtime,
+        0,
+        |window, percent| {
+            applied.push((window, percent));
+            Ok(())
+        }
+    ));
+    assert_eq!(runtime.candidate_opacity_percent, 0);
+    assert_eq!(runtime.candidate_applied_opacity_percent, Some(0));
+    assert_eq!(applied, [(0, 30), (0, 0)]);
+    assert_eq!(
+        super::super::settings_files::load(&executable)
+            .settings
+            .candidate_opacity_percent,
+        0
+    );
+}
+
+#[test]
+fn candidate_opacity_failure_does_not_save_a_failed_ui_selection() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let loaded = super::super::settings_files::load(&executable);
+    let mut runtime = test_runtime();
+    runtime.settings_file = loaded.file;
+    runtime.saved_settings = loaded.settings.clone();
+    runtime.settings_warning = loaded.warning;
+    runtime.startup_mode = Mode::English;
+    runtime.status = "保留既有狀態".to_owned();
+
+    assert!(!select_candidate_opacity(&mut runtime, 30, |_, _| {
+        Err("native error".to_owned())
+    }));
+
+    assert_eq!(runtime.candidate_opacity_percent, 100);
+    assert_eq!(runtime.candidate_applied_opacity_percent, None);
+    assert_eq!(runtime.status, "保留既有狀態");
+    assert!(
+        runtime
+            .candidate_opacity_warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("native error"))
+    );
+    assert_eq!(runtime.saved_settings, Settings::default());
+    assert!(!directory.path().join("liuflow.json").exists());
+}
+
+#[test]
+fn candidate_opacity_cache_skips_confirmed_value_and_retries_after_failure() {
+    let mut runtime = test_runtime();
+    let mut calls = 0;
+
+    assert!(apply_candidate_opacity(&mut runtime, 100, |_, _| {
+        calls += 1;
+        Ok(())
+    }));
+    assert!(apply_candidate_opacity(&mut runtime, 100, |_, _| {
+        calls += 1;
+        Ok(())
+    }));
+    assert_eq!(calls, 1);
+
+    assert!(!apply_candidate_opacity(&mut runtime, 30, |_, _| {
+        calls += 1;
+        Err("temporary failure".to_owned())
+    }));
+    assert_eq!(runtime.candidate_opacity_percent, 100);
+    assert_eq!(runtime.candidate_applied_opacity_percent, None);
+    assert!(apply_candidate_opacity(&mut runtime, 30, |_, _| {
+        calls += 1;
+        Ok(())
+    }));
+    assert_eq!(calls, 3);
+    assert_eq!(runtime.candidate_opacity_percent, 30);
+    assert_eq!(runtime.candidate_applied_opacity_percent, Some(30));
+}
+
+#[test]
+fn candidate_opacity_application_preserves_composition_page_target_queue_and_mode() {
+    let dictionary =
+        Dictionary::from_json_str(r#"{"chardefs":{"a":["啊","阿","吖","呵","錒","嗄","腌"]}}"#)
+            .expect("multi-page dictionary should be valid");
+    let mut runtime = test_runtime();
+    runtime.engine = Engine::new(dictionary);
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    assert_eq!(runtime.engine.process(Key::NextPage), Action::Updated);
+    let target = FocusTarget::win32(7, 8, 9);
+    runtime.target = Some(target);
+    let pending = PendingCommit {
+        target,
+        text: "待送文字".to_owned(),
+    };
+    runtime
+        .pending_commits
+        .enqueue(pending, || Ok(()))
+        .expect("test commit should be queued");
+    let before = (
+        runtime.engine.enabled(),
+        runtime.engine.mode(),
+        runtime.engine.code().map(str::to_owned),
+        runtime.engine.candidate_page_info(),
+        runtime.target,
+    );
+
+    assert!(apply_candidate_opacity(&mut runtime, 50, |_, _| Ok(())));
+
+    assert_eq!(
+        (
+            runtime.engine.enabled(),
+            runtime.engine.mode(),
+            runtime.engine.code().map(str::to_owned),
+            runtime.engine.candidate_page_info(),
+            runtime.target,
+        ),
+        before
+    );
+    let pending = runtime
+        .pending_commits
+        .pop_front()
+        .expect("opacity changes should preserve queued commits");
+    assert_eq!(pending.target, target);
+    assert_eq!(pending.text, "待送文字");
 }
 
 #[test]
@@ -989,6 +1185,7 @@ fn tray_and_settings_warnings_share_the_first_status_line() {
     let warning = merge_visible_warnings(
         Some("系統匣圖示新增失敗（Windows 錯誤碼 5）。"),
         Some("偏好設定僅在本次工作階段生效；無法保存設定檔 C:\\LiuFlow\\liuflow.json。"),
+        Some("候選視窗不透明度套用失敗：Windows 錯誤碼 5。"),
     )
     .expect("either warning should be visible");
     let status = format_window_status(
@@ -1002,6 +1199,7 @@ fn tray_and_settings_warnings_share_the_first_status_line() {
     assert_eq!(lines.len(), 3);
     assert!(lines[0].contains("系統匣圖示新增失敗"));
     assert!(lines[0].contains("偏好設定僅在本次工作階段生效"));
+    assert!(lines[0].contains("候選視窗不透明度套用失敗"));
     assert_eq!(lines[1], "模式：中文；混合輸入：關閉");
     assert_eq!(lines[2], "已啟用。");
 }

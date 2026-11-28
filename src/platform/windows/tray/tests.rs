@@ -1,5 +1,8 @@
 use super::*;
 use liuflow::core::width::CharacterWidth;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetMenuItemCount, GetMenuState, GetSubMenu, IsMenu, MF_BYCOMMAND,
+};
 
 fn menu_state() -> MenuState {
     MenuState {
@@ -12,6 +15,7 @@ fn menu_state() -> MenuState {
         display_options: super::super::candidate::DisplayOptions::default(),
         character_width: CharacterWidth::Half,
         allow_width_switch: true,
+        candidate_opacity_percent: 100,
     }
 }
 
@@ -70,10 +74,99 @@ fn tray_menu_ids_map_to_distinct_tray_actions() {
         Some(TrayCommand::ToggleWidthShortcut)
     );
     assert_eq!(command_from_menu_id(ID_EXIT), Some(TrayCommand::Exit));
+    for (index, percent) in (0..=100).step_by(10).enumerate() {
+        assert_eq!(
+            command_from_menu_id(ID_SET_CANDIDATE_OPACITY_BASE + index as u32),
+            Some(TrayCommand::SetCandidateOpacity(percent))
+        );
+    }
     assert_eq!(command_from_menu_id(0), None);
+    assert_eq!(
+        command_from_menu_id(ID_SET_CANDIDATE_OPACITY_BASE - 1),
+        None
+    );
+    assert_eq!(
+        command_from_menu_id(ID_SET_CANDIDATE_OPACITY_BASE + 11),
+        None
+    );
     for button_id in 1001..=1005 {
         assert_eq!(command_from_menu_id(button_id), None);
     }
+}
+
+#[test]
+fn candidate_opacity_menu_entries_cover_all_levels_and_check_the_preference() {
+    for selected in [0, 30, 100] {
+        let entries = opacity_menu_entries(selected);
+        assert_eq!(entries.len(), 11);
+        for (index, entry) in entries.iter().enumerate() {
+            let percent = index as i32 * 10;
+            assert_eq!(entry.id, ID_SET_CANDIDATE_OPACITY_BASE + index as u32);
+            assert_eq!(
+                command_from_menu_id(entry.id),
+                Some(TrayCommand::SetCandidateOpacity(percent))
+            );
+            assert_eq!(entry.checked, percent == selected);
+            assert!(!entry.separator);
+            assert!(entry.enabled);
+        }
+        assert_eq!(entries[0].label, "0%（完全透明）");
+        assert_eq!(entries[10].label, "100%（完全不透明）");
+
+        let root_entries = menu_entries(MenuState {
+            candidate_opacity_percent: selected,
+            ..menu_state()
+        });
+        let opacity_parent = root_entries
+            .iter()
+            .find(|entry| entry.submenu == Some(SubmenuKind::CandidateOpacity))
+            .expect("candidate opacity should appear as a submenu");
+        assert_eq!(opacity_parent.label, "候選窗不透明度");
+        assert_eq!(opacity_parent.id, 0);
+        assert!(!root_entries.iter().any(|entry| {
+            (ID_SET_CANDIDATE_OPACITY_BASE..=ID_SET_CANDIDATE_OPACITY_BASE + 10).contains(&entry.id)
+        }));
+    }
+}
+
+#[test]
+fn native_candidate_opacity_submenu_is_checked_and_releases_with_its_root() {
+    let state = MenuState {
+        candidate_opacity_percent: 60,
+        ..menu_state()
+    };
+    let (root, child) = {
+        let menu = build_context_menu(state).expect("native menu should be created");
+        let root = menu.handle();
+        assert_ne!(unsafe { IsMenu(root) }, 0);
+        let parent_index = menu_entries(state)
+            .iter()
+            .position(|entry| entry.submenu == Some(SubmenuKind::CandidateOpacity))
+            .expect("opacity parent should exist");
+        let child = unsafe { GetSubMenu(root, parent_index as i32) };
+        assert_ne!(child, 0);
+        assert_eq!(unsafe { GetMenuItemCount(child) }, 11);
+        assert_ne!(
+            unsafe { GetMenuState(child, ID_SET_CANDIDATE_OPACITY_BASE + 6, MF_BYCOMMAND) }
+                & MF_CHECKED,
+            0
+        );
+        (root, child)
+    };
+
+    assert_eq!(unsafe { IsMenu(root) }, 0);
+    assert_eq!(unsafe { IsMenu(child) }, 0);
+}
+
+#[test]
+fn failed_submenu_attach_destroys_the_unowned_child_menu() {
+    let child = build_candidate_opacity_menu(40).expect("native child menu should be created");
+    let handle = child.handle();
+    assert_ne!(unsafe { IsMenu(handle) }, 0);
+
+    assert!(!attach_submenu(0, "candidate opacity", child));
+
+    assert_eq!(unsafe { IsMenu(handle) }, 0);
 }
 
 #[test]

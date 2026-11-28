@@ -166,6 +166,8 @@ pub(super) struct Runtime {
     pub(super) display_options: candidate::DisplayOptions,
     pub(super) allow_width_switch: bool,
     pub(super) candidate_opacity_percent: i32,
+    pub(super) candidate_applied_opacity_percent: Option<i32>,
+    pub(super) candidate_opacity_warning: Option<String>,
     pub(super) character_width: CharacterWidth,
     pub(super) full_width_keys: [bool; 256],
     pub(super) game_mode: bool,
@@ -425,6 +427,8 @@ pub fn run() {
             display_options: candidate::DisplayOptions::default(),
             allow_width_switch: true,
             candidate_opacity_percent: 100,
+            candidate_applied_opacity_percent: None,
+            candidate_opacity_warning: None,
             character_width: CharacterWidth::Half,
             full_width_keys: [false; 256],
             game_mode: false,
@@ -455,7 +459,7 @@ pub fn run() {
             ctrl_space_keys: CtrlSpaceKeyTracker::default(),
             mode_switch: ModeSwitchShortcut::default(),
             status: format!(
-                "已載入字庫：{} 筆字碼。按「啟用」開始。",
+                "已載入字庫：{}。按「啟用」開始。",
                 dictionary_path.display()
             ),
             tray: tray::TrayIcon::new(main_window),
@@ -466,6 +470,12 @@ pub fn run() {
         };
         let requested_zoom_steps = apply_startup_settings(&mut runtime, &settings);
         RUNTIME.with(|state| *state.borrow_mut() = Some(runtime));
+        RUNTIME.with(|state| {
+            if let Some(runtime) = state.borrow_mut().as_mut() {
+                let requested_opacity = runtime.candidate_opacity_percent;
+                apply_candidate_opacity(runtime, requested_opacity, candidate::set_opacity);
+            }
+        });
         let zoom_applied = RUNTIME.with(|state| {
             let mut state = state.borrow_mut();
             state
@@ -539,6 +549,7 @@ pub(super) fn refresh_window() {
         let visible_warning = merge_visible_warnings(
             runtime.tray_status.as_deref(),
             runtime.settings_warning.as_deref(),
+            runtime.candidate_opacity_warning.as_deref(),
         );
         let status = format_window_status(
             &runtime.status,
@@ -592,13 +603,54 @@ fn format_window_status(
 fn merge_visible_warnings(
     tray_warning: Option<&str>,
     settings_warning: Option<&str>,
+    candidate_opacity_warning: Option<&str>,
 ) -> Option<String> {
-    match (tray_warning, settings_warning) {
-        (Some(tray), Some(settings)) => Some(format!("{tray}；{settings}")),
-        (Some(tray), None) => Some(tray.to_owned()),
-        (None, Some(settings)) => Some(settings.to_owned()),
-        (None, None) => None,
+    let warnings = [tray_warning, settings_warning, candidate_opacity_warning];
+    let combined = warnings
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("；");
+    (!combined.is_empty()).then_some(combined)
+}
+
+fn apply_candidate_opacity(
+    runtime: &mut Runtime,
+    percent: i32,
+    apply: impl FnOnce(HWND, i32) -> Result<(), String>,
+) -> bool {
+    if runtime.candidate_applied_opacity_percent == Some(percent) {
+        return true;
     }
+
+    match apply(runtime.candidate_window, percent) {
+        Ok(()) => {
+            runtime.candidate_opacity_percent = percent;
+            runtime.candidate_applied_opacity_percent = Some(percent);
+            runtime.candidate_opacity_warning = None;
+            true
+        }
+        Err(error) => {
+            runtime.candidate_applied_opacity_percent = None;
+            runtime.candidate_opacity_warning = Some(format!(
+                "候選視窗不透明度套用失敗：{error}；目前候選窗透明度可能無法確認。"
+            ));
+            false
+        }
+    }
+}
+
+fn select_candidate_opacity(
+    runtime: &mut Runtime,
+    percent: i32,
+    apply: impl FnOnce(HWND, i32) -> Result<(), String>,
+) -> bool {
+    if !apply_candidate_opacity(runtime, percent, apply) {
+        return false;
+    }
+    runtime.status = format!("候選視窗不透明度已設為 {percent}%。");
+    persist_preferences(runtime);
+    true
 }
 
 fn apply_startup_settings(runtime: &mut Runtime, settings: &Settings) -> i32 {
@@ -975,6 +1027,7 @@ fn tray_menu_state() -> Option<tray::MenuState> {
             display_options: runtime.display_options,
             character_width: runtime.character_width,
             allow_width_switch: runtime.allow_width_switch,
+            candidate_opacity_percent: runtime.candidate_opacity_percent,
         })
     })
 }
@@ -997,9 +1050,19 @@ fn dispatch_tray_command(command: TrayCommand, window: HWND) {
         TrayCommand::TogglePronunciation => toggle_pronunciation(),
         TrayCommand::ToggleCharacterWidth => toggle_character_width(),
         TrayCommand::ToggleWidthShortcut => toggle_width_shortcut(),
+        TrayCommand::SetCandidateOpacity(percent) => set_candidate_opacity(percent),
         TrayCommand::OpenCustomDictionary => open_custom_dictionary_editor(),
         TrayCommand::Exit => request_exit(window),
     }
+}
+
+fn set_candidate_opacity(percent: i32) {
+    RUNTIME.with(|state| {
+        if let Some(runtime) = state.borrow_mut().as_mut() {
+            select_candidate_opacity(runtime, percent, candidate::set_opacity);
+        }
+    });
+    refresh_window();
 }
 
 fn request_exit(window: HWND) {

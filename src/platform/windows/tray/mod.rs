@@ -8,9 +8,10 @@ use windows_sys::Win32::{
             NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
-            AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDI_APPLICATION, LoadIconW,
-            MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, SetForegroundWindow,
-            TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_CONTEXTMENU, WM_NULL, WM_RBUTTONUP,
+            AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, IDI_APPLICATION,
+            LoadIconW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW,
+            SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_CONTEXTMENU,
+            WM_NULL, WM_RBUTTONUP,
         },
     },
 };
@@ -36,6 +37,8 @@ const ID_TOGGLE_SHORT_CODE: u32 = 4012;
 const ID_TOGGLE_PRONUNCIATION: u32 = 4013;
 const ID_TOGGLE_CHARACTER_WIDTH: u32 = 4014;
 const ID_TOGGLE_WIDTH_SHORTCUT: u32 = 4015;
+const ID_SET_CANDIDATE_OPACITY_BASE: u32 = 4100;
+const ID_SET_CANDIDATE_OPACITY_LAST: u32 = 4110;
 const TASKBAR_CREATED: &[u16] = &[
     84, 97, 115, 107, 98, 97, 114, 67, 114, 101, 97, 116, 101, 100, 0,
 ];
@@ -55,6 +58,7 @@ pub(super) enum TrayCommand {
     TogglePronunciation,
     ToggleCharacterWidth,
     ToggleWidthShortcut,
+    SetCandidateOpacity(i32),
     OpenCustomDictionary,
     Exit,
 }
@@ -70,6 +74,7 @@ pub(super) struct MenuState {
     pub(super) display_options: super::candidate::DisplayOptions,
     pub(super) character_width: CharacterWidth,
     pub(super) allow_width_switch: bool,
+    pub(super) candidate_opacity_percent: i32,
 }
 
 pub(super) struct TrayIcon {
@@ -84,6 +89,12 @@ struct MenuEntry {
     separator: bool,
     checked: bool,
     enabled: bool,
+    submenu: Option<SubmenuKind>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SubmenuKind {
+    CandidateOpacity,
 }
 
 impl MenuEntry {
@@ -94,6 +105,7 @@ impl MenuEntry {
             separator: false,
             checked,
             enabled: true,
+            submenu: None,
         }
     }
 
@@ -104,6 +116,7 @@ impl MenuEntry {
             separator: false,
             checked,
             enabled: false,
+            submenu: None,
         }
     }
 
@@ -114,6 +127,43 @@ impl MenuEntry {
             separator: true,
             checked: false,
             enabled: true,
+            submenu: None,
+        }
+    }
+
+    fn submenu(label: &'static str, submenu: SubmenuKind) -> Self {
+        Self {
+            label,
+            id: 0,
+            separator: false,
+            checked: false,
+            enabled: true,
+            submenu: Some(submenu),
+        }
+    }
+}
+
+struct OwnedMenu(HMENU);
+
+impl OwnedMenu {
+    fn popup() -> Option<Self> {
+        let menu = unsafe { CreatePopupMenu() };
+        (menu != 0).then_some(Self(menu))
+    }
+
+    fn handle(&self) -> HMENU {
+        self.0
+    }
+
+    fn release(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for OwnedMenu {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { DestroyMenu(self.0) };
         }
     }
 }
@@ -231,41 +281,17 @@ pub(super) fn is_context_menu_notification(lparam: isize) -> bool {
 }
 
 pub(super) fn show_context_menu(window: HWND, state: MenuState) -> Option<TrayCommand> {
-    let menu = unsafe { CreatePopupMenu() };
-    if menu == 0 {
-        return None;
-    }
-
-    for entry in menu_entries(state) {
-        let added = if entry.separator {
-            unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, null()) }
-        } else {
-            let label: Vec<u16> = entry
-                .label
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let flags = MF_STRING
-                | if entry.checked { MF_CHECKED } else { 0 }
-                | if entry.enabled { 0 } else { MF_GRAYED };
-            unsafe { AppendMenuW(menu, flags, entry.id as usize, label.as_ptr()) }
-        };
-        if added == 0 {
-            unsafe { DestroyMenu(menu) };
-            return None;
-        }
-    }
+    let menu = build_context_menu(state)?;
 
     let mut cursor = POINT { x: 0, y: 0 };
     if unsafe { GetCursorPos(&mut cursor) } == 0 {
-        unsafe { DestroyMenu(menu) };
         return None;
     }
 
     unsafe { SetForegroundWindow(window) };
     let selected = unsafe {
         TrackPopupMenu(
-            menu,
+            menu.handle(),
             TPM_RETURNCMD | TPM_RIGHTBUTTON,
             cursor.x,
             cursor.y,
@@ -274,14 +300,80 @@ pub(super) fn show_context_menu(window: HWND, state: MenuState) -> Option<TrayCo
             null(),
         )
     };
-    unsafe {
-        DestroyMenu(menu);
-        PostMessageW(window, WM_NULL, 0, 0);
-    }
+    unsafe { PostMessageW(window, WM_NULL, 0, 0) };
     command_from_menu_id(selected as u32)
 }
 
-fn menu_entries(state: MenuState) -> [MenuEntry; 17] {
+fn build_context_menu(state: MenuState) -> Option<OwnedMenu> {
+    let menu = OwnedMenu::popup()?;
+    for entry in menu_entries(state) {
+        let added = match entry.submenu {
+            Some(SubmenuKind::CandidateOpacity) => append_candidate_opacity_submenu(
+                menu.handle(),
+                entry.label,
+                state.candidate_opacity_percent,
+            ),
+            None => append_menu_entry(menu.handle(), entry),
+        };
+        if !added {
+            return None;
+        }
+    }
+    Some(menu)
+}
+
+fn append_candidate_opacity_submenu(parent: HMENU, label: &'static str, percent: i32) -> bool {
+    let Some(submenu) = build_candidate_opacity_menu(percent) else {
+        return false;
+    };
+    attach_submenu(parent, label, submenu)
+}
+
+fn build_candidate_opacity_menu(percent: i32) -> Option<OwnedMenu> {
+    let menu = OwnedMenu::popup()?;
+    for entry in opacity_menu_entries(percent) {
+        if !append_menu_entry(menu.handle(), entry) {
+            return None;
+        }
+    }
+    Some(menu)
+}
+
+fn attach_submenu(parent: HMENU, label: &'static str, submenu: OwnedMenu) -> bool {
+    let label: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+    if unsafe {
+        AppendMenuW(
+            parent,
+            MF_STRING | MF_POPUP,
+            submenu.handle() as usize,
+            label.as_ptr(),
+        )
+    } == 0
+    {
+        return false;
+    }
+    submenu.release();
+    true
+}
+
+fn append_menu_entry(menu: HMENU, entry: MenuEntry) -> bool {
+    let added = if entry.separator {
+        unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, null()) }
+    } else {
+        let label: Vec<u16> = entry
+            .label
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let flags = MF_STRING
+            | if entry.checked { MF_CHECKED } else { 0 }
+            | if entry.enabled { 0 } else { MF_GRAYED };
+        unsafe { AppendMenuW(menu, flags, entry.id as usize, label.as_ptr()) }
+    };
+    added != 0
+}
+
+fn menu_entries(state: MenuState) -> [MenuEntry; 18] {
     let toggle_label = if state.enabled {
         "停用 LiuFlow"
     } else {
@@ -319,6 +411,7 @@ fn menu_entries(state: MenuState) -> [MenuEntry; 17] {
             ID_TOGGLE_WIDTH_SHORTCUT,
             state.allow_width_switch,
         ),
+        MenuEntry::submenu("候選窗不透明度", SubmenuKind::CandidateOpacity),
         MenuEntry::item(
             "啟動時使用中文模式",
             ID_TOGGLE_STARTUP_MODE,
@@ -338,6 +431,30 @@ fn menu_entries(state: MenuState) -> [MenuEntry; 17] {
         MenuEntry::separator(),
         MenuEntry::item("退出", ID_EXIT, false),
     ]
+}
+
+fn opacity_menu_entries(percent: i32) -> [MenuEntry; 11] {
+    const LABELS: [&str; 11] = [
+        "0%（完全透明）",
+        "10%",
+        "20%",
+        "30%",
+        "40%",
+        "50%",
+        "60%",
+        "70%",
+        "80%",
+        "90%",
+        "100%（完全不透明）",
+    ];
+    std::array::from_fn(|index| {
+        let value = index as i32 * 10;
+        MenuEntry::item(
+            LABELS[index],
+            ID_SET_CANDIDATE_OPACITY_BASE + index as u32,
+            value == percent,
+        )
+    })
 }
 
 fn output_script_menu_entries(output_script: OutputScript) -> [MenuEntry; 2] {
@@ -377,6 +494,9 @@ pub(super) fn command_from_menu_id(id: u32) -> Option<TrayCommand> {
         ID_TOGGLE_PRONUNCIATION => Some(TrayCommand::TogglePronunciation),
         ID_TOGGLE_CHARACTER_WIDTH => Some(TrayCommand::ToggleCharacterWidth),
         ID_TOGGLE_WIDTH_SHORTCUT => Some(TrayCommand::ToggleWidthShortcut),
+        ID_SET_CANDIDATE_OPACITY_BASE..=ID_SET_CANDIDATE_OPACITY_LAST => Some(
+            TrayCommand::SetCandidateOpacity(((id - ID_SET_CANDIDATE_OPACITY_BASE) * 10) as i32),
+        ),
         ID_OPEN_CUSTOM_DICTIONARY => Some(TrayCommand::OpenCustomDictionary),
         ID_EXIT => Some(TrayCommand::Exit),
         _ => None,
