@@ -61,6 +61,30 @@ fn scintilla_requires_a_successful_read_only_query_to_be_editable() {
 }
 
 #[test]
+fn focus_process_route_preserves_same_process_and_only_probes_hosted_child_processes() {
+    assert_eq!(
+        classify_focus_process_route(10, 10, false),
+        FocusProcessRoute::SameProcess
+    );
+    assert_eq!(
+        classify_focus_process_route(10, 20, true),
+        FocusProcessRoute::UseUia
+    );
+    assert_eq!(
+        classify_focus_process_route(10, 20, false),
+        FocusProcessRoute::Unavailable
+    );
+    assert_eq!(
+        classify_focus_process_route(0, 20, true),
+        FocusProcessRoute::Unavailable
+    );
+    assert_eq!(
+        classify_focus_process_route(10, 0, true),
+        FocusProcessRoute::Unavailable
+    );
+}
+
+#[test]
 fn browser_focus_identity_uses_uia_token_instead_of_shared_hwnd() {
     let first = FocusTarget {
         foreground: 1,

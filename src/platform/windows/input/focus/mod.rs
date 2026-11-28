@@ -8,7 +8,7 @@ use windows_sys::Win32::{
     System::Threading::GetCurrentProcessId,
     UI::WindowsAndMessaging::{
         GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
-        GetWindowLongW, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+        GetWindowLongW, GetWindowThreadProcessId, IsChild, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
     },
 };
 
@@ -184,6 +184,29 @@ enum Win32EditRoute {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FocusProcessRoute {
+    SameProcess,
+    UseUia,
+    Unavailable,
+}
+
+fn classify_focus_process_route(
+    foreground_process_id: u32,
+    focused_process_id: u32,
+    focused_is_child: bool,
+) -> FocusProcessRoute {
+    if foreground_process_id == 0 || focused_process_id == 0 {
+        FocusProcessRoute::Unavailable
+    } else if foreground_process_id == focused_process_id {
+        FocusProcessRoute::SameProcess
+    } else if focused_is_child {
+        FocusProcessRoute::UseUia
+    } else {
+        FocusProcessRoute::Unavailable
+    }
+}
+
 fn classify_win32_edit_route(class_name: Option<&str>, style: Option<u32>) -> Win32EditRoute {
     let Some(class_name) = class_name else {
         return Win32EditRoute::Unavailable;
@@ -251,24 +274,32 @@ pub(in crate::platform::windows) fn current_focus_observation() -> FocusObservat
 
         let mut focused_process_id = 0u32;
         GetWindowThreadProcessId(information.hwndFocus, &mut focused_process_id);
-        if focused_process_id != process_id || focused_process_id == 0 {
-            return FocusObservation::Unavailable { foreground };
-        }
-
-        let mut class_name = [0u16; 64];
-        let count = GetClassNameW(
-            information.hwndFocus,
-            class_name.as_mut_ptr(),
-            class_name.len() as i32,
-        );
-        if count <= 0 {
-            return FocusObservation::Unavailable { foreground };
-        }
-        let class_name = String::from_utf16_lossy(&class_name[..count as usize]);
-        let route = classify_win32_edit_route(
-            Some(&class_name),
-            Some(GetWindowLongW(information.hwndFocus, GWL_STYLE) as u32),
-        );
+        let focused_is_child = focused_process_id != 0
+            && focused_process_id != process_id
+            && IsChild(foreground, information.hwndFocus) != 0;
+        let route =
+            match classify_focus_process_route(process_id, focused_process_id, focused_is_child) {
+                FocusProcessRoute::SameProcess => {
+                    let mut class_name = [0u16; 64];
+                    let count = GetClassNameW(
+                        information.hwndFocus,
+                        class_name.as_mut_ptr(),
+                        class_name.len() as i32,
+                    );
+                    if count <= 0 {
+                        return FocusObservation::Unavailable { foreground };
+                    }
+                    let class_name = String::from_utf16_lossy(&class_name[..count as usize]);
+                    classify_win32_edit_route(
+                        Some(&class_name),
+                        Some(GetWindowLongW(information.hwndFocus, GWL_STYLE) as u32),
+                    )
+                }
+                FocusProcessRoute::UseUia => Win32EditRoute::UseUia,
+                FocusProcessRoute::Unavailable => {
+                    return FocusObservation::Unavailable { foreground };
+                }
+            };
 
         match route {
             Win32EditRoute::Editable => FocusObservation::Editable(FocusTarget::win32(
