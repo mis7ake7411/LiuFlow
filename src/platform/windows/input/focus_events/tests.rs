@@ -19,8 +19,8 @@ fn focus_event_hook_installs_exact_ranges_and_uninstalls_handles() {
     let mut next_hook = 10;
     let hook = install_with(
         77,
-        |event_min, event_max| {
-            event_ranges.push((event_min, event_max));
+        |event_min, event_max, flags| {
+            event_ranges.push((event_min, event_max, flags));
             next_hook += 1;
             Ok(next_hook)
         },
@@ -31,8 +31,16 @@ fn focus_event_hook_installs_exact_ranges_and_uninstalls_handles() {
     assert_eq!(
         event_ranges,
         [
-            (EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS),
-            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (
+                EVENT_OBJECT_FOCUS,
+                EVENT_OBJECT_FOCUS,
+                WINEVENT_OUTOFCONTEXT,
+            ),
+            (
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                WINEVENT_OUTOFCONTEXT,
+            ),
         ]
     );
     let mut removed = Vec::new();
@@ -62,7 +70,7 @@ fn foreground_hook_failure_uninstalls_focus_hook_and_clears_main_window() {
     let mut next_hook = 20;
     let result = install_with(
         88,
-        |event_min, _event_max| {
+        |event_min, _event_max, _flags| {
             if event_min == EVENT_SYSTEM_FOREGROUND {
                 return Err(123);
             }

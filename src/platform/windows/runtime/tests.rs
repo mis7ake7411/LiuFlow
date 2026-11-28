@@ -1717,6 +1717,7 @@ fn unavailable_passthrough_survives_allowed_key_until_newer_focus_event() {
         1,
         11,
         super::super::input::exclusions::ExclusionDecision::Allowed,
+        None,
     ));
     assert!(!runtime.focus_passthrough.must_pass_through(
         super::super::input::focus::FocusObservation::Editable(target)
@@ -1728,6 +1729,18 @@ fn stale_focus_event_cannot_cancel_current_composition() {
     let mut runtime = test_runtime();
     runtime.engine.set_enabled(true);
     assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    let target = FocusTarget::win32(1, 3, 4);
+    runtime.target = Some(target);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target,
+                text: "current field text".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
 
     assert!(!handle_focus_changed(
         &mut runtime,
@@ -1737,8 +1750,17 @@ fn stale_focus_event_cannot_cancel_current_composition() {
         super::super::input::exclusions::ExclusionDecision::Excluded(
             liuflow::core::exclusions::ExclusionReason::Process
         ),
+        Some(target),
     ));
     assert_eq!(runtime.engine.code(), Some("a"));
+    assert_eq!(runtime.target, Some(target));
+    assert_eq!(
+        runtime.pending_commits.pop_front(),
+        Some(PendingCommit {
+            target,
+            text: "current field text".to_owned(),
+        })
+    );
 }
 
 #[test]
@@ -1773,6 +1795,7 @@ fn allowed_focus_change_cancels_composition_and_queued_commit() {
         4,
         200,
         super::super::input::exclusions::ExclusionDecision::Allowed,
+        Some(FocusTarget::win32(4, 5, 6)),
     );
 
     assert!(changed);
@@ -1783,7 +1806,7 @@ fn allowed_focus_change_cancels_composition_and_queued_commit() {
     assert_eq!(runtime.engine.mode(), mode);
     assert_eq!(runtime.engine.output_script(), output_script);
     assert_eq!(runtime.engine.mixed_input(), mixed_input);
-    assert_eq!(runtime.status, "焦點已切換；舊視窗組字與待送內容已取消。");
+    assert_eq!(runtime.status, "焦點已切換；舊欄位組字與待送內容已取消。");
 }
 
 #[test]
@@ -1813,6 +1836,7 @@ fn allowed_focus_notification_for_same_foreground_preserves_composition_and_comm
         4,
         201,
         super::super::input::exclusions::ExclusionDecision::Allowed,
+        Some(target),
     );
 
     assert!(!changed);
@@ -1826,6 +1850,260 @@ fn allowed_focus_notification_for_same_foreground_preserves_composition_and_comm
         })
     );
     assert!(runtime.status.is_empty());
+}
+
+#[test]
+fn same_foreground_different_win32_focus_cancels_old_composition_and_commit() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+
+    let old_target = FocusTarget::win32(4, 2, 3);
+    let current_target = FocusTarget::win32(4, 7, 3);
+    runtime.target = Some(old_target);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target: old_target,
+                text: "old field text".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+
+    let changed = handle_focus_changed(
+        &mut runtime,
+        4,
+        4,
+        204,
+        super::super::input::exclusions::ExclusionDecision::Allowed,
+        Some(current_target),
+    );
+
+    assert!(changed);
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.target, None);
+    assert_eq!(runtime.pending_commits.pop_front(), None);
+}
+
+#[test]
+fn same_foreground_different_uia_token_cancels_old_composition_and_commit() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+
+    let old_target = FocusTarget::uia(4, 2, 3, browser_focus::test_element_token(10));
+    let current_target = FocusTarget::uia(4, 2, 3, browser_focus::test_element_token(11));
+    runtime.target = Some(old_target);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target: old_target,
+                text: "old browser field text".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+
+    let changed = handle_focus_changed(
+        &mut runtime,
+        4,
+        4,
+        205,
+        super::super::input::exclusions::ExclusionDecision::Allowed,
+        Some(current_target),
+    );
+
+    assert!(changed);
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.target, None);
+    assert_eq!(runtime.pending_commits.pop_front(), None);
+}
+
+#[test]
+fn unavailable_editable_target_cancels_all_ordinary_input() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+
+    let old_target = FocusTarget::win32(4, 2, 3);
+    let other_target = FocusTarget::win32(5, 8, 9);
+    runtime.target = Some(old_target);
+    for target in [old_target, other_target] {
+        runtime
+            .pending_commits
+            .enqueue(
+                PendingCommit {
+                    target,
+                    text: "queued field text".to_owned(),
+                },
+                || Ok(()),
+            )
+            .expect("test commit should be queued");
+    }
+
+    let changed = handle_focus_changed(
+        &mut runtime,
+        4,
+        4,
+        206,
+        super::super::input::exclusions::ExclusionDecision::Allowed,
+        None,
+    );
+
+    assert!(changed);
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.target, None);
+    assert_eq!(runtime.pending_commits.pop_front(), None);
+}
+
+#[test]
+fn editable_target_from_another_foreground_is_treated_as_unavailable() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+
+    let old_target = FocusTarget::win32(4, 2, 3);
+    runtime.target = Some(old_target);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target: old_target,
+                text: "old field text".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+
+    let changed = handle_focus_changed(
+        &mut runtime,
+        4,
+        4,
+        207,
+        super::super::input::exclusions::ExclusionDecision::Allowed,
+        Some(FocusTarget::win32(5, 9, 3)),
+    );
+
+    assert!(changed);
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.target, None);
+    assert_eq!(runtime.pending_commits.pop_front(), None);
+}
+
+#[test]
+fn untracked_composition_is_canceled_even_when_a_current_target_is_available() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+
+    let current_target = FocusTarget::win32(4, 7, 3);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target: current_target,
+                text: "current field text".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+
+    assert!(handle_focus_changed(
+        &mut runtime,
+        4,
+        4,
+        208,
+        super::super::input::exclusions::ExclusionDecision::Allowed,
+        Some(current_target),
+    ));
+
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.target, None);
+    assert_eq!(
+        runtime.pending_commits.pop_front(),
+        Some(PendingCommit {
+            target: current_target,
+            text: "current field text".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn same_uia_token_preserves_composition_and_fifo_for_matching_commits() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    runtime.engine.set_output_script(OutputScript::Simplified);
+    runtime.engine.set_mixed_input(true);
+    let mode = runtime.engine.mode();
+    let output_script = runtime.engine.output_script();
+    let mixed_input = runtime.engine.mixed_input();
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+
+    let token = browser_focus::test_element_token(14);
+    let original_target = FocusTarget::uia(4, 2, 3, token);
+    let current_target = FocusTarget::uia(4, 9, 3, token);
+    let other_target = FocusTarget::uia(4, 9, 3, browser_focus::test_element_token(15));
+    runtime.target = Some(original_target);
+    for commit in [
+        PendingCommit {
+            target: original_target,
+            text: "first current field text".to_owned(),
+        },
+        PendingCommit {
+            target: other_target,
+            text: "different UIA element text".to_owned(),
+        },
+        PendingCommit {
+            target: current_target,
+            text: "second current field text".to_owned(),
+        },
+    ] {
+        runtime
+            .pending_commits
+            .enqueue(commit, || Ok(()))
+            .expect("test commit should be queued");
+    }
+
+    assert!(handle_focus_changed(
+        &mut runtime,
+        4,
+        4,
+        209,
+        super::super::input::exclusions::ExclusionDecision::Allowed,
+        Some(current_target),
+    ));
+    assert!(!handle_focus_changed(
+        &mut runtime,
+        4,
+        4,
+        210,
+        super::super::input::exclusions::ExclusionDecision::Allowed,
+        Some(current_target),
+    ));
+
+    assert_eq!(runtime.engine.code(), Some("a"));
+    assert_eq!(runtime.target, Some(current_target));
+    assert_eq!(runtime.engine.mode(), mode);
+    assert_eq!(runtime.engine.output_script(), output_script);
+    assert_eq!(runtime.engine.mixed_input(), mixed_input);
+    assert_eq!(
+        runtime.pending_commits.pop_front(),
+        Some(PendingCommit {
+            target: original_target,
+            text: "first current field text".to_owned(),
+        })
+    );
+    assert_eq!(
+        runtime.pending_commits.pop_front(),
+        Some(PendingCommit {
+            target: current_target,
+            text: "second current field text".to_owned(),
+        })
+    );
+    assert_eq!(runtime.pending_commits.pop_front(), None);
 }
 
 #[test]
@@ -1855,6 +2133,7 @@ fn stale_allowed_focus_notification_preserves_current_composition_and_commit() {
         5,
         202,
         super::super::input::exclusions::ExclusionDecision::Allowed,
+        Some(target),
     );
 
     assert!(!changed);
@@ -1904,6 +2183,7 @@ fn allowed_focus_change_prunes_stale_commits_without_composition() {
         4,
         203,
         super::super::input::exclusions::ExclusionDecision::Allowed,
+        Some(current_target),
     );
 
     assert!(changed);
@@ -1921,7 +2201,7 @@ fn allowed_focus_change_prunes_stale_commits_without_composition() {
     assert_eq!(runtime.engine.mode(), mode);
     assert_eq!(runtime.engine.output_script(), output_script);
     assert_eq!(runtime.engine.mixed_input(), mixed_input);
-    assert_eq!(runtime.status, "焦點已切換；舊視窗組字與待送內容已取消。");
+    assert_eq!(runtime.status, "焦點已切換；舊欄位組字與待送內容已取消。");
 }
 
 #[test]
@@ -1963,6 +2243,7 @@ fn current_foreground_excluded_focus_event_cancels_composition_immediately() {
         super::super::input::exclusions::ExclusionDecision::Excluded(
             liuflow::core::exclusions::ExclusionReason::WindowTitle
         ),
+        None,
     ));
 
     assert!(runtime.engine.enabled());

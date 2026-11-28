@@ -6,7 +6,7 @@ use windows_sys::Win32::{
         Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
         WindowsAndMessaging::{
             EVENT_OBJECT_FOCUS, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, IsChild,
-            PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+            PostMessageW, WINEVENT_OUTOFCONTEXT,
         },
     },
 };
@@ -24,7 +24,7 @@ pub(in crate::platform::windows) struct FocusEventHook {
 pub(in crate::platform::windows) fn install(main_window: HWND) -> Result<FocusEventHook, u32> {
     install_with(
         main_window,
-        |event_min, event_max| {
+        |event_min, event_max, flags| {
             let hook = unsafe {
                 SetWinEventHook(
                     event_min,
@@ -33,7 +33,7 @@ pub(in crate::platform::windows) fn install(main_window: HWND) -> Result<FocusEv
                     Some(focus_event_callback),
                     0,
                     0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    flags,
                 )
             };
             if hook == 0 {
@@ -48,25 +48,27 @@ pub(in crate::platform::windows) fn install(main_window: HWND) -> Result<FocusEv
 
 fn install_with(
     main_window: HWND,
-    mut install_hook: impl FnMut(u32, u32) -> Result<HWINEVENTHOOK, u32>,
+    mut install_hook: impl FnMut(u32, u32, u32) -> Result<HWINEVENTHOOK, u32>,
     mut unhook: impl FnMut(HWINEVENTHOOK) -> bool,
 ) -> Result<FocusEventHook, u32> {
     MAIN_WINDOW.store(main_window, Ordering::Release);
-    let object_focus = match install_hook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS) {
+    let flags = WINEVENT_OUTOFCONTEXT;
+    let object_focus = match install_hook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, flags) {
         Ok(hook) => hook,
         Err(error) => {
             MAIN_WINDOW.store(0, Ordering::Release);
             return Err(error);
         }
     };
-    let system_foreground = match install_hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND) {
-        Ok(hook) => hook,
-        Err(error) => {
-            let _ = unhook(object_focus);
-            MAIN_WINDOW.store(0, Ordering::Release);
-            return Err(error);
-        }
-    };
+    let system_foreground =
+        match install_hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, flags) {
+            Ok(hook) => hook,
+            Err(error) => {
+                let _ = unhook(object_focus);
+                MAIN_WINDOW.store(0, Ordering::Release);
+                return Err(error);
+            }
+        };
     Ok(FocusEventHook {
         object_focus,
         system_foreground,
