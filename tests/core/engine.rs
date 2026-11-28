@@ -67,6 +67,90 @@ fn period_is_part_of_the_code_and_space_commits_its_first_candidate() {
 }
 
 #[test]
+fn chinese_mode_accepts_the_supported_raw_ascii_punctuation() {
+    let mut engine = engine();
+
+    for character in ",.;'".chars() {
+        assert_eq!(engine.process(Key::Character(character)), Action::Updated);
+    }
+    assert_eq!(engine.code(), Some(",.;'"));
+    assert_eq!(
+        engine.process(Key::Enter),
+        Action::Commit(",.;'".to_owned())
+    );
+}
+
+#[test]
+fn mixed_raw_text_keeps_punctuation_case_and_can_be_edited_before_one_commit() {
+    let mut engine = engine();
+    engine.set_mixed_input(true);
+
+    for character in "Cache,.;don'X".chars() {
+        assert_eq!(engine.process(Key::Character(character)), Action::Updated);
+    }
+    assert_eq!(engine.process(Key::Backspace), Action::Updated);
+    assert_eq!(engine.process(Key::Character('t')), Action::Updated);
+    assert_eq!(engine.code(), Some("Cache,.;don't"));
+
+    assert_eq!(
+        engine.process(Key::Enter),
+        Action::Commit("Cache,.;don't".to_owned())
+    );
+    assert_eq!(engine.process(Key::Enter), Action::PassThrough);
+    assert_eq!(engine.code(), None);
+}
+
+#[test]
+fn reserved_prefixes_are_never_committed_by_enter_even_on_repeat() {
+    for prefix in [",,,version", "';phonetic", "'homophone"] {
+        let mut engine = engine();
+        for character in prefix.chars() {
+            assert_eq!(engine.process(Key::Character(character)), Action::Updated);
+        }
+        assert_eq!(engine.code(), Some(prefix));
+
+        assert_eq!(engine.process(Key::Enter), Action::Updated, "{prefix}");
+        assert_eq!(engine.code(), Some(prefix), "{prefix}");
+        assert_eq!(engine.process(Key::Enter), Action::Updated, "{prefix}");
+        assert_eq!(engine.code(), Some(prefix), "{prefix}");
+    }
+}
+
+#[test]
+fn reserved_prefixes_are_not_committed_when_toggling_from_chinese_mode() {
+    for prefix in [",,,version", "';phonetic", "'homophone"] {
+        let mut engine = engine();
+        for character in prefix.chars() {
+            assert_eq!(engine.process(Key::Character(character)), Action::Updated);
+        }
+
+        assert_eq!(engine.toggle_mode(), None, "{prefix}");
+        assert_eq!(engine.mode(), Mode::English);
+        assert_eq!(engine.code(), None);
+        assert_eq!(engine.toggle_mode(), None, "{prefix}");
+        assert_eq!(engine.mode(), Mode::Chinese);
+    }
+}
+
+#[test]
+fn reserved_prefixes_grow_past_five_bytes_but_stop_at_32_in_both_input_modes() {
+    for mixed_input in [false, true] {
+        let mut engine = engine();
+        engine.set_mixed_input(mixed_input);
+        let input = format!(",,,{}", "v".repeat(40));
+
+        for character in input.chars() {
+            assert_eq!(engine.process(Key::Character(character)), Action::Updated);
+        }
+
+        assert_eq!(engine.code(), Some(&input[..32]));
+        assert_eq!(engine.code().unwrap().len(), 32);
+        assert_eq!(engine.process(Key::Enter), Action::Updated);
+        assert_eq!(engine.code(), Some(&input[..32]));
+    }
+}
+
+#[test]
 fn enter_commits_the_full_original_case_code_beyond_the_lookup_limit() {
     let mut engine = engine();
     engine.set_mixed_input(true);
@@ -240,7 +324,7 @@ fn non_composition_key_clears_code_and_passes_through() {
     let mut engine = engine();
     engine.process(Key::Character('a'));
     assert_eq!(
-        engine.process(Key::Character(',')),
+        engine.process(Key::Character('!')),
         Action::CancelledPassThrough
     );
     assert_eq!(engine.code(), None);

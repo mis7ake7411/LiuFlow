@@ -1,6 +1,7 @@
 use super::dictionary::Dictionary;
 
 const CANDIDATES_PER_PAGE: usize = 6;
+const RESERVED_PREFIX_MAX_BYTES: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Key {
@@ -73,7 +74,10 @@ impl Engine {
     /// Switches input mode and returns any Chinese raw code that was composing.
     pub fn toggle_mode(&mut self) -> Option<String> {
         let previous_code = if self.mode == Mode::Chinese {
-            self.code.clone()
+            self.code
+                .as_deref()
+                .filter(|code| !is_reserved_prefix(code))
+                .map(str::to_owned)
         } else {
             None
         };
@@ -97,6 +101,7 @@ impl Engine {
     pub fn candidates(&self) -> Option<&[String]> {
         self.code
             .as_deref()
+            .filter(|code| !is_reserved_prefix(code))
             .and_then(|code| self.dictionary.lookup(code))
     }
 
@@ -132,10 +137,18 @@ impl Engine {
         }
 
         match key {
-            Key::Character(character) if character.is_ascii_alphabetic() || character == '.' => {
+            Key::Character(character) if is_raw_code_character(character) => {
                 self.candidate_page = 0;
                 let code = self.code.get_or_insert_with(String::new);
-                if !self.mixed_input && code.len() >= 5 {
+                let reserved_prefix = is_reserved_prefix(code)
+                    || (code.is_empty() && character == '\'')
+                    || (code == ",," && character == ',');
+                let max_length = if reserved_prefix {
+                    RESERVED_PREFIX_MAX_BYTES
+                } else {
+                    5
+                };
+                if code.len() >= max_length && (!self.mixed_input || reserved_prefix) {
                     return Action::Updated;
                 }
                 code.push(character);
@@ -182,6 +195,9 @@ impl Engine {
         if self.code.is_none() {
             return Action::PassThrough;
         }
+        if self.code.as_deref().is_some_and(is_reserved_prefix) {
+            return Action::Updated;
+        }
         let candidate = self
             .visible_candidates()
             .and_then(|candidates| candidates.first())
@@ -191,6 +207,9 @@ impl Engine {
     }
 
     fn commit_visible_candidate(&mut self, index: usize) -> Action {
+        if self.code.as_deref().is_some_and(is_reserved_prefix) {
+            return Action::Updated;
+        }
         let Some(candidate) = self
             .visible_candidates()
             .and_then(|candidates| candidates.get(index))
@@ -217,6 +236,9 @@ impl Engine {
     }
 
     fn commit_raw_code(&mut self) -> Action {
+        if self.code.as_deref().is_some_and(is_reserved_prefix) {
+            return Action::Updated;
+        }
         self.code
             .take()
             .map(|code| {
@@ -230,4 +252,12 @@ impl Engine {
         self.code = None;
         self.candidate_page = 0;
     }
+}
+
+fn is_raw_code_character(character: char) -> bool {
+    character.is_ascii_alphabetic() || matches!(character, '.' | ',' | ';' | '\'')
+}
+
+fn is_reserved_prefix(code: &str) -> bool {
+    code.starts_with(",,,") || code.starts_with('\'')
 }

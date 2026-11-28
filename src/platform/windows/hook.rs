@@ -9,8 +9,8 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, GetKeyState, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LCONTROL,
-            VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_PERIOD, VK_RCONTROL, VK_RETURN, VK_RMENU,
-            VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
+            VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_1, VK_OEM_7, VK_OEM_COMMA, VK_OEM_PERIOD,
+            VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
         },
         WindowsAndMessaging::{
             CallNextHookEx, GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow,
@@ -389,12 +389,12 @@ fn map_key_with_modifiers(virtual_key: u32, modifiers: KeyModifiers) -> Key {
         };
     }
 
-    if virtual_key as u16 == VK_OEM_PERIOD {
-        return if modifiers.shift {
-            Key::Other
-        } else {
-            Key::Character('.')
-        };
+    match virtual_key as u16 {
+        VK_OEM_COMMA => return map_ascii_punctuation(',', modifiers),
+        VK_OEM_PERIOD => return map_ascii_punctuation('.', modifiers),
+        VK_OEM_1 => return map_ascii_punctuation(';', modifiers),
+        VK_OEM_7 => return map_ascii_punctuation('\'', modifiers),
+        _ => {}
     }
 
     if virtual_key as u16 == VK_SPACE {
@@ -411,6 +411,14 @@ fn map_key_with_modifiers(virtual_key: u32, modifiers: KeyModifiers) -> Key {
         VK_RETURN => Key::Enter,
         VK_ESCAPE if !modifiers.shift => Key::Escape,
         _ => Key::Other,
+    }
+}
+
+fn map_ascii_punctuation(character: char, modifiers: KeyModifiers) -> Key {
+    if modifiers.shift {
+        Key::Shortcut
+    } else {
+        Key::Character(character)
     }
 }
 
@@ -663,7 +671,7 @@ mod tests {
                     ..KeyModifiers::default()
                 }
             ),
-            Key::Other
+            Key::Shortcut
         );
         assert_eq!(
             map_key_with_modifiers(
@@ -685,6 +693,53 @@ mod tests {
             ),
             Key::Shortcut
         );
+    }
+
+    #[test]
+    fn maps_unmodified_ascii_raw_punctuation_keys() {
+        for (virtual_key, character) in [
+            (VK_OEM_COMMA, ','),
+            (VK_OEM_PERIOD, '.'),
+            (VK_OEM_1, ';'),
+            (VK_OEM_7, '\''),
+        ] {
+            assert_eq!(
+                map_key_with_modifiers(virtual_key as u32, KeyModifiers::default()),
+                Key::Character(character)
+            );
+        }
+    }
+
+    #[test]
+    fn modified_ascii_punctuation_passes_through_without_cancelling_composition() {
+        let punctuation = [VK_OEM_COMMA, VK_OEM_PERIOD, VK_OEM_1, VK_OEM_7];
+        let modifiers = [
+            KeyModifiers {
+                shift: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers {
+                control: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers {
+                alt: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers {
+                windows: true,
+                ..KeyModifiers::default()
+            },
+        ];
+
+        for virtual_key in punctuation {
+            for modifier in modifiers {
+                assert_eq!(
+                    map_key_with_modifiers(virtual_key as u32, modifier),
+                    Key::Shortcut
+                );
+            }
+        }
     }
 
     #[test]
