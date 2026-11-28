@@ -14,3 +14,5 @@ mod phonetic_tests;
 mod pinyin;
 #[path = "core/settings.rs"]
 mod settings;
+#[path = "core/width.rs"]
+mod width;
