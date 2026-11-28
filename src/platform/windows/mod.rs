@@ -1,3 +1,4 @@
+mod browser_focus;
 mod candidate;
 mod commit_queue;
 mod hook;

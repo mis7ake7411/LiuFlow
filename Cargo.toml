@@ -5,12 +5,17 @@ edition = "2024"
 
 [features]
 default = ["platform-windows"]
-platform-windows = ["dep:windows-sys"]
+platform-windows = ["dep:windows", "dep:windows-sys"]
 
 [dependencies]
 serde_json = "1.0"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "=0.52.0", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Accessibility",
+] }
 windows-sys = { version = "=0.52.0", optional = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
