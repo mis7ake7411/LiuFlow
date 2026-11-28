@@ -14,6 +14,12 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows_sys::Win32::Foundation::HWND;
 
+mod selection;
+
+pub(in crate::platform::windows) use selection::{
+    CapturedSelection, SelectionError, SelectionToken, capture_selection, validate_selection,
+};
+
 const MAX_CACHED_ELEMENTS: usize = 64;
 const MAX_ANCESTRY_DEPTH: usize = 64;
 const PROBE_REPLY_TIMEOUT: Duration = Duration::from_millis(25);
@@ -129,6 +135,13 @@ impl<E> TokenRegistry<E> {
         self.entries.push_back((token, element));
         Ok(token)
     }
+
+    fn cached_element(&self, token: ElementToken) -> Option<&E> {
+        self.entries
+            .iter()
+            .find(|(candidate, _)| *candidate == token)
+            .map(|(_, element)| element)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -167,6 +180,8 @@ enum Request {
         reply_sender: SyncSender<ProbeResult>,
     },
     WarmUp(SyncSender<()>),
+    CaptureSelection(selection::CaptureRequest),
+    ValidateSelection(selection::ValidationRequest),
 }
 
 static WORKER_SENDER: OnceLock<Option<SyncSender<Request>>> = OnceLock::new();
@@ -232,7 +247,14 @@ fn worker_main(receiver: Receiver<Request>) {
     };
 
     let mut tokens = TokenRegistry::new();
-    while let Ok(request) = receiver.recv() {
+    let mut selection_leases = selection::LeaseBook::new();
+    loop {
+        selection_leases.discard_if_inactive(std::time::Instant::now());
+        let request = match receiver.recv_timeout(selection::LEASE_CLEANUP_INTERVAL) {
+            Ok(request) => request,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         match request {
             Request::Probe {
                 foreground_window,
@@ -243,6 +265,17 @@ fn worker_main(receiver: Receiver<Request>) {
             }
             Request::WarmUp(reply_sender) => {
                 let _ = reply_sender.try_send(());
+            }
+            Request::CaptureSelection(request) => {
+                selection::handle_capture(&automation, &mut tokens, &mut selection_leases, request);
+            }
+            Request::ValidateSelection(request) => {
+                selection::handle_validation(
+                    &automation,
+                    &mut tokens,
+                    &mut selection_leases,
+                    request,
+                );
             }
         }
     }
