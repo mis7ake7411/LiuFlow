@@ -22,6 +22,13 @@ pub enum Mode {
     English,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Command {
+    About,
+    ShortWindow,
+    LongWindow,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Action {
     PassThrough,
@@ -29,6 +36,7 @@ pub enum Action {
     Cancelled,
     CancelledPassThrough,
     Commit(String),
+    Command(Command),
 }
 
 pub struct Engine {
@@ -156,6 +164,10 @@ impl Engine {
                     return Action::Updated;
                 }
                 code.push(character);
+                if let Some(command) = comma_command(code) {
+                    self.clear_composition();
+                    return Action::Command(command);
+                }
                 Action::Updated
             }
             Key::Digit(digit) => self.commit_visible_candidate(digit as usize),
@@ -264,4 +276,16 @@ fn is_raw_code_character(character: char) -> bool {
 
 fn is_reserved_prefix(code: &str) -> bool {
     code.starts_with(",,,") || code.starts_with('\'')
+}
+
+fn comma_command(code: &str) -> Option<Command> {
+    if code.eq_ignore_ascii_case(",,,s") {
+        Some(Command::ShortWindow)
+    } else if code.eq_ignore_ascii_case(",,,l") {
+        Some(Command::LongWindow)
+    } else if code.eq_ignore_ascii_case(",,,version") {
+        Some(Command::About)
+    } else {
+        None
+    }
 }

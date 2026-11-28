@@ -19,7 +19,7 @@ use windows_sys::Win32::{
 
 use liuflow::core::{
     dictionary::Dictionary,
-    engine::{Engine, Mode},
+    engine::{Command, Engine, Mode},
 };
 
 use super::{
@@ -37,6 +37,52 @@ const BN_CLICKED: usize = 0;
 pub(super) const WM_REFRESH: u32 = WM_APP + 1;
 pub(super) const WM_SUBMIT: u32 = WM_APP + 2;
 pub(super) const WM_TRAY_CALLBACK: u32 = WM_APP + 3;
+pub(super) const WM_RUN_COMMAND: u32 = WM_APP + 4;
+
+const COMMAND_ID_ABOUT: usize = 1;
+const COMMAND_ID_SHORT_WINDOW: usize = 2;
+const COMMAND_ID_LONG_WINDOW: usize = 3;
+
+pub(super) fn command_message_id(command: Command) -> WPARAM {
+    match command {
+        Command::About => COMMAND_ID_ABOUT,
+        Command::ShortWindow => COMMAND_ID_SHORT_WINDOW,
+        Command::LongWindow => COMMAND_ID_LONG_WINDOW,
+    }
+}
+
+fn command_from_message_id(message_id: WPARAM) -> Option<Command> {
+    match message_id {
+        COMMAND_ID_ABOUT => Some(Command::About),
+        COMMAND_ID_SHORT_WINDOW => Some(Command::ShortWindow),
+        COMMAND_ID_LONG_WINDOW => Some(Command::LongWindow),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CommandKeyRepeatState {
+    finishing_key: Option<usize>,
+}
+
+impl CommandKeyRepeatState {
+    pub(super) fn begin(&mut self, virtual_key: usize) {
+        self.finishing_key = Some(virtual_key);
+    }
+
+    pub(super) fn swallows_keydown(&self, virtual_key: usize) -> bool {
+        self.finishing_key == Some(virtual_key)
+    }
+
+    pub(super) fn release(&mut self, virtual_key: usize) -> bool {
+        if self.finishing_key == Some(virtual_key) {
+            self.finishing_key = None;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 const MAIN_CLASS: &[u16] = &[76, 105, 117, 70, 108, 111, 119, 77, 97, 105, 110, 0];
 const WINDOW_TITLE: &[u16] = &[
@@ -64,6 +110,8 @@ pub(super) struct Runtime {
     pub(super) pending_commits: PendingCommitQueue<FocusTarget>,
     pub(super) pending_commit_warning: Option<String>,
     pub(super) swallowed_keys: [bool; 256],
+    pub(super) command_key_repeat: CommandKeyRepeatState,
+    pub(super) candidate_width: i32,
     pub(super) modifier_keys_down: [bool; 256],
     pub(super) shift_taps: hook::ShiftTapTracker,
     pub(super) status: String,
@@ -237,6 +285,8 @@ pub fn run() {
             pending_commits: PendingCommitQueue::default(),
             pending_commit_warning: None,
             swallowed_keys: [false; 256],
+            command_key_repeat: CommandKeyRepeatState::default(),
+            candidate_width: candidate::DEFAULT_POPUP_WIDTH,
             modifier_keys_down: [false; 256],
             shift_taps: hook::ShiftTapTracker::default(),
             status: format!(
@@ -469,6 +519,19 @@ unsafe extern "system" fn window_proc(
             submit_pending();
             0
         }
+        WM_RUN_COMMAND => {
+            if let Some(command) = command_from_message_id(wparam) {
+                execute_command(command);
+            } else {
+                RUNTIME.with(|state| {
+                    if let Some(runtime) = state.borrow_mut().as_mut() {
+                        runtime.status = "無法辨識快速命令；沒有送出命令文字。".to_owned();
+                    }
+                });
+                refresh_window();
+            }
+            0
+        }
         WM_CLOSE => {
             unsafe { DestroyWindow(window) };
             0
@@ -485,6 +548,35 @@ unsafe extern "system" fn window_proc(
             0
         }
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+fn execute_command(command: Command) {
+    let mut show_about = false;
+    RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(runtime) = state.as_mut() else {
+            return;
+        };
+        runtime.target = None;
+        match command {
+            Command::About => {
+                runtime.status = "LiuFlow 0.1.0".to_owned();
+                show_about = true;
+            }
+            Command::ShortWindow | Command::LongWindow => {
+                if let Some(width) = candidate::candidate_width_for_command(command) {
+                    runtime.candidate_width = width;
+                    runtime.status = format!("候選視窗寬度已設為 {width} px。");
+                }
+            }
+        }
+    });
+    refresh_window();
+    if show_about {
+        unsafe {
+            show_message("LiuFlow 0.1.0\nWindows 中文輸入輔助工具。", "關於 LiuFlow");
+        }
     }
 }
 
@@ -685,6 +777,33 @@ fn is_button_click(wparam: WPARAM, lparam: LPARAM, button: HWND) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_command_message_ids_round_trip_without_accepting_unknown_ids() {
+        for (command, id) in [
+            (Command::About, 1),
+            (Command::ShortWindow, 2),
+            (Command::LongWindow, 3),
+        ] {
+            assert_eq!(command_message_id(command), id);
+            assert_eq!(command_from_message_id(id), Some(command));
+        }
+        assert_eq!(command_from_message_id(0), None);
+        assert_eq!(command_from_message_id(4), None);
+    }
+
+    #[test]
+    fn command_repeat_state_swallow_finishing_key_until_its_key_up() {
+        let mut state = CommandKeyRepeatState::default();
+        state.begin(0x4e);
+
+        assert!(state.swallows_keydown(0x4e));
+        assert!(!state.swallows_keydown(0x41));
+        assert!(!state.release(0x41));
+        assert!(state.swallows_keydown(0x4e));
+        assert!(state.release(0x4e));
+        assert!(!state.swallows_keydown(0x4e));
+    }
 
     #[test]
     fn dictionary_defaults_to_file_beside_executable() {

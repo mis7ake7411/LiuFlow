@@ -24,7 +24,7 @@ use windows_sys::Win32::{
 use liuflow::core::engine::{Action, Key};
 
 use super::{
-    runtime::{FocusTarget, RUNTIME, WM_REFRESH},
+    runtime::{FocusTarget, RUNTIME, WM_REFRESH, WM_RUN_COMMAND, command_message_id},
     send_text::INJECTION_TAG,
 };
 
@@ -104,7 +104,8 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             let Some(runtime) = binding.as_mut() else {
                 return false;
             };
-            let swallowed = runtime.swallowed_keys[vk];
+            let swallowed_command_key = runtime.command_key_repeat.release(vk);
+            let swallowed = runtime.swallowed_keys[vk] || swallowed_command_key;
             runtime.swallowed_keys[vk] = false;
             swallowed
         });
@@ -120,6 +121,10 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         let Some(runtime) = state.as_mut() else {
             return;
         };
+        if runtime.command_key_repeat.swallows_keydown(vk) {
+            result = 1;
+            return;
+        }
         if !runtime.engine.enabled() {
             return;
         }
@@ -187,6 +192,25 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     _ => {
                         runtime.status = "送字前焦點已變更，已取消且未重送。".to_owned();
                     }
+                }
+                result = 1;
+            }
+            Action::Command(command) => {
+                runtime.swallowed_keys[vk] = true;
+                runtime.command_key_repeat.begin(vk);
+                runtime.target = None;
+                let posted = unsafe {
+                    PostMessageW(
+                        runtime.main_window,
+                        WM_RUN_COMMAND,
+                        command_message_id(command),
+                        0,
+                    )
+                };
+                if posted == 0 {
+                    let error = unsafe { GetLastError() };
+                    runtime.status =
+                        format!("快速命令無法排入執行（Windows 錯誤碼 {error}）；命令文字未送出。");
                 }
                 result = 1;
             }

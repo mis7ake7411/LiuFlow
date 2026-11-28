@@ -1,6 +1,6 @@
 use liuflow::core::{
     dictionary::Dictionary,
-    engine::{Action, Engine, Key, Mode},
+    engine::{Action, Command, Engine, Key, Mode},
 };
 
 fn engine() -> Engine {
@@ -101,8 +101,84 @@ fn mixed_raw_text_keeps_punctuation_case_and_can_be_edited_before_one_commit() {
 }
 
 #[test]
+fn comma_commands_dispatch_on_the_final_character_and_clear_composition() {
+    for (input, expected_command) in [
+        (",,,VERSION", Command::About),
+        (",,,s", Command::ShortWindow),
+        (",,,S", Command::ShortWindow),
+        (",,,l", Command::LongWindow),
+        (",,,L", Command::LongWindow),
+    ] {
+        let mut engine = engine();
+        let characters = input.chars().collect::<Vec<_>>();
+
+        for (index, character) in characters.iter().enumerate() {
+            let action = engine.process(Key::Character(*character));
+            if index + 1 == characters.len() {
+                assert_eq!(action, Action::Command(expected_command), "{input}");
+            } else {
+                assert_eq!(action, Action::Updated, "{input}");
+            }
+        }
+
+        assert_eq!(engine.code(), None, "{input}");
+        assert_eq!(engine.candidate_page_info(), (0, 0), "{input}");
+    }
+}
+
+#[test]
+fn unknown_triple_comma_command_stays_reserved_until_escape() {
+    let mut engine = engine();
+    for character in ",,,x".chars() {
+        assert_eq!(engine.process(Key::Character(character)), Action::Updated);
+    }
+    assert_eq!(engine.code(), Some(",,,x"));
+
+    for key in [Key::Enter, Key::Space, Key::Digit(0), Key::NextPage] {
+        assert_eq!(engine.process(key), Action::Updated, "{key:?}");
+        assert_eq!(engine.code(), Some(",,,x"), "{key:?}");
+    }
+
+    assert_eq!(engine.process(Key::Escape), Action::Cancelled);
+    assert_eq!(engine.code(), None);
+}
+
+#[test]
+fn comma_commands_require_enabled_chinese_mode_and_a_leading_prefix() {
+    let mut disabled = engine();
+    disabled.set_enabled(false);
+    for character in ",,,s".chars() {
+        assert_eq!(
+            disabled.process(Key::Character(character)),
+            Action::PassThrough
+        );
+    }
+    assert_eq!(disabled.code(), None);
+
+    let mut english = engine();
+    english.toggle_mode();
+    for character in ",,,s".chars() {
+        assert_eq!(
+            english.process(Key::Character(character)),
+            Action::PassThrough
+        );
+    }
+    assert_eq!(english.code(), None);
+
+    let mut mixed = engine();
+    mixed.set_mixed_input(true);
+    for text in ["version", "s", "l", "prefix,,,version"] {
+        for character in text.chars() {
+            assert_eq!(mixed.process(Key::Character(character)), Action::Updated);
+        }
+        assert_eq!(mixed.code(), Some(text));
+        assert_eq!(mixed.process(Key::Enter), Action::Commit(text.to_owned()));
+    }
+}
+
+#[test]
 fn reserved_prefixes_are_never_committed_by_enter_even_on_repeat() {
-    for prefix in [",,,version", "';phonetic", "'homophone"] {
+    for prefix in [",,,unknown", "';phonetic", "'homophone"] {
         let mut engine = engine();
         for character in prefix.chars() {
             assert_eq!(engine.process(Key::Character(character)), Action::Updated);
@@ -118,7 +194,7 @@ fn reserved_prefixes_are_never_committed_by_enter_even_on_repeat() {
 
 #[test]
 fn reserved_prefixes_are_not_committed_when_toggling_from_chinese_mode() {
-    for prefix in [",,,version", "';phonetic", "'homophone"] {
+    for prefix in [",,,unknown", "';phonetic", "'homophone"] {
         let mut engine = engine();
         for character in prefix.chars() {
             assert_eq!(engine.process(Key::Character(character)), Action::Updated);
