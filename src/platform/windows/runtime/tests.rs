@@ -26,6 +26,8 @@ fn test_runtime() -> Runtime {
         candidate_opacity_warning: None,
         typing_sound_enabled: false,
         typing_sound_volume_percent: 30,
+        typing_sound_queue: super::super::typing_sound::KeySoundQueue::default(),
+        typing_sound_warning: None,
         character_width: CharacterWidth::Half,
         full_width_keys: [false; 256],
         game_mode: false,
@@ -399,6 +401,7 @@ fn startup_settings_apply_preferences_without_enabling_or_restoring_session_stat
     assert_eq!(runtime.candidate_opacity_percent, 30);
     assert!(runtime.typing_sound_enabled);
     assert_eq!(runtime.typing_sound_volume_percent, 70);
+    assert!(!runtime.typing_sound_queue.take_requested());
     assert_eq!(runtime.mode_switch, ModeSwitchShortcut::CtrlSpace);
     assert_eq!(runtime.candidate_width, 500);
     assert_eq!(runtime.candidate_zoom_steps, candidate::DEFAULT_ZOOM_STEPS);
@@ -1194,6 +1197,7 @@ fn tray_and_settings_warnings_share_the_first_status_line() {
         Some("系統匣圖示新增失敗（Windows 錯誤碼 5）。"),
         Some("偏好設定僅在本次工作階段生效；無法保存設定檔 C:\\LiuFlow\\liuflow.json。"),
         Some("候選視窗不透明度套用失敗：Windows 錯誤碼 5。"),
+        Some("打字音播放失敗。"),
     )
     .expect("either warning should be visible");
     let status = format_window_status(
@@ -1208,8 +1212,219 @@ fn tray_and_settings_warnings_share_the_first_status_line() {
     assert!(lines[0].contains("系統匣圖示新增失敗"));
     assert!(lines[0].contains("偏好設定僅在本次工作階段生效"));
     assert!(lines[0].contains("候選視窗不透明度套用失敗"));
+    assert!(lines[0].contains("打字音播放失敗"));
     assert_eq!(lines[1], "模式：中文；混合輸入：關閉");
     assert_eq!(lines[2], "已啟用。");
+}
+
+#[test]
+fn typing_sound_controls_preview_cancel_requests_save_and_preserve_input_state() {
+    let dictionary =
+        Dictionary::from_json_str(r#"{"chardefs":{"a":["啊","阿","吖","呵","錒","嗄","腌"]}}"#)
+            .expect("multi-page dictionary should be valid");
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let loaded = super::super::settings_files::load(&executable);
+    let mut runtime = test_runtime();
+    runtime.engine = Engine::new(dictionary);
+    runtime.engine.set_enabled(true);
+    runtime.settings_file = loaded.file;
+    runtime.saved_settings = loaded.settings.clone();
+    runtime.settings_warning = loaded.warning;
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    assert_eq!(runtime.engine.process(Key::NextPage), Action::Updated);
+    let target = FocusTarget::win32(7, 8, 9);
+    runtime.target = Some(target);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target,
+                text: "待送文字".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+    let before = (
+        runtime.engine.enabled(),
+        runtime.engine.mode(),
+        runtime.engine.code().map(str::to_owned),
+        runtime.engine.candidate_page_info(),
+        runtime.target,
+    );
+    assert!(runtime.typing_sound_queue.observe_key(65, true, true, 30));
+
+    let mut played = Vec::new();
+    let mut stopped = 0;
+    assert!(apply_typing_sound_setting(
+        &mut runtime,
+        TypingSoundSetting::ToggleEnabled,
+        |volume| {
+            played.push(volume);
+            Ok(())
+        },
+        || {
+            stopped += 1;
+            Ok(())
+        },
+    ));
+    assert_eq!(played, [30]);
+    assert!(runtime.typing_sound_enabled);
+    assert!(runtime.status.contains("試播"));
+    assert!(!service_typing_sound_request(&mut runtime, |_| {
+        panic!("a cancelled old key notification must not play")
+    }));
+
+    assert!(apply_typing_sound_setting(
+        &mut runtime,
+        TypingSoundSetting::ToggleEnabled,
+        |_| panic!("turning sound off should stop, not preview"),
+        || {
+            stopped += 1;
+            Ok(())
+        },
+    ));
+    assert!(!runtime.typing_sound_enabled);
+    assert!(runtime.status.contains("30%"));
+    assert!(apply_typing_sound_setting(
+        &mut runtime,
+        TypingSoundSetting::SetVolume(70),
+        |volume| {
+            played.push(volume);
+            Ok(())
+        },
+        || {
+            stopped += 1;
+            Ok(())
+        },
+    ));
+    assert_eq!(played, [30, 70]);
+    assert!(!runtime.typing_sound_enabled);
+    assert_eq!(runtime.typing_sound_volume_percent, 70);
+    assert!(runtime.status.contains("試播"));
+    assert!(apply_typing_sound_setting(
+        &mut runtime,
+        TypingSoundSetting::SetVolume(0),
+        |_| panic!("zero volume should stop, not preview"),
+        || {
+            stopped += 1;
+            Ok(())
+        },
+    ));
+    assert_eq!(stopped, 2);
+    assert_eq!(runtime.typing_sound_volume_percent, 0);
+    assert!(runtime.status.contains("靜音"));
+
+    assert_eq!(
+        (
+            runtime.engine.enabled(),
+            runtime.engine.mode(),
+            runtime.engine.code().map(str::to_owned),
+            runtime.engine.candidate_page_info(),
+            runtime.target,
+        ),
+        before
+    );
+    let queued = runtime
+        .pending_commits
+        .pop_front()
+        .expect("sound settings must preserve queued commits");
+    assert_eq!(queued.target, target);
+    assert_eq!(queued.text, "待送文字");
+    assert_eq!(runtime.pending_commits.pop_front(), None);
+    let reloaded = super::super::settings_files::load(&executable);
+    assert!(!reloaded.settings.typing_sound_enabled);
+    assert_eq!(reloaded.settings.typing_sound_volume_percent, 0);
+}
+
+#[test]
+fn typing_sound_preview_failure_is_warned_but_saved_and_settings_io_failure_keeps_intent() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let loaded = super::super::settings_files::load(&executable);
+    let mut runtime = test_runtime();
+    runtime.settings_file = loaded.file;
+    runtime.saved_settings = loaded.settings.clone();
+    runtime.settings_warning = loaded.warning;
+
+    assert!(apply_typing_sound_setting(
+        &mut runtime,
+        TypingSoundSetting::SetVolume(60),
+        |_| Err("播放打字音失敗（測試系統未接受請求）".to_owned()),
+        || Ok(()),
+    ));
+    assert_eq!(runtime.typing_sound_volume_percent, 60);
+    assert!(
+        runtime
+            .typing_sound_warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("測試系統未接受請求"))
+    );
+    assert!(runtime.status.contains("試播失敗"));
+    let reloaded = super::super::settings_files::load(&executable);
+    assert_eq!(reloaded.settings.typing_sound_volume_percent, 60);
+
+    let mut blocked_runtime = test_runtime();
+    assert!(apply_typing_sound_setting(
+        &mut blocked_runtime,
+        TypingSoundSetting::ToggleEnabled,
+        |_| Err("試播被拒絕".to_owned()),
+        || Ok(()),
+    ));
+    assert!(blocked_runtime.typing_sound_enabled);
+    assert!(blocked_runtime.settings_warning.is_some());
+    assert!(blocked_runtime.typing_sound_warning.is_some());
+}
+
+#[test]
+fn typing_sound_message_rechecks_enable_and_volume_before_playing() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    runtime.typing_sound_enabled = true;
+    runtime.typing_sound_volume_percent = 70;
+    runtime.typing_sound_warning = Some("previous sound failure".to_owned());
+    assert!(runtime.typing_sound_queue.observe_key(65, true, true, 70));
+    let mut played = Vec::new();
+
+    assert!(service_typing_sound_request(&mut runtime, |volume| {
+        played.push(volume);
+        Ok(())
+    }));
+    assert_eq!(played, [70]);
+    assert_eq!(runtime.typing_sound_warning, None);
+    assert!(!service_typing_sound_request(&mut runtime, |_| {
+        panic!("a notification without a request must not play")
+    }));
+
+    assert!(runtime.typing_sound_queue.observe_key(66, true, true, 70));
+    runtime.engine.set_enabled(false);
+    assert!(!service_typing_sound_request(&mut runtime, |_| {
+        panic!("a request must be rechecked against IME state")
+    }));
+    assert_eq!(played, [70]);
+}
+
+#[test]
+fn disabling_input_resets_sound_keys_and_stops_without_startup_replay() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    runtime.typing_sound_enabled = true;
+    assert!(runtime.typing_sound_queue.observe_key(65, true, true, 30));
+    let mut stopped = 0;
+
+    stop_typing_sound_for_ime_disable(&mut runtime, || {
+        stopped += 1;
+        Ok(())
+    });
+
+    assert_eq!(stopped, 1);
+    assert_eq!(runtime.typing_sound_warning, None);
+    assert!(!service_typing_sound_request(&mut runtime, |_| {
+        panic!("IME disable should cancel the pending sound request")
+    }));
+    runtime.engine.set_enabled(true);
+    assert!(runtime.typing_sound_queue.observe_key(65, true, true, 30));
+    assert!(runtime.typing_sound_queue.take_requested());
 }
 
 #[test]

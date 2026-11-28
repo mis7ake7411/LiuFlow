@@ -16,6 +16,8 @@ fn menu_state() -> MenuState {
         character_width: CharacterWidth::Half,
         allow_width_switch: true,
         candidate_opacity_percent: 100,
+        typing_sound_enabled: false,
+        typing_sound_volume_percent: 30,
     }
 }
 
@@ -74,6 +76,16 @@ fn tray_menu_ids_map_to_distinct_tray_actions() {
         Some(TrayCommand::ToggleWidthShortcut)
     );
     assert_eq!(command_from_menu_id(ID_EXIT), Some(TrayCommand::Exit));
+    assert_eq!(
+        command_from_menu_id(ID_TOGGLE_TYPING_SOUND),
+        Some(TrayCommand::ToggleTypingSound)
+    );
+    for (index, percent) in (0..=100).step_by(10).enumerate() {
+        assert_eq!(
+            command_from_menu_id(ID_SET_TYPING_SOUND_VOLUME_BASE + index as u32),
+            Some(TrayCommand::SetTypingSoundVolume(percent))
+        );
+    }
     for (index, percent) in (0..=100).step_by(10).enumerate() {
         assert_eq!(
             command_from_menu_id(ID_SET_CANDIDATE_OPACITY_BASE + index as u32),
@@ -87,6 +99,14 @@ fn tray_menu_ids_map_to_distinct_tray_actions() {
     );
     assert_eq!(
         command_from_menu_id(ID_SET_CANDIDATE_OPACITY_BASE + 11),
+        None
+    );
+    assert_eq!(
+        command_from_menu_id(ID_SET_TYPING_SOUND_VOLUME_BASE - 1),
+        None
+    );
+    assert_eq!(
+        command_from_menu_id(ID_SET_TYPING_SOUND_VOLUME_BASE + 11),
         None
     );
     for button_id in 1001..=1005 {
@@ -133,9 +153,11 @@ fn candidate_opacity_menu_entries_cover_all_levels_and_check_the_preference() {
 fn native_candidate_opacity_submenu_is_checked_and_releases_with_its_root() {
     let state = MenuState {
         candidate_opacity_percent: 60,
+        typing_sound_enabled: true,
+        typing_sound_volume_percent: 70,
         ..menu_state()
     };
-    let (root, child) = {
+    let (root, opacity_child, sound_child) = {
         let menu = build_context_menu(state).expect("native menu should be created");
         let root = menu.handle();
         assert_ne!(unsafe { IsMenu(root) }, 0);
@@ -151,11 +173,33 @@ fn native_candidate_opacity_submenu_is_checked_and_releases_with_its_root() {
                 & MF_CHECKED,
             0
         );
-        (root, child)
+        let sound_parent_index = menu_entries(state)
+            .iter()
+            .position(|entry| entry.submenu == Some(SubmenuKind::TypingSound))
+            .expect("typing sound parent should exist");
+        let sound_child = unsafe { GetSubMenu(root, sound_parent_index as i32) };
+        assert_ne!(sound_child, 0);
+        assert_eq!(unsafe { GetMenuItemCount(sound_child) }, 13);
+        assert_ne!(
+            unsafe { GetMenuState(sound_child, ID_TOGGLE_TYPING_SOUND, MF_BYCOMMAND) } & MF_CHECKED,
+            0
+        );
+        assert_ne!(
+            unsafe {
+                GetMenuState(
+                    sound_child,
+                    ID_SET_TYPING_SOUND_VOLUME_BASE + 7,
+                    MF_BYCOMMAND,
+                )
+            } & MF_CHECKED,
+            0
+        );
+        (root, child, sound_child)
     };
 
     assert_eq!(unsafe { IsMenu(root) }, 0);
-    assert_eq!(unsafe { IsMenu(child) }, 0);
+    assert_eq!(unsafe { IsMenu(opacity_child) }, 0);
+    assert_eq!(unsafe { IsMenu(sound_child) }, 0);
 }
 
 #[test]
@@ -322,6 +366,42 @@ fn candidate_hint_menu_items_show_the_current_display_preferences() {
         assert_eq!(pronunciation.label, "顯示提示注音");
         assert_eq!(pronunciation.checked, show_pronunciation);
     }
+}
+
+#[test]
+fn typing_sound_menu_has_checked_switch_and_all_volume_levels() {
+    let entries = typing_sound_menu_entries(MenuState {
+        typing_sound_enabled: true,
+        typing_sound_volume_percent: 70,
+        ..menu_state()
+    });
+    assert_eq!(entries.len(), 13);
+    assert_eq!(entries[0].label, "啟用打字音");
+    assert_eq!(entries[0].id, ID_TOGGLE_TYPING_SOUND);
+    assert!(entries[0].checked);
+    assert!(entries[1].separator);
+
+    for (index, entry) in entries[2..].iter().enumerate() {
+        let percent = index as i32 * 10;
+        assert_eq!(entry.id, ID_SET_TYPING_SOUND_VOLUME_BASE + index as u32);
+        assert_eq!(entry.checked, percent == 70);
+        assert_eq!(
+            command_from_menu_id(entry.id),
+            Some(TrayCommand::SetTypingSoundVolume(percent))
+        );
+    }
+    assert_eq!(entries[2].label, "0%（靜音）");
+
+    let root = menu_entries(menu_state());
+    let parent = root
+        .iter()
+        .find(|entry| entry.submenu == Some(SubmenuKind::TypingSound))
+        .expect("typing sound options should be a real submenu");
+    assert_eq!(parent.label, "打字音");
+    assert_eq!(parent.id, 0);
+    assert!(!root.iter().any(|entry| {
+        (ID_SET_TYPING_SOUND_VOLUME_BASE..=ID_SET_TYPING_SOUND_VOLUME_BASE + 10).contains(&entry.id)
+    }));
 }
 
 #[test]

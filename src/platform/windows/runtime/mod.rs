@@ -39,6 +39,7 @@ use super::{
     pinyin_files::{self, PinyinLoad},
     settings_files::{self, SettingsFile},
     tray::{self, TrayCommand},
+    typing_sound::{self, KeySoundQueue},
 };
 
 const ID_TOGGLE: usize = 1001;
@@ -53,6 +54,7 @@ pub(super) const WM_TRAY_CALLBACK: u32 = WM_APP + 3;
 pub(super) const WM_RUN_COMMAND: u32 = WM_APP + 4;
 pub(super) const WM_SET_GAME_MODE: u32 = WM_APP + 5;
 pub(super) const WM_FOCUS_CHANGED: u32 = WM_APP + 6;
+pub(super) const WM_TYPING_SOUND: u32 = WM_APP + 7;
 
 const COMMAND_ID_ABOUT: usize = 1;
 const COMMAND_ID_SHORT_WINDOW: usize = 2;
@@ -170,6 +172,8 @@ pub(super) struct Runtime {
     pub(super) candidate_opacity_warning: Option<String>,
     pub(super) typing_sound_enabled: bool,
     pub(super) typing_sound_volume_percent: i32,
+    pub(super) typing_sound_queue: KeySoundQueue,
+    pub(super) typing_sound_warning: Option<String>,
     pub(super) character_width: CharacterWidth,
     pub(super) full_width_keys: [bool; 256],
     pub(super) game_mode: bool,
@@ -433,6 +437,8 @@ pub fn run() {
             candidate_opacity_warning: None,
             typing_sound_enabled: false,
             typing_sound_volume_percent: 30,
+            typing_sound_queue: KeySoundQueue::default(),
+            typing_sound_warning: None,
             character_width: CharacterWidth::Half,
             full_width_keys: [false; 256],
             game_mode: false,
@@ -554,6 +560,7 @@ pub(super) fn refresh_window() {
             runtime.tray_status.as_deref(),
             runtime.settings_warning.as_deref(),
             runtime.candidate_opacity_warning.as_deref(),
+            runtime.typing_sound_warning.as_deref(),
         );
         let status = format_window_status(
             &runtime.status,
@@ -608,8 +615,14 @@ fn merge_visible_warnings(
     tray_warning: Option<&str>,
     settings_warning: Option<&str>,
     candidate_opacity_warning: Option<&str>,
+    typing_sound_warning: Option<&str>,
 ) -> Option<String> {
-    let warnings = [tray_warning, settings_warning, candidate_opacity_warning];
+    let warnings = [
+        tray_warning,
+        settings_warning,
+        candidate_opacity_warning,
+        typing_sound_warning,
+    ];
     let combined = warnings
         .into_iter()
         .flatten()
@@ -653,6 +666,116 @@ fn select_candidate_opacity(
         return false;
     }
     runtime.status = format!("候選視窗不透明度已設為 {percent}%。");
+    persist_preferences(runtime);
+    true
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TypingSoundSetting {
+    ToggleEnabled,
+    SetVolume(i32),
+}
+
+fn service_typing_sound_request(
+    runtime: &mut Runtime,
+    play: impl FnOnce(i32) -> Result<(), String>,
+) -> bool {
+    if !runtime.typing_sound_queue.take_requested()
+        || !runtime.engine.enabled()
+        || !runtime.typing_sound_enabled
+        || runtime.typing_sound_volume_percent <= 0
+    {
+        return false;
+    }
+
+    match play(runtime.typing_sound_volume_percent) {
+        Ok(()) => runtime.typing_sound_warning = None,
+        Err(error) => runtime.typing_sound_warning = Some(error),
+    }
+    true
+}
+
+fn stop_typing_sound(runtime: &mut Runtime, stop: impl FnOnce() -> Result<(), String>) -> bool {
+    match stop() {
+        Ok(()) => {
+            runtime.typing_sound_warning = None;
+            true
+        }
+        Err(error) => {
+            runtime.typing_sound_warning = Some(error);
+            false
+        }
+    }
+}
+
+fn stop_typing_sound_for_ime_disable(
+    runtime: &mut Runtime,
+    stop: impl FnOnce() -> Result<(), String>,
+) {
+    runtime.typing_sound_queue.reset_keys();
+    stop_typing_sound(runtime, stop);
+}
+
+fn apply_typing_sound_setting(
+    runtime: &mut Runtime,
+    setting: TypingSoundSetting,
+    mut play: impl FnMut(i32) -> Result<(), String>,
+    mut stop: impl FnMut() -> Result<(), String>,
+) -> bool {
+    if let TypingSoundSetting::SetVolume(volume) = setting
+        && (!(0..=100).contains(&volume) || volume % 10 != 0)
+    {
+        return false;
+    }
+
+    runtime.typing_sound_queue.cancel_requested();
+    if let TypingSoundSetting::SetVolume(volume) = setting {
+        runtime.typing_sound_volume_percent = volume;
+    } else {
+        runtime.typing_sound_enabled = !runtime.typing_sound_enabled;
+    }
+
+    let volume = runtime.typing_sound_volume_percent;
+    let should_play = match setting {
+        TypingSoundSetting::ToggleEnabled => runtime.typing_sound_enabled && volume > 0,
+        TypingSoundSetting::SetVolume(volume) => volume > 0,
+    };
+    let operation_result = if should_play { play(volume) } else { stop() };
+    let succeeded = operation_result.is_ok();
+    runtime.typing_sound_warning = operation_result.err();
+
+    runtime.status = match (setting, succeeded) {
+        (TypingSoundSetting::ToggleEnabled, true) if runtime.typing_sound_enabled && volume > 0 => {
+            format!("打字音已啟用並試播（{volume}%）。")
+        }
+        (TypingSoundSetting::ToggleEnabled, false)
+            if runtime.typing_sound_enabled && volume > 0 =>
+        {
+            format!("打字音已啟用；試播失敗（{volume}%）。")
+        }
+        (TypingSoundSetting::ToggleEnabled, true) if runtime.typing_sound_enabled => {
+            "打字音已啟用，音量 0%（靜音），未試播。".to_owned()
+        }
+        (TypingSoundSetting::ToggleEnabled, false) if runtime.typing_sound_enabled => {
+            "打字音已啟用，音量 0%（靜音），停止播放失敗。".to_owned()
+        }
+        (TypingSoundSetting::ToggleEnabled, true) => {
+            format!("打字音已停用，音量保留 {volume}%，未試播。")
+        }
+        (TypingSoundSetting::ToggleEnabled, false) => "打字音已停用，但停止播放失敗。".to_owned(),
+        (TypingSoundSetting::SetVolume(0), true) => {
+            "打字音音量已設為 0%（靜音），未試播。".to_owned()
+        }
+        (TypingSoundSetting::SetVolume(0), false) => {
+            "打字音音量已設為 0%（靜音），停止播放失敗。".to_owned()
+        }
+        (TypingSoundSetting::SetVolume(_), true) => {
+            format!("打字音音量已設為 {volume}%，已試播。")
+        }
+        (TypingSoundSetting::SetVolume(_), false) => {
+            format!("打字音音量已設為 {volume}%，試播失敗。")
+        }
+    };
     persist_preferences(runtime);
     true
 }
@@ -869,6 +992,17 @@ unsafe extern "system" fn window_proc(
             submit_pending();
             0
         }
+        WM_TYPING_SOUND => {
+            let attempted = RUNTIME.with(|state| {
+                state.borrow_mut().as_mut().is_some_and(|runtime| {
+                    service_typing_sound_request(runtime, typing_sound::play)
+                })
+            });
+            if attempted {
+                refresh_window();
+            }
+            0
+        }
         WM_RUN_COMMAND => {
             if let Some(command) = command_from_message_id(wparam) {
                 execute_command(command);
@@ -921,6 +1055,8 @@ unsafe extern "system" fn window_proc(
             RUNTIME.with(|state| {
                 if let Some(mut runtime) = state.borrow_mut().take() {
                     clear_pending_commits(&mut runtime);
+                    runtime.typing_sound_queue.reset_keys();
+                    let _ = typing_sound::stop();
                     runtime.tray.remove();
                     hook::uninstall(runtime.hook);
                     focus_events::uninstall(runtime.focus_event_hook);
@@ -1036,6 +1172,8 @@ fn tray_menu_state() -> Option<tray::MenuState> {
             character_width: runtime.character_width,
             allow_width_switch: runtime.allow_width_switch,
             candidate_opacity_percent: runtime.candidate_opacity_percent,
+            typing_sound_enabled: runtime.typing_sound_enabled,
+            typing_sound_volume_percent: runtime.typing_sound_volume_percent,
         })
     })
 }
@@ -1059,6 +1197,8 @@ fn dispatch_tray_command(command: TrayCommand, window: HWND) {
         TrayCommand::ToggleCharacterWidth => toggle_character_width(),
         TrayCommand::ToggleWidthShortcut => toggle_width_shortcut(),
         TrayCommand::SetCandidateOpacity(percent) => set_candidate_opacity(percent),
+        TrayCommand::ToggleTypingSound => toggle_typing_sound(),
+        TrayCommand::SetTypingSoundVolume(percent) => set_typing_sound_volume(percent),
         TrayCommand::OpenCustomDictionary => open_custom_dictionary_editor(),
         TrayCommand::Exit => request_exit(window),
     }
@@ -1068,6 +1208,34 @@ fn set_candidate_opacity(percent: i32) {
     RUNTIME.with(|state| {
         if let Some(runtime) = state.borrow_mut().as_mut() {
             select_candidate_opacity(runtime, percent, candidate::set_opacity);
+        }
+    });
+    refresh_window();
+}
+
+fn toggle_typing_sound() {
+    RUNTIME.with(|state| {
+        if let Some(runtime) = state.borrow_mut().as_mut() {
+            apply_typing_sound_setting(
+                runtime,
+                TypingSoundSetting::ToggleEnabled,
+                typing_sound::play,
+                typing_sound::stop,
+            );
+        }
+    });
+    refresh_window();
+}
+
+fn set_typing_sound_volume(percent: i32) {
+    RUNTIME.with(|state| {
+        if let Some(runtime) = state.borrow_mut().as_mut() {
+            apply_typing_sound_setting(
+                runtime,
+                TypingSoundSetting::SetVolume(percent),
+                typing_sound::play,
+                typing_sound::stop,
+            );
         }
     });
     refresh_window();
@@ -1362,6 +1530,7 @@ fn toggle_enabled() {
         if runtime.engine.enabled() {
             reset_game_mode(runtime);
             runtime.engine.set_enabled(false);
+            stop_typing_sound_for_ime_disable(runtime, typing_sound::stop);
             runtime.target = None;
             runtime.focus_passthrough.reset();
             set_uia_ready(false);

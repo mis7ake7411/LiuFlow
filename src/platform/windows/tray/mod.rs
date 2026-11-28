@@ -37,8 +37,11 @@ const ID_TOGGLE_SHORT_CODE: u32 = 4012;
 const ID_TOGGLE_PRONUNCIATION: u32 = 4013;
 const ID_TOGGLE_CHARACTER_WIDTH: u32 = 4014;
 const ID_TOGGLE_WIDTH_SHORTCUT: u32 = 4015;
+const ID_TOGGLE_TYPING_SOUND: u32 = 4016;
 const ID_SET_CANDIDATE_OPACITY_BASE: u32 = 4100;
 const ID_SET_CANDIDATE_OPACITY_LAST: u32 = 4110;
+const ID_SET_TYPING_SOUND_VOLUME_BASE: u32 = 4200;
+const ID_SET_TYPING_SOUND_VOLUME_LAST: u32 = 4210;
 const TASKBAR_CREATED: &[u16] = &[
     84, 97, 115, 107, 98, 97, 114, 67, 114, 101, 97, 116, 101, 100, 0,
 ];
@@ -59,6 +62,8 @@ pub(super) enum TrayCommand {
     ToggleCharacterWidth,
     ToggleWidthShortcut,
     SetCandidateOpacity(i32),
+    ToggleTypingSound,
+    SetTypingSoundVolume(i32),
     OpenCustomDictionary,
     Exit,
 }
@@ -75,6 +80,8 @@ pub(super) struct MenuState {
     pub(super) character_width: CharacterWidth,
     pub(super) allow_width_switch: bool,
     pub(super) candidate_opacity_percent: i32,
+    pub(super) typing_sound_enabled: bool,
+    pub(super) typing_sound_volume_percent: i32,
 }
 
 pub(super) struct TrayIcon {
@@ -95,6 +102,7 @@ struct MenuEntry {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SubmenuKind {
     CandidateOpacity,
+    TypingSound,
 }
 
 impl MenuEntry {
@@ -313,6 +321,9 @@ fn build_context_menu(state: MenuState) -> Option<OwnedMenu> {
                 entry.label,
                 state.candidate_opacity_percent,
             ),
+            Some(SubmenuKind::TypingSound) => {
+                append_typing_sound_submenu(menu.handle(), entry.label, state)
+            }
             None => append_menu_entry(menu.handle(), entry),
         };
         if !added {
@@ -332,6 +343,23 @@ fn append_candidate_opacity_submenu(parent: HMENU, label: &'static str, percent:
 fn build_candidate_opacity_menu(percent: i32) -> Option<OwnedMenu> {
     let menu = OwnedMenu::popup()?;
     for entry in opacity_menu_entries(percent) {
+        if !append_menu_entry(menu.handle(), entry) {
+            return None;
+        }
+    }
+    Some(menu)
+}
+
+fn append_typing_sound_submenu(parent: HMENU, label: &'static str, state: MenuState) -> bool {
+    let Some(submenu) = build_typing_sound_menu(state) else {
+        return false;
+    };
+    attach_submenu(parent, label, submenu)
+}
+
+fn build_typing_sound_menu(state: MenuState) -> Option<OwnedMenu> {
+    let menu = OwnedMenu::popup()?;
+    for entry in typing_sound_menu_entries(state) {
         if !append_menu_entry(menu.handle(), entry) {
             return None;
         }
@@ -373,7 +401,7 @@ fn append_menu_entry(menu: HMENU, entry: MenuEntry) -> bool {
     added != 0
 }
 
-fn menu_entries(state: MenuState) -> [MenuEntry; 18] {
+fn menu_entries(state: MenuState) -> [MenuEntry; 19] {
     let toggle_label = if state.enabled {
         "停用 LiuFlow"
     } else {
@@ -412,6 +440,7 @@ fn menu_entries(state: MenuState) -> [MenuEntry; 18] {
             state.allow_width_switch,
         ),
         MenuEntry::submenu("候選窗不透明度", SubmenuKind::CandidateOpacity),
+        MenuEntry::submenu("打字音", SubmenuKind::TypingSound),
         MenuEntry::item(
             "啟動時使用中文模式",
             ID_TOGGLE_STARTUP_MODE,
@@ -431,6 +460,38 @@ fn menu_entries(state: MenuState) -> [MenuEntry; 18] {
         MenuEntry::separator(),
         MenuEntry::item("退出", ID_EXIT, false),
     ]
+}
+
+fn typing_sound_menu_entries(state: MenuState) -> [MenuEntry; 13] {
+    let mut entries = [MenuEntry::separator(); 13];
+    entries[0] = MenuEntry::item(
+        "啟用打字音",
+        ID_TOGGLE_TYPING_SOUND,
+        state.typing_sound_enabled,
+    );
+    entries[1] = MenuEntry::separator();
+    const LABELS: [&str; 11] = [
+        "0%（靜音）",
+        "10%",
+        "20%",
+        "30%",
+        "40%",
+        "50%",
+        "60%",
+        "70%",
+        "80%",
+        "90%",
+        "100%",
+    ];
+    for (index, slot) in entries[2..].iter_mut().enumerate() {
+        let volume = index as i32 * 10;
+        *slot = MenuEntry::item(
+            LABELS[index],
+            ID_SET_TYPING_SOUND_VOLUME_BASE + index as u32,
+            volume == state.typing_sound_volume_percent,
+        );
+    }
+    entries
 }
 
 fn opacity_menu_entries(percent: i32) -> [MenuEntry; 11] {
@@ -496,6 +557,10 @@ pub(super) fn command_from_menu_id(id: u32) -> Option<TrayCommand> {
         ID_TOGGLE_WIDTH_SHORTCUT => Some(TrayCommand::ToggleWidthShortcut),
         ID_SET_CANDIDATE_OPACITY_BASE..=ID_SET_CANDIDATE_OPACITY_LAST => Some(
             TrayCommand::SetCandidateOpacity(((id - ID_SET_CANDIDATE_OPACITY_BASE) * 10) as i32),
+        ),
+        ID_TOGGLE_TYPING_SOUND => Some(TrayCommand::ToggleTypingSound),
+        ID_SET_TYPING_SOUND_VOLUME_BASE..=ID_SET_TYPING_SOUND_VOLUME_LAST => Some(
+            TrayCommand::SetTypingSoundVolume(((id - ID_SET_TYPING_SOUND_VOLUME_BASE) * 10) as i32),
         ),
         ID_OPEN_CUSTOM_DICTIONARY => Some(TrayCommand::OpenCustomDictionary),
         ID_EXIT => Some(TrayCommand::Exit),

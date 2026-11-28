@@ -21,9 +21,10 @@ use liuflow::core::{
 use super::{
     input::ascii::printable_ascii,
     input::keyboard::{
-        CtrlSpaceAction, KeyModifiers, is_modifier_key, is_plain_ctrl_space, key_modifiers,
-        keyboard_event_origin, map_key, modifier_breaks_game_mode_command, normalize_virtual_key,
-        physical_modifier_snapshot, reconcile_modifier_state, should_consume_swallowed_repeat,
+        CtrlSpaceAction, KeyModifiers, KeyboardEventOrigin, is_modifier_key, is_plain_ctrl_space,
+        key_modifiers, keyboard_event_origin, map_key, modifier_breaks_game_mode_command,
+        normalize_virtual_key, physical_modifier_snapshot, reconcile_modifier_state,
+        should_consume_swallowed_repeat,
     },
     input::{
         focus::{
@@ -32,7 +33,10 @@ use super::{
         },
         game_mode::mode_switch_allowed,
     },
-    runtime::{RUNTIME, WM_REFRESH, WM_RUN_COMMAND, WM_SET_GAME_MODE, command_message_id},
+    runtime::{
+        RUNTIME, WM_REFRESH, WM_RUN_COMMAND, WM_SET_GAME_MODE, WM_TYPING_SOUND, command_message_id,
+    },
+    typing_sound::KeySoundQueue,
 };
 
 pub(super) fn install() -> Result<HHOOK, u32> {
@@ -102,6 +106,37 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     let vk = virtual_key as usize;
     if vk >= 256 {
         return unsafe { CallNextHookEx(0, code, wparam, lparam) };
+    }
+    let sound_post_failed = RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(runtime) = state.as_mut() else {
+            return false;
+        };
+        let sound_enabled = runtime.engine.enabled() && runtime.typing_sound_enabled;
+        observe_typing_sound_event(
+            &mut runtime.typing_sound_queue,
+            &mut runtime.typing_sound_warning,
+            event_origin,
+            vk,
+            is_down,
+            sound_enabled,
+            runtime.typing_sound_volume_percent,
+            runtime.main_window,
+            |window, message| {
+                if unsafe { PostMessageW(window, message, 0, 0) } != 0 {
+                    Ok(())
+                } else {
+                    Err(unsafe { GetLastError() })
+                }
+            },
+        )
+    });
+    if sound_post_failed {
+        RUNTIME.with(|state| {
+            if let Some(runtime) = state.borrow().as_ref() {
+                unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+            }
+        });
     }
     if is_up {
         RUNTIME.with(|state| {
@@ -489,6 +524,33 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         unsafe { CallNextHookEx(0, code, wparam, lparam) }
     } else {
         result
+    }
+}
+
+fn observe_typing_sound_event(
+    queue: &mut KeySoundQueue,
+    warning: &mut Option<String>,
+    origin: KeyboardEventOrigin,
+    virtual_key: usize,
+    is_down: bool,
+    enabled: bool,
+    volume_percent: i32,
+    window: windows_sys::Win32::Foundation::HWND,
+    mut post_message: impl FnMut(windows_sys::Win32::Foundation::HWND, u32) -> Result<(), u32>,
+) -> bool {
+    if origin != KeyboardEventOrigin::Physical {
+        return false;
+    }
+    if !queue.observe_key(virtual_key, is_down, enabled, volume_percent) {
+        return false;
+    }
+
+    if let Err(error) = post_message(window, WM_TYPING_SOUND) {
+        queue.notification_failed();
+        *warning = Some(format!("打字音通知排入失敗（Windows 錯誤碼 {error}）。"));
+        true
+    } else {
+        false
     }
 }
 

@@ -384,3 +384,187 @@ fn full_width_fallback_only_widens_direct_ascii_after_engine_pass_through() {
         (Action::Commit("ａ".to_owned()), true)
     );
 }
+
+#[test]
+fn typing_sound_helper_tracks_only_physical_transitions_and_suppresses_repeats() {
+    let mut queue = KeySoundQueue::default();
+    let mut warning = None;
+    let mut messages = Vec::new();
+    let mut post = |_, message| {
+        messages.push(message);
+        Ok(())
+    };
+
+    assert!(!observe_typing_sound_event(
+        &mut queue,
+        &mut warning,
+        KeyboardEventOrigin::Physical,
+        65,
+        true,
+        true,
+        30,
+        0,
+        &mut post,
+    ));
+    assert!(!observe_typing_sound_event(
+        &mut queue,
+        &mut warning,
+        KeyboardEventOrigin::Physical,
+        65,
+        true,
+        true,
+        30,
+        0,
+        &mut post,
+    ));
+    assert!(!observe_typing_sound_event(
+        &mut queue,
+        &mut warning,
+        KeyboardEventOrigin::ForeignInjected,
+        65,
+        false,
+        true,
+        30,
+        0,
+        &mut post,
+    ));
+    assert!(!observe_typing_sound_event(
+        &mut queue,
+        &mut warning,
+        KeyboardEventOrigin::LiuFlowInjected,
+        65,
+        false,
+        true,
+        30,
+        0,
+        &mut post,
+    ));
+    assert!(!observe_typing_sound_event(
+        &mut queue,
+        &mut warning,
+        KeyboardEventOrigin::Physical,
+        65,
+        true,
+        true,
+        30,
+        0,
+        &mut post,
+    ));
+    assert!(queue.take_requested());
+
+    assert!(!observe_typing_sound_event(
+        &mut queue,
+        &mut warning,
+        KeyboardEventOrigin::Physical,
+        65,
+        true,
+        true,
+        30,
+        0,
+        &mut post,
+    ));
+    assert!(!observe_typing_sound_event(
+        &mut queue,
+        &mut warning,
+        KeyboardEventOrigin::Physical,
+        65,
+        false,
+        true,
+        30,
+        0,
+        &mut post,
+    ));
+    assert!(!observe_typing_sound_event(
+        &mut queue,
+        &mut warning,
+        KeyboardEventOrigin::Physical,
+        65,
+        true,
+        true,
+        30,
+        0,
+        &mut post,
+    ));
+    assert_eq!(messages, [WM_TYPING_SOUND, WM_TYPING_SOUND]);
+    assert_eq!(warning, None);
+}
+
+#[test]
+fn typing_sound_post_failure_clears_request_and_next_key_can_retry() {
+    let mut queue = KeySoundQueue::default();
+    let mut warning = None;
+
+    assert!(observe_typing_sound_event(
+        &mut queue,
+        &mut warning,
+        KeyboardEventOrigin::Physical,
+        65,
+        true,
+        true,
+        30,
+        0,
+        |_, _| Err(123),
+    ));
+    assert!(!queue.take_requested());
+    assert!(
+        warning
+            .as_deref()
+            .is_some_and(|message| message.contains("123"))
+    );
+
+    let mut retried = Vec::new();
+    assert!(!observe_typing_sound_event(
+        &mut queue,
+        &mut warning,
+        KeyboardEventOrigin::Physical,
+        66,
+        true,
+        true,
+        30,
+        0,
+        |_, message| {
+            retried.push(message);
+            Ok(())
+        },
+    ));
+    assert_eq!(retried, [WM_TYPING_SOUND]);
+    assert!(queue.take_requested());
+}
+
+#[test]
+fn disabled_sound_tracks_held_physical_key_without_audible_repeat_on_enable() {
+    let mut queue = KeySoundQueue::default();
+    let mut warning = None;
+    let mut posts = 0;
+
+    assert!(!observe_typing_sound_event(
+        &mut queue,
+        &mut warning,
+        KeyboardEventOrigin::Physical,
+        65,
+        true,
+        false,
+        30,
+        0,
+        |_, _| {
+            posts += 1;
+            Ok(())
+        },
+    ));
+    assert!(!observe_typing_sound_event(
+        &mut queue,
+        &mut warning,
+        KeyboardEventOrigin::Physical,
+        65,
+        true,
+        true,
+        30,
+        0,
+        |_, _| {
+            posts += 1;
+            Ok(())
+        },
+    ));
+    assert_eq!(posts, 0);
+    assert!(!queue.take_requested());
+}
