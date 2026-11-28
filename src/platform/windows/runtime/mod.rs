@@ -165,6 +165,7 @@ pub(super) struct Runtime {
     pub(super) startup_mode: Mode,
     pub(super) display_options: candidate::DisplayOptions,
     pub(super) allow_width_switch: bool,
+    pub(super) candidate_opacity_percent: i32,
     pub(super) character_width: CharacterWidth,
     pub(super) full_width_keys: [bool; 256],
     pub(super) game_mode: bool,
@@ -423,6 +424,7 @@ pub fn run() {
             startup_mode: Mode::Chinese,
             display_options: candidate::DisplayOptions::default(),
             allow_width_switch: true,
+            candidate_opacity_percent: 100,
             character_width: CharacterWidth::Half,
             full_width_keys: [false; 256],
             game_mode: false,
@@ -617,6 +619,7 @@ fn apply_startup_settings(runtime: &mut Runtime, settings: &Settings) -> i32 {
         show_pronunciation: settings.show_pronunciation,
     };
     runtime.allow_width_switch = settings.allow_width_switch;
+    runtime.candidate_opacity_percent = settings.candidate_opacity_percent;
     settings.candidate_zoom_steps
 }
 
@@ -634,6 +637,7 @@ fn capture_preferences(runtime: &Runtime) -> Settings {
         show_short_code: runtime.display_options.show_short_code,
         show_pronunciation: runtime.display_options.show_pronunciation,
         allow_width_switch: runtime.allow_width_switch,
+        candidate_opacity_percent: runtime.candidate_opacity_percent,
     }
 }
 

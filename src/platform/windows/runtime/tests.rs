@@ -21,6 +21,7 @@ fn test_runtime() -> Runtime {
         startup_mode: Mode::Chinese,
         display_options: candidate::DisplayOptions::default(),
         allow_width_switch: true,
+        candidate_opacity_percent: 100,
         character_width: CharacterWidth::Half,
         full_width_keys: [false; 256],
         game_mode: false,
@@ -373,7 +374,7 @@ fn startup_settings_apply_preferences_without_enabling_or_restoring_session_stat
     let executable = directory.path().join("liuflow.exe");
     fs::write(
         directory.path().join("liuflow.json"),
-        r#"{"version":1,"startup_mode":"english","output_script":"simplified","mixed_input":true,"mode_switch":"ctrl_space","candidate_width":500,"candidate_zoom_steps":12,"show_short_code":false,"show_pronunciation":true,"allow_width_switch":false}"#,
+        r#"{"version":1,"startup_mode":"english","output_script":"simplified","mixed_input":true,"mode_switch":"ctrl_space","candidate_width":500,"candidate_zoom_steps":12,"show_short_code":false,"show_pronunciation":true,"allow_width_switch":false,"candidate_opacity_percent":30}"#,
     )
     .unwrap();
     let loaded = super::super::settings_files::load(&executable);
@@ -391,6 +392,7 @@ fn startup_settings_apply_preferences_without_enabling_or_restoring_session_stat
     assert!(runtime.engine.pinyin_available());
     assert_eq!(runtime.startup_mode, Mode::English);
     assert!(!runtime.allow_width_switch);
+    assert_eq!(runtime.candidate_opacity_percent, 30);
     assert_eq!(runtime.mode_switch, ModeSwitchShortcut::CtrlSpace);
     assert_eq!(runtime.candidate_width, 500);
     assert_eq!(runtime.candidate_zoom_steps, candidate::DEFAULT_ZOOM_STEPS);
@@ -462,6 +464,7 @@ fn changed_preferences_save_and_reload_without_persisting_current_input_mode() {
         show_pronunciation: true,
     };
     runtime.allow_width_switch = false;
+    runtime.candidate_opacity_percent = 30;
     persist_preferences(&mut runtime);
 
     let reloaded = super::super::settings_files::load(&executable);
@@ -477,6 +480,7 @@ fn changed_preferences_save_and_reload_without_persisting_current_input_mode() {
             show_short_code: false,
             show_pronunciation: true,
             allow_width_switch: false,
+            candidate_opacity_percent: 30,
         }
     );
     assert_eq!(runtime.engine.mode(), Mode::Chinese);

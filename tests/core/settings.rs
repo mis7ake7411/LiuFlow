@@ -18,6 +18,7 @@ fn missing_optional_fields_use_the_documented_defaults() {
     assert!(settings.show_short_code);
     assert!(!settings.show_pronunciation);
     assert!(settings.allow_width_switch);
+    assert_eq!(settings.candidate_opacity_percent, 100);
 }
 
 #[test]
@@ -32,6 +33,7 @@ fn all_nondefault_values_round_trip_as_stable_pretty_json() {
         show_short_code: false,
         show_pronunciation: true,
         allow_width_switch: false,
+        candidate_opacity_percent: 30,
     };
 
     let json = settings
@@ -51,7 +53,8 @@ fn all_nondefault_values_round_trip_as_stable_pretty_json() {
             "  \"candidate_zoom_steps\": 30,\n",
             "  \"show_short_code\": false,\n",
             "  \"show_pronunciation\": true,\n",
-            "  \"allow_width_switch\": false\n",
+            "  \"allow_width_switch\": false,\n",
+            "  \"candidate_opacity_percent\": 30\n",
             "}"
         )
     );
@@ -111,6 +114,18 @@ fn unknown_keys_and_invalid_scalar_values_are_rejected_with_field_context() {
             r#"{"version":1,"allow_width_switch":"false"}"#,
             "allow_width_switch",
         ),
+        (
+            r#"{"version":1,"candidate_opacity_percent":"30"}"#,
+            "candidate_opacity_percent",
+        ),
+        (
+            r#"{"version":1,"candidate_opacity_percent":30.0}"#,
+            "candidate_opacity_percent",
+        ),
+        (
+            r#"{"version":1,"candidate_opacity_percent":null}"#,
+            "candidate_opacity_percent",
+        ),
     ] {
         let error = Settings::from_json_str(json).unwrap_err();
         assert_eq!(error.field(), expected_field, "input: {json}");
@@ -158,6 +173,29 @@ fn widths_and_zoom_outside_allowed_ranges_are_rejected() {
 }
 
 #[test]
+fn candidate_opacity_accepts_every_ten_percent_step_from_zero_to_one_hundred() {
+    for opacity in (0..=100).step_by(10) {
+        let json = format!(r#"{{"version":1,"candidate_opacity_percent":{opacity}}}"#);
+        assert_eq!(
+            Settings::from_json_str(&json)
+                .unwrap()
+                .candidate_opacity_percent,
+            opacity
+        );
+    }
+}
+
+#[test]
+fn candidate_opacity_rejects_out_of_range_and_non_ten_percent_values() {
+    for opacity in [-10, 1, 99, 110] {
+        let json = format!(r#"{{"version":1,"candidate_opacity_percent":{opacity}}}"#);
+        let error = Settings::from_json_str(&json).unwrap_err();
+        assert_eq!(error.field(), "candidate_opacity_percent", "input: {json}");
+        assert!(!error.reason().is_empty(), "input: {json}");
+    }
+}
+
+#[test]
 fn serialization_validates_public_field_values_before_round_trip() {
     let invalid_width = Settings {
         candidate_width: 379,
@@ -184,4 +222,24 @@ fn serialization_validates_public_field_values_before_round_trip() {
         invalid_zoom.to_json_string().unwrap_err().field(),
         "candidate_zoom_steps"
     );
+}
+
+#[test]
+fn candidate_opacity_validation_and_serialization_reject_invalid_public_values() {
+    for opacity in [-10, 1, 99, 110] {
+        let settings = Settings {
+            candidate_opacity_percent: opacity,
+            ..Settings::default()
+        };
+        assert_eq!(
+            settings.validate().unwrap_err().field(),
+            "candidate_opacity_percent",
+            "opacity: {opacity}"
+        );
+        assert_eq!(
+            settings.to_json_string().unwrap_err().field(),
+            "candidate_opacity_percent",
+            "opacity: {opacity}"
+        );
+    }
 }

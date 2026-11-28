@@ -23,6 +23,7 @@ pub struct Settings {
     pub show_short_code: bool,
     pub show_pronunciation: bool,
     pub allow_width_switch: bool,
+    pub candidate_opacity_percent: i32,
 }
 
 impl Default for Settings {
@@ -37,6 +38,7 @@ impl Default for Settings {
             show_short_code: true,
             show_pronunciation: false,
             allow_width_switch: true,
+            candidate_opacity_percent: 100,
         }
     }
 }
@@ -123,6 +125,11 @@ impl Settings {
                 "allow_width_switch",
                 defaults.allow_width_switch,
             )?,
+            candidate_opacity_percent: optional_i32(
+                object,
+                "candidate_opacity_percent",
+                defaults.candidate_opacity_percent,
+            )?,
         };
         settings.validate()?;
         Ok(settings)
@@ -139,6 +146,14 @@ impl Settings {
             return Err(SettingsError::new(
                 "candidate_zoom_steps",
                 "must be between 3 and 30, inclusive",
+            ));
+        }
+        if !(0..=100).contains(&self.candidate_opacity_percent)
+            || self.candidate_opacity_percent % 10 != 0
+        {
+            return Err(SettingsError::new(
+                "candidate_opacity_percent",
+                "must be between 0 and 100 and a multiple of 10",
             ));
         }
         Ok(())
@@ -161,19 +176,20 @@ impl Settings {
         };
 
         Ok(format!(
-            "{{\n  \"version\": {SETTINGS_VERSION},\n  \"startup_mode\": \"{startup_mode}\",\n  \"output_script\": \"{output_script}\",\n  \"mixed_input\": {},\n  \"mode_switch\": \"{mode_switch}\",\n  \"candidate_width\": {},\n  \"candidate_zoom_steps\": {},\n  \"show_short_code\": {},\n  \"show_pronunciation\": {},\n  \"allow_width_switch\": {}\n}}",
+            "{{\n  \"version\": {SETTINGS_VERSION},\n  \"startup_mode\": \"{startup_mode}\",\n  \"output_script\": \"{output_script}\",\n  \"mixed_input\": {},\n  \"mode_switch\": \"{mode_switch}\",\n  \"candidate_width\": {},\n  \"candidate_zoom_steps\": {},\n  \"show_short_code\": {},\n  \"show_pronunciation\": {},\n  \"allow_width_switch\": {},\n  \"candidate_opacity_percent\": {}\n}}",
             self.mixed_input,
             self.candidate_width,
             self.candidate_zoom_steps,
             self.show_short_code,
             self.show_pronunciation,
             self.allow_width_switch,
+            self.candidate_opacity_percent,
         ))
     }
 }
 
 fn reject_unknown_fields(object: &Map<String, Value>) -> Result<(), SettingsError> {
-    const KNOWN_FIELDS: [&str; 10] = [
+    const KNOWN_FIELDS: [&str; 11] = [
         "version",
         "startup_mode",
         "output_script",
@@ -184,6 +200,7 @@ fn reject_unknown_fields(object: &Map<String, Value>) -> Result<(), SettingsErro
         "show_short_code",
         "show_pronunciation",
         "allow_width_switch",
+        "candidate_opacity_percent",
     ];
 
     if let Some(field) = object
