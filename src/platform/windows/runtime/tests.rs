@@ -72,6 +72,7 @@ fn test_runtime() -> Runtime {
         status: String::new(),
         tray: tray::TrayIcon::new(0),
         tray_status: None,
+        initialization_warning: None,
         settings_file: super::super::settings_files::SettingsFile::blocked(
             PathBuf::from("test-liuflow.json"),
             "tests must not access settings files".to_owned(),
@@ -85,6 +86,47 @@ fn seed_selected_operation(runtime: &mut Runtime) -> Arc<std::sync::atomic::Atom
     runtime
         .selected_text
         .seed_test_operation(Command::SelectedCodesToText)
+}
+
+#[test]
+fn successful_startup_keeps_the_control_window_hidden() {
+    assert!(!should_show_startup_window(true, true));
+}
+
+#[test]
+fn startup_failures_show_recovery_controls() {
+    for (tray_available, input_enabled) in [(false, true), (true, false), (false, false)] {
+        assert!(should_show_startup_window(tray_available, input_enabled));
+    }
+}
+
+#[test]
+fn failed_tray_readd_reveals_only_a_hidden_control_window() {
+    assert!(should_reveal_main_window_after_tray_readd(false, false));
+    assert!(!should_reveal_main_window_after_tray_readd(false, true));
+    assert!(!should_reveal_main_window_after_tray_readd(true, false));
+}
+
+#[test]
+fn tray_readd_failure_preserves_manual_input_state() {
+    for enabled in [false, true] {
+        let mut runtime = test_runtime();
+        runtime.engine.set_enabled(enabled);
+        runtime.engine.toggle_mode();
+        runtime.engine.set_mixed_input(true);
+        runtime.compatibility_input = true;
+        let mode = runtime.engine.mode();
+        let mixed_input = runtime.engine.mixed_input();
+        let compatibility_input = runtime.compatibility_input;
+
+        assert!(!record_tray_update_result(&mut runtime, true, Err(5)));
+
+        assert_eq!(runtime.engine.enabled(), enabled);
+        assert_eq!(runtime.engine.mode(), mode);
+        assert_eq!(runtime.engine.mixed_input(), mixed_input);
+        assert_eq!(runtime.compatibility_input, compatibility_input);
+        assert!(runtime.tray_status.is_some());
+    }
 }
 
 #[test]
@@ -1547,6 +1589,7 @@ fn tray_and_settings_warnings_share_the_first_status_line() {
     let warning = merge_visible_warnings(
         Some("系統匣圖示新增失敗（Windows 錯誤碼 5）。"),
         Some("偏好設定僅在本次工作階段生效；無法保存設定檔 C:\\LiuFlow\\liuflow.json。"),
+        Some("initialization warning"),
         Some("候選視窗不透明度套用失敗：Windows 錯誤碼 5。"),
         Some("打字音播放失敗。"),
     )
@@ -1561,6 +1604,7 @@ fn tray_and_settings_warnings_share_the_first_status_line() {
 
     assert_eq!(lines.len(), 3);
     assert!(lines[0].contains("系統匣圖示新增失敗"));
+    assert!(lines[0].contains("initialization warning"));
     assert!(lines[0].contains("偏好設定僅在本次工作階段生效"));
     assert!(lines[0].contains("候選視窗不透明度套用失敗"));
     assert!(lines[0].contains("打字音播放失敗"));

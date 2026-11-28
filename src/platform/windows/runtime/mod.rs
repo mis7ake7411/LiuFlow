@@ -11,10 +11,10 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem,
-        GetForegroundWindow, GetMessageW, HHOOK, KillTimer, LoadCursorW, PostMessageW,
-        PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow, SetTimer,
-        SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-        WM_TIMER, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        GetForegroundWindow, GetMessageW, HHOOK, IsWindowVisible, KillTimer, LoadCursorW,
+        PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow,
+        SetTimer, SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
+        WM_DESTROY, WM_TIMER, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     },
 };
 
@@ -175,6 +175,14 @@ const WINDOW_TITLE: &[u16] = &[
     76, 105, 117, 70, 108, 111, 119, 32, 45, 32, 22072, 34662, 31859, 36664, 20837, 27861, 0,
 ];
 
+fn should_show_startup_window(tray_available: bool, input_enabled: bool) -> bool {
+    !tray_available || !input_enabled
+}
+
+fn should_reveal_main_window_after_tray_readd(tray_added: bool, window_visible: bool) -> bool {
+    !tray_added && !window_visible
+}
+
 pub(super) struct Runtime {
     pub(super) engine: Engine,
     pub(super) selected_text: selected_text::State,
@@ -229,6 +237,7 @@ pub(super) struct Runtime {
     pub(super) status: String,
     pub(super) tray: tray::TrayIcon,
     pub(super) tray_status: Option<String>,
+    pub(super) initialization_warning: Option<String>,
     pub(super) settings_file: SettingsFile,
     pub(super) saved_settings: Settings,
     pub(super) settings_warning: Option<String>,
@@ -518,6 +527,7 @@ pub fn run() {
             ),
             tray: tray::TrayIcon::new(main_window),
             tray_status: None,
+            initialization_warning: None,
             settings_file: loaded_settings.file,
             saved_settings: settings.clone(),
             settings_warning: loaded_settings.warning,
@@ -545,6 +555,7 @@ pub fn run() {
                 if let Some(runtime) = state.borrow_mut().as_mut() {
                     runtime.status =
                         "無法套用設定的候選視窗縮放；本次使用預設縮放，設定值仍保留。".to_owned();
+                    append_current_initialization_warning(runtime);
                 }
             });
         }
@@ -562,14 +573,24 @@ pub fn run() {
                         runtime.status = format!(
                             "焦點變更通知無法安裝（Windows 錯誤碼 {error}）；焦點探測逾時後需切換視窗才能恢復。"
                         );
+                        append_current_initialization_warning(runtime);
                     }
                 });
             }
         }
-        add_tray_icon();
-        refresh_window();
-        ShowWindow(main_window, SW_SHOWNORMAL);
-        UpdateWindow(main_window);
+        let tray_added = add_tray_icon();
+        toggle_enabled();
+        let (tray_available, input_enabled) = RUNTIME.with(|state| {
+            state.borrow().as_ref().map_or((false, false), |runtime| {
+                (
+                    tray_added && runtime.tray_status.is_none(),
+                    runtime.engine.enabled(),
+                )
+            })
+        });
+        if should_show_startup_window(tray_available, input_enabled) {
+            show_main_window(main_window);
+        }
 
         let mut message = zeroed();
         loop {
@@ -613,6 +634,7 @@ pub(super) fn refresh_window() {
         let visible_warning = merge_visible_warnings(
             runtime.tray_status.as_deref(),
             runtime.settings_warning.as_deref(),
+            runtime.initialization_warning.as_deref(),
             runtime.candidate_opacity_warning.as_deref(),
             runtime.typing_sound_warning.as_deref(),
         );
@@ -671,15 +693,32 @@ fn format_window_status(
     }
 }
 
+fn append_initialization_warning(runtime: &mut Runtime, warning: &str) {
+    match runtime.initialization_warning.as_mut() {
+        Some(existing) => {
+            existing.push_str("；");
+            existing.push_str(warning);
+        }
+        None => runtime.initialization_warning = Some(warning.to_owned()),
+    }
+}
+
+fn append_current_initialization_warning(runtime: &mut Runtime) {
+    let warning = runtime.status.clone();
+    append_initialization_warning(runtime, &warning);
+}
+
 fn merge_visible_warnings(
     tray_warning: Option<&str>,
     settings_warning: Option<&str>,
+    initialization_warning: Option<&str>,
     candidate_opacity_warning: Option<&str>,
     typing_sound_warning: Option<&str>,
 ) -> Option<String> {
     let warnings = [
         tray_warning,
         settings_warning,
+        initialization_warning,
         candidate_opacity_warning,
         typing_sound_warning,
     ];
@@ -937,19 +976,19 @@ fn format_input_state(runtime: &Runtime) -> String {
     )
 }
 
-fn add_tray_icon() {
-    update_tray_icon(false);
+fn add_tray_icon() -> bool {
+    update_tray_icon(false)
 }
 
-fn readd_tray_icon() {
-    update_tray_icon(true);
+fn readd_tray_icon() -> bool {
+    update_tray_icon(true)
 }
 
-fn update_tray_icon(readding: bool) {
+fn update_tray_icon(readding: bool) -> bool {
     RUNTIME.with(|state| {
         let mut state = state.borrow_mut();
         let Some(runtime) = state.as_mut() else {
-            return;
+            return false;
         };
         let tooltip = tray::tooltip(
             runtime.engine.enabled(),
@@ -968,11 +1007,28 @@ fn update_tray_icon(readding: bool) {
         } else {
             runtime.tray.add(&tooltip)
         };
-        runtime.tray_status = result.err().map(|error| {
-            let action = if readding { "重新加入" } else { "新增" };
-            format!("系統匣圖示{action}失敗（Windows 錯誤碼 {error}）。")
-        });
+        record_tray_update_result(runtime, readding, result)
+    })
+}
+
+fn record_tray_update_result(
+    runtime: &mut Runtime,
+    readding: bool,
+    result: Result<(), u32>,
+) -> bool {
+    let added = result.is_ok();
+    runtime.tray_status = result.err().map(|error| {
+        let action = if readding { "重新加入" } else { "新增" };
+        format!("系統匣圖示{action}失敗（Windows 錯誤碼 {error}）。")
     });
+    added
+}
+
+fn show_main_window(window: HWND) {
+    unsafe {
+        ShowWindow(window, SW_SHOWNORMAL);
+        UpdateWindow(window);
+    }
 }
 
 unsafe fn create_control(
@@ -1032,7 +1088,11 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     let taskbar_created_message = tray::taskbar_created_message();
     if taskbar_created_message != 0 && message == taskbar_created_message {
-        readd_tray_icon();
+        let tray_added = readd_tray_icon();
+        let window_visible = unsafe { IsWindowVisible(window) != 0 };
+        if should_reveal_main_window_after_tray_readd(tray_added, window_visible) {
+            show_main_window(window);
+        }
         refresh_window();
         return 0;
     }
