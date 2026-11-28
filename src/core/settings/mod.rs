@@ -22,6 +22,7 @@ pub struct Settings {
     pub candidate_zoom_steps: i32,
     pub show_short_code: bool,
     pub show_pronunciation: bool,
+    pub allow_width_switch: bool,
 }
 
 impl Default for Settings {
@@ -35,6 +36,7 @@ impl Default for Settings {
             candidate_zoom_steps: 10,
             show_short_code: true,
             show_pronunciation: false,
+            allow_width_switch: true,
         }
     }
 }
@@ -116,6 +118,11 @@ impl Settings {
                 "show_pronunciation",
                 defaults.show_pronunciation,
             )?,
+            allow_width_switch: optional_bool(
+                object,
+                "allow_width_switch",
+                defaults.allow_width_switch,
+            )?,
         };
         settings.validate()?;
         Ok(settings)
@@ -154,18 +161,19 @@ impl Settings {
         };
 
         Ok(format!(
-            "{{\n  \"version\": {SETTINGS_VERSION},\n  \"startup_mode\": \"{startup_mode}\",\n  \"output_script\": \"{output_script}\",\n  \"mixed_input\": {},\n  \"mode_switch\": \"{mode_switch}\",\n  \"candidate_width\": {},\n  \"candidate_zoom_steps\": {},\n  \"show_short_code\": {},\n  \"show_pronunciation\": {}\n}}",
+            "{{\n  \"version\": {SETTINGS_VERSION},\n  \"startup_mode\": \"{startup_mode}\",\n  \"output_script\": \"{output_script}\",\n  \"mixed_input\": {},\n  \"mode_switch\": \"{mode_switch}\",\n  \"candidate_width\": {},\n  \"candidate_zoom_steps\": {},\n  \"show_short_code\": {},\n  \"show_pronunciation\": {},\n  \"allow_width_switch\": {}\n}}",
             self.mixed_input,
             self.candidate_width,
             self.candidate_zoom_steps,
             self.show_short_code,
             self.show_pronunciation,
+            self.allow_width_switch,
         ))
     }
 }
 
 fn reject_unknown_fields(object: &Map<String, Value>) -> Result<(), SettingsError> {
-    const KNOWN_FIELDS: [&str; 9] = [
+    const KNOWN_FIELDS: [&str; 10] = [
         "version",
         "startup_mode",
         "output_script",
@@ -175,6 +183,7 @@ fn reject_unknown_fields(object: &Map<String, Value>) -> Result<(), SettingsErro
         "candidate_zoom_steps",
         "show_short_code",
         "show_pronunciation",
+        "allow_width_switch",
     ];
 
     if let Some(field) = object

@@ -19,6 +19,7 @@ fn test_runtime() -> Runtime {
         dictionary_path: PathBuf::new(),
         startup_mode: Mode::Chinese,
         display_options: candidate::DisplayOptions::default(),
+        allow_width_switch: true,
         game_mode: false,
         game_mode_commands: GameModeCommandRecognizer::default(),
         main_window: 0,
@@ -369,7 +370,7 @@ fn startup_settings_apply_preferences_without_enabling_or_restoring_session_stat
     let executable = directory.path().join("liuflow.exe");
     fs::write(
         directory.path().join("liuflow.json"),
-        r#"{"version":1,"startup_mode":"english","output_script":"simplified","mixed_input":true,"mode_switch":"ctrl_space","candidate_width":500,"candidate_zoom_steps":12,"show_short_code":false,"show_pronunciation":true}"#,
+        r#"{"version":1,"startup_mode":"english","output_script":"simplified","mixed_input":true,"mode_switch":"ctrl_space","candidate_width":500,"candidate_zoom_steps":12,"show_short_code":false,"show_pronunciation":true,"allow_width_switch":false}"#,
     )
     .unwrap();
     let loaded = super::super::settings_files::load(&executable);
@@ -386,6 +387,7 @@ fn startup_settings_apply_preferences_without_enabling_or_restoring_session_stat
     assert!(runtime.engine.mixed_input());
     assert!(runtime.engine.pinyin_available());
     assert_eq!(runtime.startup_mode, Mode::English);
+    assert!(!runtime.allow_width_switch);
     assert_eq!(runtime.mode_switch, ModeSwitchShortcut::CtrlSpace);
     assert_eq!(runtime.candidate_width, 500);
     assert_eq!(runtime.candidate_zoom_steps, candidate::DEFAULT_ZOOM_STEPS);
@@ -406,7 +408,9 @@ fn startup_settings_apply_preferences_without_enabling_or_restoring_session_stat
 #[test]
 fn captured_preferences_exclude_current_mode_game_and_input_session_state() {
     let mut runtime = test_runtime();
+    runtime.allow_width_switch = false;
     let before = capture_preferences(&runtime);
+    assert!(!before.allow_width_switch);
     runtime.engine.set_enabled(true);
     let _discarded_raw_code = runtime.engine.toggle_mode();
     runtime.game_mode = true;
@@ -454,6 +458,7 @@ fn changed_preferences_save_and_reload_without_persisting_current_input_mode() {
         show_short_code: false,
         show_pronunciation: true,
     };
+    runtime.allow_width_switch = false;
     persist_preferences(&mut runtime);
 
     let reloaded = super::super::settings_files::load(&executable);
@@ -468,6 +473,7 @@ fn changed_preferences_save_and_reload_without_persisting_current_input_mode() {
             candidate_zoom_steps: 14,
             show_short_code: false,
             show_pronunciation: true,
+            allow_width_switch: false,
         }
     );
     assert_eq!(runtime.engine.mode(), Mode::Chinese);

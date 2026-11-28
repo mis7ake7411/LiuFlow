@@ -163,6 +163,7 @@ pub(super) struct Runtime {
     pub(super) dictionary_path: PathBuf,
     pub(super) startup_mode: Mode,
     pub(super) display_options: candidate::DisplayOptions,
+    pub(super) allow_width_switch: bool,
     pub(super) game_mode: bool,
     pub(super) game_mode_commands: GameModeCommandRecognizer,
     pub(super) main_window: HWND,
@@ -418,6 +419,7 @@ pub fn run() {
             dictionary_path: dictionary_path.clone(),
             startup_mode: Mode::Chinese,
             display_options: candidate::DisplayOptions::default(),
+            allow_width_switch: true,
             game_mode: false,
             game_mode_commands: GameModeCommandRecognizer::default(),
             main_window,
@@ -608,6 +610,7 @@ fn apply_startup_settings(runtime: &mut Runtime, settings: &Settings) -> i32 {
         show_short_code: settings.show_short_code,
         show_pronunciation: settings.show_pronunciation,
     };
+    runtime.allow_width_switch = settings.allow_width_switch;
     settings.candidate_zoom_steps
 }
 
@@ -624,6 +627,7 @@ fn capture_preferences(runtime: &Runtime) -> Settings {
         candidate_zoom_steps: runtime.candidate_zoom_preference_steps,
         show_short_code: runtime.display_options.show_short_code,
         show_pronunciation: runtime.display_options.show_pronunciation,
+        allow_width_switch: runtime.allow_width_switch,
     }
 }
 

@@ -17,6 +17,7 @@ fn missing_optional_fields_use_the_documented_defaults() {
     assert_eq!(settings.candidate_zoom_steps, 10);
     assert!(settings.show_short_code);
     assert!(!settings.show_pronunciation);
+    assert!(settings.allow_width_switch);
 }
 
 #[test]
@@ -30,6 +31,7 @@ fn all_nondefault_values_round_trip_as_stable_pretty_json() {
         candidate_zoom_steps: 30,
         show_short_code: false,
         show_pronunciation: true,
+        allow_width_switch: false,
     };
 
     let json = settings
@@ -48,7 +50,8 @@ fn all_nondefault_values_round_trip_as_stable_pretty_json() {
             "  \"candidate_width\": 500,\n",
             "  \"candidate_zoom_steps\": 30,\n",
             "  \"show_short_code\": false,\n",
-            "  \"show_pronunciation\": true\n",
+            "  \"show_pronunciation\": true,\n",
+            "  \"allow_width_switch\": false\n",
             "}"
         )
     );
@@ -103,6 +106,10 @@ fn unknown_keys_and_invalid_scalar_values_are_rejected_with_field_context() {
         (
             r#"{"version":1,"show_pronunciation":0}"#,
             "show_pronunciation",
+        ),
+        (
+            r#"{"version":1,"allow_width_switch":"false"}"#,
+            "allow_width_switch",
         ),
     ] {
         let error = Settings::from_json_str(json).unwrap_err();
