@@ -18,6 +18,9 @@ use liuflow::core::engine::{Command, Engine, QueryKind};
 
 use super::runtime::{Runtime, wide};
 
+mod opacity;
+pub(in crate::platform::windows) use opacity::set_opacity;
+
 pub(super) const DEFAULT_POPUP_WIDTH: i32 = 380;
 pub(super) const SHORT_POPUP_WIDTH: i32 = 320;
 pub(super) const LONG_POPUP_WIDTH: i32 = 500;
