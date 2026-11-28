@@ -36,6 +36,7 @@ pub enum Command {
     LongWindow,
     IncreaseZoom,
     DecreaseZoom,
+    OpenCustomDictionary,
     SimplifiedOutput,
     TraditionalOutput,
 }
@@ -336,6 +337,8 @@ fn comma_command(code: &str) -> Option<Command> {
         Some(Command::LongWindow)
     } else if code.eq_ignore_ascii_case(",,,version") {
         Some(Command::About)
+    } else if code.eq_ignore_ascii_case(",,,box") {
+        Some(Command::OpenCustomDictionary)
     } else if code.eq_ignore_ascii_case(",,,c") {
         Some(Command::SimplifiedOutput)
     } else if code.eq_ignore_ascii_case(",,,t") {

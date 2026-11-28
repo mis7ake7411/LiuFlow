@@ -29,6 +29,7 @@ const ID_EXIT: u32 = 4006;
 const ID_TOGGLE_GAME_MODE: u32 = 4007;
 const ID_SELECT_SIMPLIFIED_OUTPUT: u32 = 4008;
 const ID_SELECT_TRADITIONAL_OUTPUT: u32 = 4009;
+const ID_OPEN_CUSTOM_DICTIONARY: u32 = 4010;
 const TASKBAR_CREATED: &[u16] = &[
     84, 97, 115, 107, 98, 97, 114, 67, 114, 101, 97, 116, 101, 100, 0,
 ];
@@ -43,6 +44,7 @@ pub(super) enum TrayCommand {
     SelectSimplifiedOutput,
     SelectTraditionalOutput,
     ToggleMixedInput,
+    OpenCustomDictionary,
     Exit,
 }
 
@@ -261,7 +263,7 @@ fn menu_entries(
     mixed_input: bool,
     game_mode: bool,
     output_script: OutputScript,
-) -> [MenuEntry; 11] {
+) -> [MenuEntry; 12] {
     let toggle_label = if enabled {
         "停用 LiuFlow"
     } else {
@@ -289,6 +291,7 @@ fn menu_entries(
         MenuEntry::item(mixed_input_label, ID_TOGGLE_MIXED_INPUT, false),
         traditional_output,
         simplified_output,
+        MenuEntry::item("編輯自定詞庫", ID_OPEN_CUSTOM_DICTIONARY, false),
         MenuEntry::separator(),
         MenuEntry::item("退出", ID_EXIT, false),
     ]
@@ -326,6 +329,7 @@ pub(super) fn command_from_menu_id(id: u32) -> Option<TrayCommand> {
         ID_SELECT_SIMPLIFIED_OUTPUT => Some(TrayCommand::SelectSimplifiedOutput),
         ID_SELECT_TRADITIONAL_OUTPUT => Some(TrayCommand::SelectTraditionalOutput),
         ID_TOGGLE_MIXED_INPUT => Some(TrayCommand::ToggleMixedInput),
+        ID_OPEN_CUSTOM_DICTIONARY => Some(TrayCommand::OpenCustomDictionary),
         ID_EXIT => Some(TrayCommand::Exit),
         _ => None,
     }

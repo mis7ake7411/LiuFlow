@@ -189,6 +189,49 @@ fn comma_commands_dispatch_on_the_final_character_and_clear_composition() {
 }
 
 #[test]
+fn custom_dictionary_command_dispatches_on_the_final_character_without_committing_raw_code() {
+    let mut engine = engine();
+    let input = ",,,bOx";
+    let characters = input.chars().collect::<Vec<_>>();
+
+    for (index, character) in characters.iter().enumerate() {
+        let action = engine.process(Key::Character(*character));
+        assert!(!matches!(action, Action::Commit(_)), "{input}");
+        if index + 1 == characters.len() {
+            assert_eq!(
+                action,
+                Action::Command(Command::OpenCustomDictionary),
+                "{input}"
+            );
+        } else {
+            assert_eq!(action, Action::Updated, "{input}");
+        }
+    }
+
+    assert_eq!(engine.code(), None);
+    assert_eq!(engine.candidate_page_info(), (0, 0));
+}
+
+#[test]
+fn custom_dictionary_command_requires_enabled_chinese_mode() {
+    for (enabled, chinese_mode) in [(false, true), (true, false)] {
+        let mut engine = engine();
+        engine.set_enabled(enabled);
+        if !chinese_mode {
+            engine.toggle_mode();
+        }
+
+        for character in ",,,box".chars() {
+            assert_eq!(
+                engine.process(Key::Character(character)),
+                Action::PassThrough
+            );
+        }
+        assert_eq!(engine.code(), None);
+    }
+}
+
+#[test]
 fn output_script_commands_are_case_insensitive_and_change_the_active_script() {
     for (input, expected_command, initial_script, expected_script) in [
         (

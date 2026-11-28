@@ -22,6 +22,7 @@ use liuflow::core::engine::{Command, Engine, Mode, OutputScript};
 use super::{
     browser_focus, candidate,
     commit_queue::{EnqueueError, MAX_PENDING_COMMITS, PendingCommit, PendingCommitQueue},
+    custom_dictionary_editor,
     dictionary_files::{self, CustomJsonLoad},
     hook,
     input::{
@@ -51,6 +52,7 @@ const COMMAND_ID_INCREASE_ZOOM: usize = 4;
 const COMMAND_ID_DECREASE_ZOOM: usize = 5;
 const COMMAND_ID_SIMPLIFIED_OUTPUT: usize = 6;
 const COMMAND_ID_TRADITIONAL_OUTPUT: usize = 7;
+const COMMAND_ID_OPEN_CUSTOM_DICTIONARY: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ModeSwitchShortcut {
@@ -100,6 +102,7 @@ pub(super) fn command_message_id(command: Command) -> WPARAM {
         Command::DecreaseZoom => COMMAND_ID_DECREASE_ZOOM,
         Command::SimplifiedOutput => COMMAND_ID_SIMPLIFIED_OUTPUT,
         Command::TraditionalOutput => COMMAND_ID_TRADITIONAL_OUTPUT,
+        Command::OpenCustomDictionary => COMMAND_ID_OPEN_CUSTOM_DICTIONARY,
     }
 }
 
@@ -112,6 +115,7 @@ fn command_from_message_id(message_id: WPARAM) -> Option<Command> {
         COMMAND_ID_DECREASE_ZOOM => Some(Command::DecreaseZoom),
         COMMAND_ID_SIMPLIFIED_OUTPUT => Some(Command::SimplifiedOutput),
         COMMAND_ID_TRADITIONAL_OUTPUT => Some(Command::TraditionalOutput),
+        COMMAND_ID_OPEN_CUSTOM_DICTIONARY => Some(Command::OpenCustomDictionary),
         _ => None,
     }
 }
@@ -147,6 +151,8 @@ const WINDOW_TITLE: &[u16] = &[
 
 pub(super) struct Runtime {
     pub(super) engine: Engine,
+    pub(super) executable_path: PathBuf,
+    pub(super) dictionary_path: PathBuf,
     pub(super) game_mode: bool,
     pub(super) game_mode_commands: GameModeCommandRecognizer,
     pub(super) main_window: HWND,
@@ -362,6 +368,8 @@ pub fn run() {
 
         let runtime = Runtime {
             engine: Engine::new(dictionary),
+            executable_path,
+            dictionary_path: dictionary_path.clone(),
             game_mode: false,
             game_mode_commands: GameModeCommandRecognizer::default(),
             main_window,
@@ -605,9 +613,7 @@ unsafe extern "system" fn window_proc(
                     ID_MODE => toggle_input_mode(),
                     ID_MIXED_INPUT => toggle_mixed_input(),
                     ID_MODE_SWITCH_SHORTCUT => toggle_mode_switch_shortcut(),
-                    ID_EXIT => unsafe {
-                        DestroyWindow(window);
-                    },
+                    ID_EXIT => request_exit(window),
                     _ => {}
                 }
             }
@@ -663,7 +669,9 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_CLOSE => {
-            unsafe { DestroyWindow(window) };
+            if custom_dictionary_editor::close() {
+                unsafe { DestroyWindow(window) };
+            }
             0
         }
         WM_DESTROY => {
@@ -688,6 +696,7 @@ unsafe extern "system" fn window_proc(
 
 fn execute_command(command: Command) {
     let mut show_about = false;
+    let mut open_custom_dictionary = false;
     RUNTIME.with(|state| {
         let mut state = state.borrow_mut();
         let Some(runtime) = state.as_mut() else {
@@ -728,6 +737,9 @@ fn execute_command(command: Command) {
             Command::SimplifiedOutput | Command::TraditionalOutput => {
                 runtime.status = output_script_status(runtime.engine.output_script()).to_owned();
             }
+            Command::OpenCustomDictionary => {
+                open_custom_dictionary = true;
+            }
         }
     });
     refresh_window();
@@ -735,6 +747,9 @@ fn execute_command(command: Command) {
         unsafe {
             show_message("LiuFlow 0.1.0\nWindows 中文輸入輔助工具。", "關於 LiuFlow");
         }
+    }
+    if open_custom_dictionary {
+        open_custom_dictionary_editor();
     }
 }
 
@@ -765,10 +780,83 @@ fn dispatch_tray_command(command: TrayCommand, window: HWND) {
         TrayCommand::SelectSimplifiedOutput => select_output_script(OutputScript::Simplified),
         TrayCommand::SelectTraditionalOutput => select_output_script(OutputScript::Traditional),
         TrayCommand::ToggleMixedInput => toggle_mixed_input(),
-        TrayCommand::Exit => unsafe {
-            DestroyWindow(window);
-        },
+        TrayCommand::OpenCustomDictionary => open_custom_dictionary_editor(),
+        TrayCommand::Exit => request_exit(window),
     }
+}
+
+fn request_exit(window: HWND) {
+    unsafe {
+        PostMessageW(window, WM_CLOSE, 0, 0);
+    }
+}
+
+fn open_custom_dictionary_editor() {
+    let paths = RUNTIME.with(|state| {
+        state
+            .borrow()
+            .as_ref()
+            .map(|runtime| (runtime.main_window, runtime.executable_path.clone()))
+    });
+    let Some((owner, executable_path)) = paths else {
+        return;
+    };
+    let path = dictionary_files::custom_dictionary_path(&executable_path);
+    if let Err(error) =
+        custom_dictionary_editor::open(owner, &path, reload_custom_dictionary_after_save)
+    {
+        let message = format!("無法開啟自定詞庫編輯器：{error}");
+        RUNTIME.with(|state| {
+            if let Some(runtime) = state.borrow_mut().as_mut() {
+                runtime.status = message.clone();
+            }
+        });
+        refresh_window();
+        unsafe { show_message(&message, "LiuFlow：自定詞庫") };
+    }
+}
+
+fn reload_custom_dictionary_after_save() -> Result<(), String> {
+    let result = RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let runtime = state
+            .as_mut()
+            .ok_or_else(|| "LiuFlow 已結束，無法重新載入字庫".to_owned())?;
+        reload_dictionary_state(runtime)
+    });
+    if let Err(error) = &result {
+        RUNTIME.with(|state| {
+            if let Some(runtime) = state.borrow_mut().as_mut() {
+                runtime.status = format!("自定詞庫已儲存，但未能即時套用：{error}");
+            }
+        });
+    }
+    refresh_window();
+    result
+}
+
+fn reload_dictionary_state(runtime: &mut Runtime) -> Result<(), String> {
+    let loaded =
+        dictionary_files::load_with_custom_json(&runtime.dictionary_path, &runtime.executable_path)
+            .map_err(|error| format!("重新載入基本字庫失敗：{error}"))?;
+    match loaded.custom_json {
+        CustomJsonLoad::Loaded { .. } => {}
+        CustomJsonLoad::Absent { path } => {
+            return Err(format!("儲存後找不到自定詞庫：{}", path.display()));
+        }
+        CustomJsonLoad::Ignored { path, reason } => {
+            return Err(format!(
+                "重新載入自定詞庫失敗：{}：{reason}",
+                path.display()
+            ));
+        }
+    }
+    runtime.engine.replace_dictionary(loaded.dictionary);
+    runtime.target = None;
+    runtime.focus_passthrough.reset();
+    runtime.game_mode_commands.reset();
+    runtime.status = "自定詞庫已儲存並即時套用。".to_owned();
+    Ok(())
 }
 
 fn select_output_script(script: OutputScript) {

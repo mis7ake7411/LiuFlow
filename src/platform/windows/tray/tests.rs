@@ -42,6 +42,27 @@ fn tray_menu_ids_map_to_distinct_tray_actions() {
 }
 
 #[test]
+fn custom_dictionary_menu_item_is_present_before_exit_and_maps_to_its_action() {
+    assert_eq!(
+        command_from_menu_id(ID_OPEN_CUSTOM_DICTIONARY),
+        Some(TrayCommand::OpenCustomDictionary)
+    );
+
+    let entries = menu_entries(true, Mode::Chinese, false, false, OutputScript::Traditional);
+    let custom_dictionary_index = entries
+        .iter()
+        .position(|entry| entry.id == ID_OPEN_CUSTOM_DICTIONARY)
+        .expect("custom dictionary menu item should be present");
+    let exit_index = entries
+        .iter()
+        .position(|entry| entry.id == ID_EXIT)
+        .expect("exit menu item should be present");
+
+    assert_eq!(entries[custom_dictionary_index].label, "編輯自定詞庫");
+    assert!(custom_dictionary_index < exit_index);
+}
+
+#[test]
 fn mode_menu_items_are_present_and_only_the_current_mode_is_checked() {
     for (mode, chinese_checked, english_checked) in
         [(Mode::Chinese, true, false), (Mode::English, false, true)]

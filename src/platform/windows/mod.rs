@@ -1,6 +1,7 @@
 mod browser_focus;
 mod candidate;
 mod commit_queue;
+mod custom_dictionary_editor;
 mod custom_dictionary_storage;
 mod dictionary_files;
 mod hook;

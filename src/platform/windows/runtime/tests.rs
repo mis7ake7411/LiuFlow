@@ -3,12 +3,18 @@ use liuflow::core::{
     dictionary::Dictionary,
     engine::{Action, Key, OutputScript},
 };
+use std::{
+    fs,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 fn test_runtime() -> Runtime {
     let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
         .expect("test dictionary should be valid");
     Runtime {
         engine: Engine::new(dictionary),
+        executable_path: PathBuf::new(),
+        dictionary_path: PathBuf::new(),
         game_mode: false,
         game_mode_commands: GameModeCommandRecognizer::default(),
         main_window: 0,
@@ -38,6 +44,94 @@ fn test_runtime() -> Runtime {
         tray: tray::TrayIcon::new(0),
         tray_status: None,
     }
+}
+
+struct ReloadTestDirectory(PathBuf);
+
+impl ReloadTestDirectory {
+    fn new() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "liuflow-runtime-reload-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("cannot create runtime test directory: {error}"),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ReloadTestDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn saved_custom_dictionary_reloads_without_losing_mode_or_queued_text() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let base = directory.path().join("liu.json");
+    fs::write(&base, r#"{"chardefs":{"a":["啊"]}}"#).unwrap();
+    fs::write(directory.path().join("custom.json"), r#"{"a":["呀"]}"#).unwrap();
+
+    let mut runtime = test_runtime();
+    runtime.executable_path = executable;
+    runtime.dictionary_path = base;
+    runtime.engine.set_enabled(true);
+    runtime.engine.set_mixed_input(true);
+    runtime.engine.set_output_script(OutputScript::Simplified);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    let previous_target = FocusTarget::win32(1, 2, 3);
+    runtime.target = Some(previous_target);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target: previous_target,
+                text: "已排隊".to_owned(),
+            },
+            || Ok(()),
+        )
+        .unwrap();
+
+    reload_dictionary_state(&mut runtime).expect("saved custom dictionary should reload");
+
+    assert!(runtime.engine.enabled());
+    assert!(runtime.engine.mixed_input());
+    assert_eq!(runtime.engine.output_script(), OutputScript::Simplified);
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.target, None);
+    assert_eq!(runtime.pending_commits.pop_front().unwrap().text, "已排隊");
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    assert_eq!(runtime.engine.candidates().unwrap(), ["啊", "呀"]);
+}
+
+#[test]
+fn invalid_custom_dictionary_does_not_replace_current_engine_entries() {
+    let directory = ReloadTestDirectory::new();
+    let mut runtime = test_runtime();
+    runtime.executable_path = directory.path().join("liuflow.exe");
+    runtime.dictionary_path = directory.path().join("liu.json");
+    fs::write(&runtime.dictionary_path, r#"{"chardefs":{"a":["new"]}}"#).unwrap();
+    fs::write(directory.path().join("custom.json"), "{invalid").unwrap();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+
+    let error = reload_dictionary_state(&mut runtime).expect_err("invalid custom JSON must fail");
+
+    assert!(error.contains("custom.json"));
+    assert_eq!(runtime.engine.code(), Some("a"));
+    assert_eq!(runtime.engine.candidates().unwrap(), ["啊"]);
 }
 
 #[test]
@@ -112,11 +206,12 @@ fn app_command_message_ids_round_trip_without_accepting_unknown_ids() {
         (Command::DecreaseZoom, 5),
         (Command::SimplifiedOutput, 6),
         (Command::TraditionalOutput, 7),
+        (Command::OpenCustomDictionary, 8),
     ] {
         assert_eq!(command_message_id(command), id);
         assert_eq!(command_from_message_id(id), Some(command));
     }
-    for unknown_id in [0, 8, 9] {
+    for unknown_id in [0, 9] {
         assert_eq!(command_from_message_id(unknown_id), None);
     }
 }

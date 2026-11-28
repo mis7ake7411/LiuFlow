@@ -11,6 +11,10 @@ use liuflow::core::engine::Command;
 #[test]
 fn popup_width_tracks_short_and_long_window_commands() {
     assert_eq!(candidate_width_for_command(Command::About), None);
+    assert_eq!(
+        candidate_width_for_command(Command::OpenCustomDictionary),
+        None
+    );
     assert_eq!(candidate_width_for_command(Command::SimplifiedOutput), None);
     assert_eq!(
         candidate_width_for_command(Command::TraditionalOutput),
