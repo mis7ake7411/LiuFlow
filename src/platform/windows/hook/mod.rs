@@ -511,5 +511,4 @@ fn shift_toggle_decision(
 }
 
 #[cfg(test)]
-#[path = "hook/tests.rs"]
 mod tests;

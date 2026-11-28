@@ -1017,5 +1017,4 @@ fn is_button_click(wparam: WPARAM, lparam: LPARAM, button: HWND) -> bool {
 }
 
 #[cfg(test)]
-#[path = "runtime/tests.rs"]
 mod tests;
