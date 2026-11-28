@@ -409,3 +409,233 @@ fn short_code_and_pronunciation_options_apply_to_liu_same_sound_and_zhuyin_rows(
         assert_eq!(hidden_row, &format!("0. {candidate}"));
     }
 }
+
+#[test]
+fn popup_geometry_fits_measured_text_with_scaled_padding_and_keeps_width_cap() {
+    let maximum = popup_geometry(SHORT_POPUP_WIDTH, 15);
+    assert_eq!(
+        super::fit_popup_geometry(maximum, 70, 30),
+        super::PopupGeometry {
+            popup_width: 100,
+            popup_height: 60,
+            inset: 15,
+            cursor_offset_x: 18,
+            cursor_offset_y: 27,
+            label_width: 70,
+            label_height: 30,
+        }
+    );
+
+    let capped = super::fit_popup_geometry(maximum, 10_000, 500);
+    assert_eq!(capped.popup_width, maximum.popup_width);
+    assert_eq!(capped.label_height, maximum.label_height);
+    assert_eq!(capped.label_width, maximum.label_width);
+    assert_eq!(capped.popup_height, maximum.popup_height);
+    let long_maximum = popup_geometry(LONG_POPUP_WIDTH, 15);
+    assert_eq!(
+        super::fit_popup_geometry(long_maximum, 10_000, 30).popup_width,
+        long_maximum.popup_width
+    );
+}
+
+fn create_test_font(height: i32) -> HFONT {
+    let mut log_font: LOGFONTW = unsafe { zeroed() };
+    log_font.lfHeight = height;
+    log_font.lfWeight = 400;
+    for (target, source) in log_font
+        .lfFaceName
+        .iter_mut()
+        .zip("Segoe UI".encode_utf16())
+    {
+        *target = source;
+    }
+    let font = unsafe { super::CreateFontIndirectW(&log_font) };
+    assert_ne!(font, 0, "Segoe UI test font should be created");
+    font
+}
+
+fn selected_font_height(label: windows_sys::Win32::Foundation::HWND) -> i32 {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetDC, GetTextMetricsW, ReleaseDC, SelectObject, TEXTMETRICW,
+    };
+
+    let device_context = unsafe { GetDC(label) };
+    assert_ne!(device_context, 0, "hidden label should provide a DC");
+    let font = unsafe { super::SendMessageW(label, super::WM_GETFONT, 0, 0) as HFONT };
+    let previous_font = unsafe { SelectObject(device_context, font as HGDIOBJ) };
+    let mut metrics: TEXTMETRICW = unsafe { zeroed() };
+    let measured = unsafe { GetTextMetricsW(device_context, &mut metrics) };
+    unsafe {
+        if previous_font != 0 {
+            SelectObject(device_context, previous_font);
+        }
+        ReleaseDC(label, device_context);
+    }
+    assert_ne!(
+        measured, 0,
+        "current label font metrics should be available"
+    );
+    metrics.tmHeight
+}
+
+struct HiddenCandidateLabel {
+    window: windows_sys::Win32::Foundation::HWND,
+    label: windows_sys::Win32::Foundation::HWND,
+    base_font: HFONT,
+    zoom_font: HFONT,
+}
+
+impl HiddenCandidateLabel {
+    fn new() -> Self {
+        let (window, label) = unsafe { super::create(0, 0) };
+        let mut hidden = Self {
+            window,
+            label,
+            base_font: 0,
+            zoom_font: 0,
+        };
+        assert_ne!(hidden.window, 0, "hidden STATIC popup should be created");
+        assert_ne!(hidden.label, 0, "hidden STATIC label should be created");
+        hidden.base_font = create_test_font(-16);
+        hidden.zoom_font = create_test_font(-24);
+        hidden.set_font(hidden.zoom_font);
+        hidden
+    }
+
+    fn set_font(&self, font: HFONT) {
+        unsafe {
+            super::SendMessageW(self.label, super::WM_SETFONT, font as _, 0);
+        }
+    }
+
+    fn set_text(&self, text: &[u16]) {
+        unsafe {
+            super::SetWindowTextW(self.label, text.as_ptr());
+        }
+    }
+}
+
+impl Drop for HiddenCandidateLabel {
+    fn drop(&mut self) {
+        unsafe {
+            if self.window != 0 {
+                windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.window);
+            }
+            if self.base_font != 0 {
+                DeleteObject(self.base_font as HGDIOBJ);
+            }
+            if self.zoom_font != 0 {
+                DeleteObject(self.zoom_font as HGDIOBJ);
+            }
+        }
+    }
+}
+
+#[test]
+fn hidden_static_measurement_fits_rows_wraps_at_width_cap_and_uses_label_font() {
+    let hidden = HiddenCandidateLabel::new();
+    let maximum = popup_geometry(SHORT_POPUP_WIDTH, 15);
+
+    let sample = super::wide("MMMMMMMM");
+    hidden.set_font(hidden.base_font);
+    let base_height = selected_font_height(hidden.label);
+    let base_size = super::measure_static_text(hidden.label, &sample, maximum.label_width)
+        .expect("base font should be measurable");
+    hidden.set_font(hidden.zoom_font);
+    let zoom_height = selected_font_height(hidden.label);
+    let zoom_size = super::measure_static_text(hidden.label, &sample, maximum.label_width)
+        .expect("current label font should be measurable");
+    assert!(
+        zoom_size.0 > base_size.0,
+        "base={base_size:?}, zoom={zoom_size:?}"
+    );
+    assert!(zoom_size.1 > base_size.1);
+    assert!(zoom_height > base_height);
+    assert_eq!(
+        unsafe { super::SendMessageW(hidden.label, super::WM_GETFONT, 0, 0) as HFONT },
+        hidden.zoom_font
+    );
+
+    let mut one_engine = candidate_engine(&["甲"], false);
+    type_code(&mut one_engine, "a");
+    let one_lines = composition_lines(&one_engine, DisplayOptions::default());
+    let one_text = super::wide(&one_lines.join("\r\n"));
+    hidden.set_text(&one_text);
+    let one = super::fit_geometry_to_label_text(hidden.label, &one_text, maximum)
+        .expect("one row should be measurable with the current font");
+    assert!(one.popup_width < maximum.popup_width);
+    assert!(one.popup_height < maximum.popup_height);
+
+    let six_candidates = ["甲", "乙", "丙", "丁", "戊", "己"];
+    let six_sound_source = "VERSION_0.01\na b z 6 3\nㄅ ㄆ ㄗ ˊ ˇ\na 甲 乙 丙 丁 戊 己\n";
+    let mut full_engine = candidate_engine_for_code("a", &six_candidates, Some(six_sound_source));
+    type_code(&mut full_engine, "'a");
+    assert_eq!(full_engine.process(Key::Space), Action::Updated);
+    let full_lines = composition_lines(&full_engine, DisplayOptions::default());
+    assert_eq!(
+        full_lines
+            .iter()
+            .filter(|line| line.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
+            .count(),
+        6
+    );
+    assert!(
+        full_lines
+            .last()
+            .is_some_and(|line| line.contains("數字選字"))
+    );
+
+    let full_text = super::wide(&full_lines.join("\r\n"));
+    hidden.set_text(&full_text);
+    let full = super::fit_geometry_to_label_text(hidden.label, &full_text, maximum)
+        .expect("six rows and their hint should fit the safe width");
+    assert!(full.popup_width <= maximum.popup_width);
+    assert!(full.popup_height > one.popup_height);
+    assert!(
+        full.label_height < maximum.label_height,
+        "six rows and the hint should fit the existing safe height"
+    );
+
+    let wrap_text = format!("0. {}", "候選 ".repeat(300));
+    let wrap_wide = super::wide(&wrap_text);
+    hidden.set_text(&wrap_wide);
+    let (_, wrapped_height) =
+        super::measure_static_text(hidden.label, &wrap_wide, maximum.label_width)
+            .expect("wrapped text should be measurable");
+    let unwrapped_height = super::measure_static_text(
+        hidden.label,
+        &wrap_wide,
+        maximum.label_width.saturating_mul(100),
+    )
+    .expect("unwrapped comparison should be measurable")
+    .1;
+    let wrapped = super::fit_geometry_to_label_text(hidden.label, &wrap_wide, maximum)
+        .expect("wrapped text should produce bounded popup geometry");
+    assert!(wrapped_height > unwrapped_height);
+    assert_eq!(wrapped.popup_width, maximum.popup_width);
+    assert_eq!(wrapped.popup_height, maximum.popup_height);
+    assert_eq!(wrapped.label_height, maximum.label_height);
+    assert!(
+        super::fit_geometry_to_label_text(0, &wrap_wide, maximum).is_none(),
+        "measurement failure should be available for safe-size fallback"
+    );
+
+    let oversized_word = super::wide(&format!("0. {} tail", "W".repeat(200)));
+    hidden.set_text(&oversized_word);
+    assert!(
+        super::fit_geometry_to_label_text(hidden.label, &oversized_word, maximum).is_none(),
+        "an overwide word should fall back to the existing safe geometry"
+    );
+
+    let prefix_text = super::wide("A&B");
+    let plain_text = super::wide("AB");
+    assert_eq!(
+        super::measure_static_text(hidden.label, &prefix_text, maximum.label_width)
+            .expect("prefix text should be measurable")
+            .0,
+        super::measure_static_text(hidden.label, &plain_text, maximum.label_width)
+            .expect("plain text should be measurable")
+            .0,
+        "measurement should preserve STATIC accelerator-prefix behavior"
+    );
+}

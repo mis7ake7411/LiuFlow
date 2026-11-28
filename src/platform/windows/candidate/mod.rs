@@ -1,10 +1,11 @@
 use std::mem::{size_of, zeroed};
 
 use windows_sys::Win32::{
-    Foundation::{HINSTANCE, HWND, POINT},
+    Foundation::{HINSTANCE, HWND, POINT, RECT},
     Graphics::Gdi::{
-        CreateFontIndirectW, DeleteObject, GetObjectW, GetStockObject, HFONT, HGDIOBJ, LOGFONTW,
-        SYSTEM_FONT,
+        CreateFontIndirectW, DT_CALCRECT, DT_SINGLELINE, DT_WORDBREAK, DeleteObject, DrawTextW,
+        GetDC, GetObjectW, GetStockObject, HDC, HFONT, HGDIOBJ, LOGFONTW, ReleaseDC, SYSTEM_FONT,
+        SelectObject,
     },
     UI::WindowsAndMessaging::{
         CreateWindowExW, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -374,30 +375,26 @@ pub(super) fn refresh(runtime: &Runtime) {
     if runtime.candidate_window == 0 || runtime.candidate_label == 0 {
         return;
     }
-    let geometry = popup_geometry(runtime.candidate_width, runtime.candidate_zoom_steps);
-    resize_label(runtime, geometry);
     let Some(_) = runtime.engine.code() else {
         unsafe {
-            SetWindowPos(
-                runtime.candidate_window,
-                HWND_TOPMOST,
-                0,
-                0,
-                geometry.popup_width,
-                geometry.popup_height,
-                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
-            );
             ShowWindow(runtime.candidate_window, SW_HIDE);
         }
         return;
     };
 
+    let maximum = popup_geometry(runtime.candidate_width, runtime.candidate_zoom_steps);
     let lines = composition_lines(&runtime.engine, runtime.display_options);
+    let text = lines.join("\r\n");
+    let wide_text = wide(&text);
+    unsafe {
+        SetWindowTextW(runtime.candidate_label, wide_text.as_ptr());
+    }
+    let geometry =
+        fit_geometry_to_label_text(runtime.candidate_label, &wide_text, maximum).unwrap_or(maximum);
+    resize_label(runtime, geometry);
 
-    let text = wide(&lines.join("\r\n"));
     let mut point: POINT = unsafe { zeroed() };
     unsafe {
-        SetWindowTextW(runtime.candidate_label, text.as_ptr());
         if windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) != 0 {
             SetWindowPos(
                 runtime.candidate_window,
@@ -421,6 +418,135 @@ pub(super) fn refresh(runtime: &Runtime) {
             ShowWindow(runtime.candidate_window, SW_SHOWNOACTIVATE);
         }
     }
+}
+
+fn fit_popup_geometry(
+    mut maximum: PopupGeometry,
+    text_width: i32,
+    text_height: i32,
+) -> PopupGeometry {
+    let padding = maximum.inset.saturating_mul(2);
+    let label_width = text_width.max(1).min(maximum.label_width.max(1));
+    maximum.label_width = label_width;
+    maximum.label_height = text_height.max(1).min(maximum.label_height.max(1));
+    maximum.popup_width = label_width.saturating_add(padding).min(maximum.popup_width);
+    maximum.popup_height = maximum
+        .label_height
+        .saturating_add(padding)
+        .min(maximum.popup_height);
+    maximum
+}
+
+fn fit_geometry_to_label_text(
+    label: HWND,
+    text: &[u16],
+    maximum: PopupGeometry,
+) -> Option<PopupGeometry> {
+    let (text_width, text_height) = measure_static_text(label, text, maximum.label_width)?;
+    Some(fit_popup_geometry(maximum, text_width, text_height))
+}
+
+fn measure_static_text(label: HWND, text: &[u16], maximum_width: i32) -> Option<(i32, i32)> {
+    if label == 0 || text.is_empty() || text.len() > i32::MAX as usize {
+        return None;
+    }
+    let text_length = text.len() - usize::from(text.last() == Some(&0));
+    if text_length == 0 {
+        return None;
+    }
+
+    let device_context = unsafe { GetDC(label) };
+    if device_context == 0 {
+        return None;
+    }
+
+    let font = unsafe { SendMessageW(label, WM_GETFONT, 0, 0) as HFONT };
+    let previous_font = if font == 0 {
+        0
+    } else {
+        unsafe { SelectObject(device_context, font as HGDIOBJ) }
+    };
+    let font_selected = font == 0 || (previous_font != 0 && previous_font as isize != -1);
+    let measurement = if font_selected {
+        unsafe {
+            measure_static_text_in_dc(device_context, text, text_length, maximum_width.max(1))
+        }
+    } else {
+        None
+    };
+    if previous_font != 0 && previous_font as isize != -1 {
+        unsafe { SelectObject(device_context, previous_font) };
+    }
+    unsafe { ReleaseDC(label, device_context) };
+    measurement
+}
+
+unsafe fn measure_static_text_in_dc(
+    device_context: HDC,
+    text: &[u16],
+    text_length: usize,
+    maximum_width: i32,
+) -> Option<(i32, i32)> {
+    let mut natural_width = 0;
+    let mut line_start = 0;
+    let mut cursor = 0;
+    while cursor <= text_length {
+        if cursor == text_length || text[cursor] == b'\r' as u16 || text[cursor] == b'\n' as u16 {
+            if cursor > line_start {
+                let line_length = i32::try_from(cursor - line_start).ok()?;
+                let mut bounds = RECT {
+                    left: 0,
+                    top: 0,
+                    right: maximum_width,
+                    bottom: 0,
+                };
+                let drawn = unsafe {
+                    DrawTextW(
+                        device_context,
+                        text[line_start..cursor].as_ptr(),
+                        line_length,
+                        &mut bounds,
+                        DT_CALCRECT | DT_SINGLELINE,
+                    )
+                };
+                if drawn <= 0 {
+                    return None;
+                }
+                natural_width = natural_width.max(bounds.right);
+            }
+
+            if cursor < text_length
+                && text[cursor] == b'\r' as u16
+                && cursor + 1 < text_length
+                && text[cursor + 1] == b'\n' as u16
+            {
+                cursor += 1;
+            }
+            line_start = cursor + 1;
+        }
+        cursor += 1;
+    }
+
+    let content_width = natural_width.max(1).min(maximum_width.max(1));
+    let mut bounds = RECT {
+        left: 0,
+        top: 0,
+        right: content_width,
+        bottom: 0,
+    };
+    let drawn = unsafe {
+        DrawTextW(
+            device_context,
+            text.as_ptr(),
+            i32::try_from(text_length).ok()?,
+            &mut bounds,
+            DT_CALCRECT | DT_WORDBREAK,
+        )
+    };
+    if drawn <= 0 || bounds.bottom <= 0 || bounds.right > maximum_width {
+        return None;
+    }
+    Some((content_width, bounds.bottom))
 }
 
 #[cfg(test)]
