@@ -1,13 +1,13 @@
 use std::{cell::RefCell, mem::zeroed, path::PathBuf, ptr::null};
 
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{COLOR_WINDOW, UpdateWindow},
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem, GetMessageW,
-        HHOOK, LoadCursorW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SetWindowTextW,
-        ShowWindow, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WNDCLASSW, WS_CHILD,
+        HHOOK, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL,
+        SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WNDCLASSW, WS_CHILD,
         WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     },
 };
@@ -17,7 +17,11 @@ use liuflow::core::{
     engine::{Engine, Mode},
 };
 
-use super::{candidate, hook};
+use super::{
+    candidate,
+    commit_queue::{EnqueueError, MAX_PENDING_COMMITS, PendingCommit, PendingCommitQueue},
+    hook,
+};
 
 const ID_TOGGLE: usize = 1001;
 const ID_EXIT: usize = 1002;
@@ -50,7 +54,8 @@ pub(super) struct Runtime {
     pub(super) candidate_label: HWND,
     pub(super) hook: HHOOK,
     pub(super) target: Option<FocusTarget>,
-    pub(super) pending_commit: Option<(FocusTarget, String)>,
+    pub(super) pending_commits: PendingCommitQueue<FocusTarget>,
+    pub(super) pending_commit_warning: Option<String>,
     pub(super) swallowed_keys: [bool; 256],
     pub(super) modifier_keys_down: [bool; 256],
     pub(super) shift_taps: hook::ShiftTapTracker,
@@ -212,7 +217,8 @@ pub fn run() {
             candidate_label,
             hook: 0,
             target: None,
-            pending_commit: None,
+            pending_commits: PendingCommitQueue::default(),
+            pending_commit_warning: None,
             swallowed_keys: [false; 256],
             modifier_keys_down: [false; 256],
             shift_taps: hook::ShiftTapTracker::default(),
@@ -373,7 +379,7 @@ unsafe extern "system" fn window_proc(
         WM_DESTROY => {
             RUNTIME.with(|state| {
                 if let Some(mut runtime) = state.borrow_mut().take() {
-                    runtime.pending_commit = None;
+                    clear_pending_commits(&mut runtime);
                     hook::uninstall(runtime.hook);
                 }
             });
@@ -385,23 +391,20 @@ unsafe extern "system" fn window_proc(
 }
 
 fn submit_pending() {
-    let pending = RUNTIME.with(|state| {
-        state
-            .borrow_mut()
-            .as_mut()
-            .and_then(|runtime| runtime.pending_commit.take())
-    });
-    let Some((target, text)) = pending else {
-        return;
-    };
-
-    let result = super::send_text::send_text(target, &text);
-    RUNTIME.with(|state| {
-        let mut state = state.borrow_mut();
-        let Some(runtime) = state.as_mut() else {
-            return;
+    let mut final_status = None;
+    loop {
+        let pending = RUNTIME.with(|state| {
+            state
+                .borrow_mut()
+                .as_mut()
+                .and_then(|runtime| runtime.pending_commits.pop_front())
+        });
+        let Some(pending) = pending else {
+            break;
         };
-        runtime.status = match result {
+
+        let result = super::send_text::send_text(pending.target, &pending.text);
+        final_status = Some(match result {
             Ok(()) => "文字已送出。".to_owned(),
             Err(super::send_text::SendError::Partial(count, expected)) => {
                 format!("送字結果不完整（{count}/{expected} 個輸入事件）；未自動重送。")
@@ -409,9 +412,59 @@ fn submit_pending() {
             Err(super::send_text::SendError::StaleTarget) => {
                 "送字前焦點已變更，已取消且未重送。".to_owned()
             }
-        };
-    });
+        });
+    }
+    if let Some(final_status) = final_status {
+        RUNTIME.with(|state| {
+            let mut state = state.borrow_mut();
+            if let Some(runtime) = state.as_mut() {
+                runtime.status =
+                    commit_batch_status(final_status, runtime.pending_commit_warning.take());
+            }
+        });
+    }
     refresh_window();
+}
+
+fn commit_batch_status(final_status: String, warning: Option<String>) -> String {
+    warning.unwrap_or(final_status)
+}
+
+pub(super) fn enqueue_commit(
+    runtime: &mut Runtime,
+    target: FocusTarget,
+    text: String,
+    queued_status: &str,
+) {
+    let result = runtime
+        .pending_commits
+        .enqueue(PendingCommit { target, text }, || {
+            let posted = unsafe { PostMessageW(runtime.main_window, WM_SUBMIT, 0, 0) };
+            if posted == 0 {
+                Err(unsafe { GetLastError() })
+            } else {
+                Ok(())
+            }
+        });
+    runtime.status = match result {
+        Ok(()) => queued_status.to_owned(),
+        Err(EnqueueError::Full) => {
+            let message =
+                format!("送字佇列已滿（最多 {MAX_PENDING_COMMITS} 筆）；本次已取消且未重送。");
+            runtime.pending_commit_warning = Some(message.clone());
+            message
+        }
+        Err(EnqueueError::PostFailed(error)) => {
+            let message = format!("無法排入送字作業（Windows 錯誤碼 {error}）；已取消且未重送。");
+            runtime.pending_commit_warning = Some(message.clone());
+            message
+        }
+    };
+}
+
+fn clear_pending_commits(runtime: &mut Runtime) {
+    runtime.pending_commits.clear();
+    runtime.pending_commit_warning = None;
 }
 
 fn toggle_enabled() {
@@ -425,7 +478,7 @@ fn toggle_enabled() {
         if runtime.engine.enabled() {
             runtime.engine.set_enabled(false);
             runtime.target = None;
-            runtime.pending_commit = None;
+            clear_pending_commits(runtime);
             runtime.status = "已停用。".to_owned();
             hook::uninstall(runtime.hook);
             runtime.hook = 0;
@@ -457,7 +510,7 @@ fn toggle_input_mode() {
         runtime.shift_taps.invalidate_pending();
         let _discarded_raw_code = runtime.engine.toggle_mode();
         runtime.target = None;
-        runtime.pending_commit = None;
+        clear_pending_commits(runtime);
         runtime.status = match runtime.engine.mode() {
             Mode::Chinese => "已切換至中文模式。".to_owned(),
             Mode::English => "已切換至英文模式。".to_owned(),
@@ -476,7 +529,7 @@ fn toggle_mixed_input() {
         let mixed_input = !runtime.engine.mixed_input();
         runtime.engine.set_mixed_input(mixed_input);
         runtime.target = None;
-        runtime.pending_commit = None;
+        clear_pending_commits(runtime);
         runtime.status = if mixed_input {
             "混合輸入已開啟。".to_owned()
         } else {
@@ -514,5 +567,19 @@ mod tests {
         ));
         assert!(!is_button_click(ID_MODE as WPARAM, 0, button));
         assert!(!is_button_click(click_command, button as LPARAM, 0));
+    }
+
+    #[test]
+    fn queue_rejection_warning_takes_precedence_over_last_send_result() {
+        let warning = "送字佇列已滿；本次已取消且未重送。".to_owned();
+
+        assert_eq!(
+            commit_batch_status("文字已送出。".to_owned(), Some(warning.clone())),
+            warning
+        );
+        assert_eq!(
+            commit_batch_status("送字結果不完整。".to_owned(), None),
+            "送字結果不完整。"
+        );
     }
 }

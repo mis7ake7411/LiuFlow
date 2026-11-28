@@ -24,7 +24,7 @@ use windows_sys::Win32::{
 use liuflow::core::engine::{Action, Key};
 
 use super::{
-    runtime::{FocusTarget, RUNTIME, WM_REFRESH, WM_SUBMIT},
+    runtime::{FocusTarget, RUNTIME, WM_REFRESH},
     send_text::INJECTION_TAG,
 };
 
@@ -182,22 +182,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 let target = runtime.target.take();
                 match target {
                     Some(target) if current_focus_target() == Some(target) => {
-                        if runtime.pending_commit.is_some() {
-                            runtime.status = "送字佇列忙碌；本次已取消且未重送。".to_owned();
-                        } else {
-                            runtime.pending_commit = Some((target, text));
-                            let posted =
-                                unsafe { PostMessageW(runtime.main_window, WM_SUBMIT, 0, 0) };
-                            if posted == 0 {
-                                let error = unsafe { GetLastError() };
-                                runtime.pending_commit = None;
-                                runtime.status = format!(
-                                    "無法排入送字作業（Windows 錯誤碼 {error}）；已取消且未重送。"
-                                );
-                            } else {
-                                runtime.status = "送字已排程。".to_owned();
-                            }
-                        }
+                        super::runtime::enqueue_commit(runtime, target, text, "送字已排程。");
                     }
                     _ => {
                         runtime.status = "送字前焦點已變更，已取消且未重送。".to_owned();
@@ -236,20 +221,12 @@ fn toggle_mode_from_shift(runtime: &mut super::runtime::Runtime) {
     if let Some(raw_code) = raw_code {
         let target = original_target.filter(|target| current_focus_target() == Some(*target));
         if let Some(target) = target {
-            if runtime.pending_commit.is_some() {
-                runtime.status = "送字佇列忙碌；本次已取消且未重送。".to_owned();
-            } else {
-                runtime.pending_commit = Some((target, raw_code));
-                let posted = unsafe { PostMessageW(runtime.main_window, WM_SUBMIT, 0, 0) };
-                if posted == 0 {
-                    let error = unsafe { GetLastError() };
-                    runtime.pending_commit = None;
-                    runtime.status =
-                        format!("無法排入送字作業（Windows 錯誤碼 {error}）；已取消且未重送。");
-                } else {
-                    runtime.status = "已切換至英文模式，原碼送字已排程。".to_owned();
-                }
-            }
+            super::runtime::enqueue_commit(
+                runtime,
+                target,
+                raw_code,
+                "已切換至英文模式，原碼送字已排程。",
+            );
         } else {
             runtime.status = "組字已取消：前景視窗或焦點已變更，未送出原碼。".to_owned();
         }
