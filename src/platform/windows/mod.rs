@@ -3,5 +3,6 @@ mod commit_queue;
 mod hook;
 mod runtime;
 mod send_text;
+mod tray;
 
 pub use runtime::run;

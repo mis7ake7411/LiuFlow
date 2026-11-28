@@ -7,8 +7,8 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem, GetMessageW,
         HHOOK, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL,
-        SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WNDCLASSW, WS_CHILD,
-        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        SetForegroundWindow, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+        WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     },
 };
 
@@ -21,6 +21,7 @@ use super::{
     candidate,
     commit_queue::{EnqueueError, MAX_PENDING_COMMITS, PendingCommit, PendingCommitQueue},
     hook,
+    tray::{self, TrayCommand},
 };
 
 const ID_TOGGLE: usize = 1001;
@@ -30,6 +31,7 @@ const ID_MIXED_INPUT: usize = 1004;
 const BN_CLICKED: usize = 0;
 pub(super) const WM_REFRESH: u32 = WM_APP + 1;
 pub(super) const WM_SUBMIT: u32 = WM_APP + 2;
+pub(super) const WM_TRAY_CALLBACK: u32 = WM_APP + 3;
 
 const MAIN_CLASS: &[u16] = &[76, 105, 117, 70, 108, 111, 119, 77, 97, 105, 110, 0];
 const WINDOW_TITLE: &[u16] = &[
@@ -60,6 +62,8 @@ pub(super) struct Runtime {
     pub(super) modifier_keys_down: [bool; 256],
     pub(super) shift_taps: hook::ShiftTapTracker,
     pub(super) status: String,
+    pub(super) tray: tray::TrayIcon,
+    pub(super) tray_status: Option<String>,
 }
 
 thread_local! {
@@ -95,6 +99,7 @@ pub fn run() {
             show_message("無法取得程式執行個體。", "LiuFlow：啟動失敗");
             return;
         }
+        let _ = tray::taskbar_created_message();
 
         let window_class = WNDCLASSW {
             style: 0,
@@ -226,8 +231,11 @@ pub fn run() {
                 "已載入字庫：{} 筆字碼。按「啟用」開始。",
                 dictionary_path.display()
             ),
+            tray: tray::TrayIcon::new(main_window),
+            tray_status: None,
         };
         RUNTIME.with(|state| *state.borrow_mut() = Some(runtime));
+        add_tray_icon();
         refresh_window();
         ShowWindow(main_window, SW_SHOWNORMAL);
         UpdateWindow(main_window);
@@ -245,10 +253,23 @@ pub fn run() {
 
 pub(super) fn refresh_window() {
     RUNTIME.with(|state| {
-        let binding = state.borrow();
-        let Some(runtime) = binding.as_ref() else {
+        let mut binding = state.borrow_mut();
+        let Some(runtime) = binding.as_mut() else {
             return;
         };
+        let tooltip = tray::tooltip(
+            runtime.engine.enabled(),
+            runtime.engine.mode(),
+            runtime.engine.mixed_input(),
+        );
+        match runtime.tray.update_tooltip(&tooltip) {
+            Ok(true) => runtime.tray_status = None,
+            Ok(false) => {}
+            Err(error) => {
+                runtime.tray_status =
+                    Some(format!("系統匣圖示更新失敗（Windows 錯誤碼 {error}）。"));
+            }
+        }
         let mode = match runtime.engine.mode() {
             Mode::Chinese => "中文",
             Mode::English => "英文",
@@ -259,14 +280,12 @@ pub(super) fn refresh_window() {
             "關閉"
         };
         let input_state = format!("模式：{mode}；混合輸入：{mixed_input}");
-        let status = if runtime.engine.enabled() {
-            format!(
-                "{}\n{}\n空白提交首候選；Enter 提交原碼；Esc 取消。",
-                runtime.status, input_state
-            )
-        } else {
-            format!("{}\n{}", runtime.status, input_state)
-        };
+        let status = format_window_status(
+            &runtime.status,
+            &input_state,
+            runtime.engine.enabled(),
+            runtime.tray_status.as_deref(),
+        );
         let status = wide(&status);
         let toggle = wide(if runtime.engine.enabled() {
             "停用"
@@ -289,6 +308,53 @@ pub(super) fn refresh_window() {
             SetWindowTextW(runtime.mixed_input_button, mixed_input_button.as_ptr());
         }
         candidate::refresh(runtime);
+    });
+}
+
+fn format_window_status(
+    runtime_status: &str,
+    input_state: &str,
+    enabled: bool,
+    tray_status: Option<&str>,
+) -> String {
+    if let Some(tray_status) = tray_status {
+        // Keep tray failures in the visible top line and limit the label to three lines.
+        format!("{tray_status}\n{input_state}\n{runtime_status}")
+    } else if enabled {
+        format!("{runtime_status}\n{input_state}\n空白提交首候選；Enter 提交原碼；Esc 取消。")
+    } else {
+        format!("{runtime_status}\n{input_state}")
+    }
+}
+
+fn add_tray_icon() {
+    update_tray_icon(false);
+}
+
+fn readd_tray_icon() {
+    update_tray_icon(true);
+}
+
+fn update_tray_icon(readding: bool) {
+    RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(runtime) = state.as_mut() else {
+            return;
+        };
+        let tooltip = tray::tooltip(
+            runtime.engine.enabled(),
+            runtime.engine.mode(),
+            runtime.engine.mixed_input(),
+        );
+        let result = if readding {
+            runtime.tray.readd(&tooltip)
+        } else {
+            runtime.tray.add(&tooltip)
+        };
+        runtime.tray_status = result.err().map(|error| {
+            let action = if readding { "重新加入" } else { "新增" };
+            format!("系統匣圖示{action}失敗（Windows 錯誤碼 {error}）。")
+        });
     });
 }
 
@@ -347,6 +413,13 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let taskbar_created_message = tray::taskbar_created_message();
+    if taskbar_created_message != 0 && message == taskbar_created_message {
+        readd_tray_icon();
+        refresh_window();
+        return 0;
+    }
+
     match message {
         WM_COMMAND => {
             let command_id = (wparam & 0xffff) as usize;
@@ -360,6 +433,18 @@ unsafe extern "system" fn window_proc(
                         DestroyWindow(window);
                     },
                     _ => {}
+                }
+            }
+            0
+        }
+        WM_TRAY_CALLBACK => {
+            if tray::is_context_menu_notification(lparam) {
+                if let Some((enabled, mode, mixed_input)) = tray_menu_state() {
+                    if let Some(command) =
+                        tray::show_context_menu(window, enabled, mode, mixed_input)
+                    {
+                        dispatch_tray_command(command, window);
+                    }
                 }
             }
             0
@@ -380,6 +465,7 @@ unsafe extern "system" fn window_proc(
             RUNTIME.with(|state| {
                 if let Some(mut runtime) = state.borrow_mut().take() {
                     clear_pending_commits(&mut runtime);
+                    runtime.tray.remove();
                     hook::uninstall(runtime.hook);
                 }
             });
@@ -387,6 +473,46 @@ unsafe extern "system" fn window_proc(
             0
         }
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+fn tray_menu_state() -> Option<(bool, Mode, bool)> {
+    RUNTIME.with(|state| {
+        state.borrow().as_ref().map(|runtime| {
+            (
+                runtime.engine.enabled(),
+                runtime.engine.mode(),
+                runtime.engine.mixed_input(),
+            )
+        })
+    })
+}
+
+fn dispatch_tray_command(command: TrayCommand, window: HWND) {
+    match command {
+        TrayCommand::ShowMainWindow => unsafe {
+            ShowWindow(window, SW_SHOWNORMAL);
+            SetForegroundWindow(window);
+        },
+        TrayCommand::ToggleEnabled => toggle_enabled(),
+        TrayCommand::SelectChinese => select_input_mode(Mode::Chinese),
+        TrayCommand::SelectEnglish => select_input_mode(Mode::English),
+        TrayCommand::ToggleMixedInput => toggle_mixed_input(),
+        TrayCommand::Exit => unsafe {
+            DestroyWindow(window);
+        },
+    }
+}
+
+fn select_input_mode(mode: Mode) {
+    let needs_toggle = RUNTIME.with(|state| {
+        state
+            .borrow()
+            .as_ref()
+            .is_some_and(|runtime| runtime.engine.mode() != mode)
+    });
+    if needs_toggle {
+        toggle_input_mode();
     }
 }
 
@@ -581,5 +707,22 @@ mod tests {
             commit_batch_status("送字結果不完整。".to_owned(), None),
             "送字結果不完整。"
         );
+    }
+
+    #[test]
+    fn tray_failure_is_first_and_status_stays_within_three_lines() {
+        let status = format_window_status(
+            "已啟用。",
+            "模式：中文；混合輸入：關閉",
+            true,
+            Some("系統匣圖示新增失敗（Windows 錯誤碼 5）。"),
+        );
+
+        let lines: Vec<_> = status.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "系統匣圖示新增失敗（Windows 錯誤碼 5）。");
+        assert_eq!(lines[1], "模式：中文；混合輸入：關閉");
+        assert_eq!(lines[2], "已啟用。");
+        assert!(!status.contains("空白提交首候選"));
     }
 }
