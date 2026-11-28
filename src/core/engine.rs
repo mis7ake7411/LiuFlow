@@ -1,3 +1,4 @@
+use super::conversion::traditional_to_simplified;
 use super::dictionary::Dictionary;
 
 const CANDIDATES_PER_PAGE: usize = 6;
@@ -23,12 +24,20 @@ pub enum Mode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputScript {
+    Traditional,
+    Simplified,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
     About,
     ShortWindow,
     LongWindow,
     IncreaseZoom,
     DecreaseZoom,
+    SimplifiedOutput,
+    TraditionalOutput,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -45,6 +54,7 @@ pub struct Engine {
     dictionary: Dictionary,
     enabled: bool,
     mode: Mode,
+    output_script: OutputScript,
     mixed_input: bool,
     code: Option<String>,
     candidate_page: usize,
@@ -56,6 +66,7 @@ impl Engine {
             dictionary,
             enabled: false,
             mode: Mode::Chinese,
+            output_script: OutputScript::Traditional,
             mixed_input: false,
             code: None,
             candidate_page: 0,
@@ -68,6 +79,17 @@ impl Engine {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    pub fn output_script(&self) -> OutputScript {
+        self.output_script
+    }
+
+    pub fn set_output_script(&mut self, output_script: OutputScript) {
+        if self.output_script != output_script {
+            self.output_script = output_script;
+            self.clear_composition();
+        }
     }
 
     pub fn mixed_input(&self) -> bool {
@@ -170,6 +192,15 @@ impl Engine {
                 }
                 code.push(character);
                 if let Some(command) = comma_command(code) {
+                    match command {
+                        Command::SimplifiedOutput => {
+                            self.output_script = OutputScript::Simplified;
+                        }
+                        Command::TraditionalOutput => {
+                            self.output_script = OutputScript::Traditional;
+                        }
+                        _ => {}
+                    }
                     self.clear_composition();
                     return Action::Command(command);
                 }
@@ -224,7 +255,9 @@ impl Engine {
             .and_then(|candidates| candidates.first())
             .cloned();
         self.clear_composition();
-        candidate.map(Action::Commit).unwrap_or(Action::Cancelled)
+        candidate
+            .map(|candidate| Action::Commit(self.output_text(candidate)))
+            .unwrap_or(Action::Cancelled)
     }
 
     fn commit_visible_candidate(&mut self, index: usize) -> Action {
@@ -239,7 +272,7 @@ impl Engine {
             return Action::PassThrough;
         };
         self.clear_composition();
-        Action::Commit(candidate)
+        Action::Commit(self.output_text(candidate))
     }
 
     fn next_candidate_page(&mut self) -> Action {
@@ -264,9 +297,16 @@ impl Engine {
             .take()
             .map(|code| {
                 self.candidate_page = 0;
-                Action::Commit(code)
+                Action::Commit(self.output_text(code))
             })
             .unwrap_or(Action::PassThrough)
+    }
+
+    fn output_text(&self, text: String) -> String {
+        match self.output_script {
+            OutputScript::Traditional => text,
+            OutputScript::Simplified => traditional_to_simplified(&text),
+        }
     }
 
     fn clear_composition(&mut self) {
@@ -290,6 +330,10 @@ fn comma_command(code: &str) -> Option<Command> {
         Some(Command::LongWindow)
     } else if code.eq_ignore_ascii_case(",,,version") {
         Some(Command::About)
+    } else if code.eq_ignore_ascii_case(",,,c") {
+        Some(Command::SimplifiedOutput)
+    } else if code.eq_ignore_ascii_case(",,,t") {
+        Some(Command::TraditionalOutput)
     } else if code == ",,,+" {
         Some(Command::IncreaseZoom)
     } else if code == ",,,-" {

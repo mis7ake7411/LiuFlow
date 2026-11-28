@@ -1,6 +1,6 @@
 use liuflow::core::{
     dictionary::Dictionary,
-    engine::{Action, Command, Engine, Key, Mode},
+    engine::{Action, Command, Engine, Key, Mode, OutputScript},
 };
 
 fn engine() -> Engine {
@@ -47,6 +47,68 @@ fn space_commits_only_the_first_candidate_and_clears_the_code() {
         Action::Commit("first".to_owned())
     );
     assert_eq!(engine.code(), None);
+}
+
+#[test]
+fn candidate_commits_use_the_selected_output_script_and_keep_dictionary_text() {
+    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["對不對","後來"]}}"#)
+        .expect("test dictionary should load");
+    let mut engine = Engine::new(dictionary);
+    engine.set_enabled(true);
+    engine.set_output_script(OutputScript::Simplified);
+
+    assert_eq!(engine.process(Key::Character('a')), Action::Updated);
+    assert_eq!(engine.candidates().unwrap(), ["對不對", "後來"]);
+
+    let queued_commit = engine.process(Key::Space);
+    assert_eq!(queued_commit, Action::Commit("对不对".to_owned()));
+
+    engine.set_output_script(OutputScript::Traditional);
+    assert_eq!(queued_commit, Action::Commit("对不对".to_owned()));
+    assert_eq!(engine.process(Key::Character('a')), Action::Updated);
+    assert_eq!(
+        engine.process(Key::Space),
+        Action::Commit("對不對".to_owned())
+    );
+}
+
+#[test]
+fn numbered_selection_on_a_later_page_converts_only_the_selected_candidate() {
+    let mut candidates = (0..6)
+        .map(|index| format!("candidate-{index}"))
+        .collect::<Vec<_>>();
+    candidates.push("後來".to_owned());
+    let dictionary = Dictionary::from_json_str(
+        &serde_json::json!({ "chardefs": { "a": candidates } }).to_string(),
+    )
+    .expect("test dictionary should load");
+    let mut engine = Engine::new(dictionary);
+    engine.set_enabled(true);
+    engine.set_output_script(OutputScript::Simplified);
+
+    assert_eq!(engine.process(Key::Character('a')), Action::Updated);
+    assert_eq!(engine.process(Key::NextPage), Action::Updated);
+    assert_eq!(engine.visible_candidates().unwrap(), ["後來"]);
+    assert_eq!(
+        engine.process(Key::Digit(0)),
+        Action::Commit("后来".to_owned())
+    );
+}
+
+#[test]
+fn simplified_output_keeps_raw_ascii_enter_commits_unchanged() {
+    let mut engine = engine();
+    engine.set_mixed_input(true);
+    engine.set_output_script(OutputScript::Simplified);
+
+    for character in "Cache,.;don't".chars() {
+        assert_eq!(engine.process(Key::Character(character)), Action::Updated);
+    }
+
+    assert_eq!(
+        engine.process(Key::Enter),
+        Action::Commit("Cache,.;don't".to_owned())
+    );
 }
 
 #[test]
@@ -116,6 +178,53 @@ fn comma_commands_dispatch_on_the_final_character_and_clear_composition() {
             let action = engine.process(Key::Character(*character));
             if index + 1 == characters.len() {
                 assert_eq!(action, Action::Command(expected_command), "{input}");
+            } else {
+                assert_eq!(action, Action::Updated, "{input}");
+            }
+        }
+
+        assert_eq!(engine.code(), None, "{input}");
+        assert_eq!(engine.candidate_page_info(), (0, 0), "{input}");
+    }
+}
+
+#[test]
+fn output_script_commands_are_case_insensitive_and_change_the_active_script() {
+    for (input, expected_command, initial_script, expected_script) in [
+        (
+            ",,,c",
+            Command::SimplifiedOutput,
+            OutputScript::Traditional,
+            OutputScript::Simplified,
+        ),
+        (
+            ",,,C",
+            Command::SimplifiedOutput,
+            OutputScript::Traditional,
+            OutputScript::Simplified,
+        ),
+        (
+            ",,,t",
+            Command::TraditionalOutput,
+            OutputScript::Simplified,
+            OutputScript::Traditional,
+        ),
+        (
+            ",,,T",
+            Command::TraditionalOutput,
+            OutputScript::Simplified,
+            OutputScript::Traditional,
+        ),
+    ] {
+        let mut engine = engine();
+        engine.set_output_script(initial_script);
+        let characters = input.chars().collect::<Vec<_>>();
+
+        for (index, character) in characters.iter().enumerate() {
+            let action = engine.process(Key::Character(*character));
+            if index + 1 == characters.len() {
+                assert_eq!(action, Action::Command(expected_command), "{input}");
+                assert_eq!(engine.output_script(), expected_script, "{input}");
             } else {
                 assert_eq!(action, Action::Updated, "{input}");
             }
@@ -230,28 +339,43 @@ fn unknown_triple_comma_command_stays_reserved_until_escape() {
 #[test]
 fn comma_commands_require_enabled_chinese_mode_and_a_leading_prefix() {
     let mut disabled = engine();
+    disabled.set_output_script(OutputScript::Simplified);
     disabled.set_enabled(false);
-    for character in ",,,s".chars() {
-        assert_eq!(
-            disabled.process(Key::Character(character)),
-            Action::PassThrough
-        );
+    for input in [",,,s", ",,,c", ",,,t"] {
+        for character in input.chars() {
+            assert_eq!(
+                disabled.process(Key::Character(character)),
+                Action::PassThrough
+            );
+        }
     }
     assert_eq!(disabled.code(), None);
+    assert_eq!(disabled.output_script(), OutputScript::Simplified);
 
     let mut english = engine();
+    english.set_output_script(OutputScript::Simplified);
     english.toggle_mode();
-    for character in ",,,s".chars() {
-        assert_eq!(
-            english.process(Key::Character(character)),
-            Action::PassThrough
-        );
+    for input in [",,,s", ",,,c", ",,,t"] {
+        for character in input.chars() {
+            assert_eq!(
+                english.process(Key::Character(character)),
+                Action::PassThrough
+            );
+        }
     }
     assert_eq!(english.code(), None);
+    assert_eq!(english.output_script(), OutputScript::Simplified);
 
     let mut mixed = engine();
     mixed.set_mixed_input(true);
-    for text in ["version", "s", "l", "prefix,,,version"] {
+    for text in [
+        "version",
+        "s",
+        "l",
+        "prefix,,,version",
+        "prefix,,,c",
+        "prefix,,,t",
+    ] {
         for character in text.chars() {
             assert_eq!(mixed.process(Key::Character(character)), Action::Updated);
         }
@@ -498,6 +622,7 @@ fn new_engine_defaults_to_chinese_mode_with_mixed_input_off() {
 
     assert_eq!(engine.mode(), Mode::Chinese);
     assert!(!engine.mixed_input());
+    assert_eq!(engine.output_script(), OutputScript::Traditional);
 }
 
 #[test]
@@ -596,6 +721,46 @@ fn changing_mixed_input_clears_composition_and_candidate_page() {
     assert!(engine.mixed_input());
     assert_eq!(engine.code(), None);
     assert_eq!(engine.candidate_page_info(), (0, 0));
+}
+
+#[test]
+fn changing_output_script_clears_composition_but_setting_the_same_script_does_not() {
+    let mut engine = engine_with_candidates(13);
+    engine.process(Key::Character('a'));
+    engine.process(Key::NextPage);
+    assert_eq!(engine.candidate_page_info(), (1, 3));
+
+    engine.set_output_script(OutputScript::Simplified);
+
+    assert_eq!(engine.code(), None);
+    assert_eq!(engine.candidate_page_info(), (0, 0));
+
+    engine.process(Key::Character('a'));
+    engine.process(Key::NextPage);
+    assert_eq!(engine.code(), Some("a"));
+    assert_eq!(engine.candidate_page_info(), (1, 3));
+
+    engine.set_output_script(OutputScript::Simplified);
+
+    assert_eq!(engine.code(), Some("a"));
+    assert_eq!(engine.candidate_page_info(), (1, 3));
+}
+
+#[test]
+fn output_script_persists_across_enable_and_input_mode_toggles() {
+    let mut engine = engine();
+    engine.set_output_script(OutputScript::Simplified);
+
+    engine.set_enabled(false);
+    engine.set_enabled(true);
+    assert_eq!(engine.output_script(), OutputScript::Simplified);
+
+    assert_eq!(engine.toggle_mode(), None);
+    assert_eq!(engine.mode(), Mode::English);
+    assert_eq!(engine.output_script(), OutputScript::Simplified);
+    assert_eq!(engine.toggle_mode(), None);
+    assert_eq!(engine.mode(), Mode::Chinese);
+    assert_eq!(engine.output_script(), OutputScript::Simplified);
 }
 
 #[test]
