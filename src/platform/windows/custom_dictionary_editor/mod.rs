@@ -25,7 +25,7 @@ use liuflow::core::custom_dictionary::{
     AddOutcome, CustomDictionary, MoveOutcome, RemoveOutcome, ReplaceOutcome,
 };
 
-use super::custom_dictionary_storage::CustomDictionarySnapshot;
+use super::file_storage::FileSnapshot;
 
 const CLASS_NAME: &[u16] = &[
     76, 105, 117, 70, 108, 111, 119, 67, 117, 115, 116, 111, 109, 68, 105, 99, 116, 105, 111, 110,
@@ -71,7 +71,7 @@ struct EditorState {
     list: HWND,
     code_edit: HWND,
     candidate_edit: HWND,
-    snapshot: CustomDictionarySnapshot,
+    snapshot: FileSnapshot,
     dictionary: CustomDictionary,
     saved_dictionary: CustomDictionary,
     rows: Vec<DictionaryRow>,
@@ -103,7 +103,7 @@ pub(super) fn open(
         return Ok(());
     }
 
-    let snapshot = CustomDictionarySnapshot::load(path)
+    let snapshot = FileSnapshot::load(path)
         .map_err(|error| format!("無法讀取自訂字庫 {}：{error}", path.display()))?;
     let dictionary = match snapshot.original_bytes() {
         Some(bytes) => {

@@ -14,7 +14,7 @@ impl TestDirectory {
         let root = std::env::temp_dir();
         loop {
             let path = root.join(format!(
-                "liuflow-custom-dictionary-storage-{}-{}",
+                "liuflow-file-storage-{}-{}",
                 std::process::id(),
                 NEXT_ID.fetch_add(1, Ordering::Relaxed)
             ));
@@ -49,8 +49,8 @@ fn assert_only_target_remains(target: &Path) {
 fn missing_file_snapshot_saves_without_overwriting_a_new_file() {
     let temp = TestDirectory::new();
     let path = temp.path().join("custom.json");
-    let mut snapshot = CustomDictionarySnapshot::load(&path)
-        .expect("a missing custom dictionary should load as an empty snapshot");
+    let mut snapshot =
+        FileSnapshot::load(&path).expect("a missing file should load as an empty snapshot");
     let contents = r#"{"a":["first"]}"#.as_bytes();
 
     assert_eq!(snapshot.path(), path);
@@ -58,7 +58,7 @@ fn missing_file_snapshot_saves_without_overwriting_a_new_file() {
 
     snapshot
         .save(contents)
-        .expect("the missing custom dictionary should be created");
+        .expect("the missing file should be created");
 
     assert_eq!(fs::read(&path).unwrap(), contents);
     assert_eq!(snapshot.original_bytes(), Some(contents));
@@ -70,8 +70,8 @@ fn existing_file_snapshot_replaces_exact_bytes_and_leaves_no_temporary_file() {
     let temp = TestDirectory::new();
     let path = temp.path().join("custom.json");
     fs::write(&path, br#"{"old":["value"]}"#).unwrap();
-    let mut snapshot = CustomDictionarySnapshot::load(&path)
-        .expect("an existing custom dictionary should load as an exact byte snapshot");
+    let mut snapshot =
+        FileSnapshot::load(&path).expect("an existing file should load as an exact byte snapshot");
     let replacement = r#"{"new":["候補"]}"#.as_bytes();
 
     assert_eq!(
@@ -80,7 +80,7 @@ fn existing_file_snapshot_replaces_exact_bytes_and_leaves_no_temporary_file() {
     );
     snapshot
         .save(replacement)
-        .expect("the unchanged custom dictionary should be replaced");
+        .expect("the unchanged file should be replaced");
 
     assert_eq!(fs::read(&path).unwrap(), replacement);
     assert_eq!(snapshot.original_bytes(), Some(replacement));
@@ -94,17 +94,14 @@ fn external_modification_conflict_preserves_external_bytes_and_snapshot() {
     let original = br#"{"a":["opened"]}"#;
     let external = br#"{"a":["external edit"]}"#;
     fs::write(&path, original).unwrap();
-    let mut snapshot = CustomDictionarySnapshot::load(&path).unwrap();
+    let mut snapshot = FileSnapshot::load(&path).unwrap();
     fs::write(&path, external).unwrap();
 
     let error = snapshot
         .save(br#"{"a":["editor edit"]}"#)
         .expect_err("saving must detect bytes changed since the snapshot was loaded");
 
-    assert!(matches!(
-        &error,
-        CustomDictionaryStorageError::Conflict { .. }
-    ));
+    assert!(matches!(&error, FileStorageError::Conflict { .. }));
     assert_eq!(fs::read(&path).unwrap(), external);
     assert_eq!(snapshot.original_bytes(), Some(&original[..]));
     assert_only_target_remains(&path);
@@ -115,17 +112,14 @@ fn deleted_file_conflict_does_not_recreate_the_target() {
     let temp = TestDirectory::new();
     let path = temp.path().join("custom.json");
     fs::write(&path, br#"{"a":["opened"]}"#).unwrap();
-    let mut snapshot = CustomDictionarySnapshot::load(&path).unwrap();
+    let mut snapshot = FileSnapshot::load(&path).unwrap();
     fs::remove_file(&path).unwrap();
 
     let error = snapshot
         .save(br#"{"a":["editor edit"]}"#)
         .expect_err("saving must detect that the snapshotted file was deleted");
 
-    assert!(matches!(
-        &error,
-        CustomDictionaryStorageError::Conflict { .. }
-    ));
+    assert!(matches!(&error, FileStorageError::Conflict { .. }));
     assert!(!path.exists());
     assert_eq!(snapshot.original_bytes(), Some(&br#"{"a":["opened"]}"#[..]));
     assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
@@ -135,7 +129,7 @@ fn deleted_file_conflict_does_not_recreate_the_target() {
 fn newly_created_file_conflict_does_not_overwrite_the_new_target() {
     let temp = TestDirectory::new();
     let path = temp.path().join("custom.json");
-    let mut snapshot = CustomDictionarySnapshot::load(&path).unwrap();
+    let mut snapshot = FileSnapshot::load(&path).unwrap();
     let external = br#"{"a":["created elsewhere"]}"#;
     fs::write(&path, external).unwrap();
 
@@ -143,10 +137,7 @@ fn newly_created_file_conflict_does_not_overwrite_the_new_target() {
         .save(br#"{"a":["editor edit"]}"#)
         .expect_err("saving an absent-file snapshot must detect a newly created file");
 
-    assert!(matches!(
-        &error,
-        CustomDictionaryStorageError::Conflict { .. }
-    ));
+    assert!(matches!(&error, FileStorageError::Conflict { .. }));
     assert_eq!(fs::read(&path).unwrap(), external);
     assert_eq!(snapshot.original_bytes(), None);
     assert_only_target_remains(&path);
@@ -158,7 +149,7 @@ fn unicode_and_space_path_is_saved_using_the_original_windows_path() {
     let directory = temp.path().join("自定詞庫 files");
     fs::create_dir(&directory).unwrap();
     let path = directory.join("使用者詞典.json");
-    let mut snapshot = CustomDictionarySnapshot::load(&path).unwrap();
+    let mut snapshot = FileSnapshot::load(&path).unwrap();
     let contents = r#"{"字碼":["繁體候選"]}"#.as_bytes();
 
     snapshot
@@ -175,7 +166,7 @@ fn temporary_file_creation_failure_reports_the_path_without_creating_the_target(
     let directory = temp.path().join("removed-after-load");
     fs::create_dir(&directory).unwrap();
     let path = directory.join("custom.json");
-    let mut snapshot = CustomDictionarySnapshot::load(&path).unwrap();
+    let mut snapshot = FileSnapshot::load(&path).unwrap();
     fs::remove_dir(&directory).unwrap();
 
     let error = snapshot
@@ -184,7 +175,7 @@ fn temporary_file_creation_failure_reports_the_path_without_creating_the_target(
 
     assert!(matches!(
         &error,
-        CustomDictionaryStorageError::Io {
+        FileStorageError::Io {
             operation: "create temporary file",
             ..
         }
@@ -200,12 +191,12 @@ fn unreadable_snapshot_is_an_error_instead_of_an_empty_file_snapshot() {
     let path = temp.path().join("custom.json");
     fs::create_dir(&path).unwrap();
 
-    let error = CustomDictionarySnapshot::load(&path)
+    let error = FileSnapshot::load(&path)
         .expect_err("a directory at the file path must not be treated as an absent file");
 
     assert!(matches!(
         &error,
-        CustomDictionaryStorageError::Io {
+        FileStorageError::Io {
             operation: "read",
             ..
         }

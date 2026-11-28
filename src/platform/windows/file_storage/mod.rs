@@ -23,13 +23,13 @@ const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 1177;
 static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
-pub(super) struct CustomDictionarySnapshot {
+pub(super) struct FileSnapshot {
     path: PathBuf,
     original: Option<Vec<u8>>,
 }
 
-impl CustomDictionarySnapshot {
-    pub(super) fn load(path: impl AsRef<Path>) -> Result<Self, CustomDictionaryStorageError> {
+impl FileSnapshot {
+    pub(super) fn load(path: impl AsRef<Path>) -> Result<Self, FileStorageError> {
         let path = path.as_ref().to_path_buf();
         let original = read_optional(&path, "read")?;
         Ok(Self { path, original })
@@ -43,10 +43,10 @@ impl CustomDictionarySnapshot {
         self.original.as_deref()
     }
 
-    pub(super) fn save(&mut self, bytes: &[u8]) -> Result<(), CustomDictionaryStorageError> {
+    pub(super) fn save(&mut self, bytes: &[u8]) -> Result<(), FileStorageError> {
         let current = read_optional(&self.path, "check for external changes")?;
         if current.as_deref() != self.original.as_deref() {
-            return Err(CustomDictionaryStorageError::Conflict {
+            return Err(FileStorageError::Conflict {
                 path: self.path.clone(),
                 expected_len: self.original.as_ref().map(Vec::len),
                 actual_len: current.as_ref().map(Vec::len),
@@ -57,7 +57,7 @@ impl CustomDictionarySnapshot {
         if let Err(source) = temporary_file.write_all(bytes) {
             drop(temporary_file);
             let recovery_path = remove_temporary_file(&temporary_path);
-            return Err(CustomDictionaryStorageError::io(
+            return Err(FileStorageError::io(
                 "write temporary file",
                 temporary_path,
                 source,
@@ -67,7 +67,7 @@ impl CustomDictionarySnapshot {
         if let Err(source) = temporary_file.flush() {
             drop(temporary_file);
             let recovery_path = remove_temporary_file(&temporary_path);
-            return Err(CustomDictionaryStorageError::io(
+            return Err(FileStorageError::io(
                 "flush temporary file",
                 temporary_path,
                 source,
@@ -77,7 +77,7 @@ impl CustomDictionarySnapshot {
         if let Err(source) = temporary_file.sync_all() {
             drop(temporary_file);
             let recovery_path = remove_temporary_file(&temporary_path);
-            return Err(CustomDictionaryStorageError::io(
+            return Err(FileStorageError::io(
                 "sync temporary file",
                 temporary_path,
                 source,
@@ -108,16 +108,16 @@ impl CustomDictionarySnapshot {
             let code = unsafe { GetLastError() };
             let source = io::Error::from_raw_os_error(code as i32);
             let operation = if replacing_existing {
-                "replace custom dictionary"
+                "replace file"
             } else {
-                "move custom dictionary into place"
+                "move file into place"
             };
             let recovery_path = if replacing_existing && is_partial_replace_error(&source) {
                 Some(temporary_path)
             } else {
                 remove_temporary_file(&temporary_path)
             };
-            return Err(CustomDictionaryStorageError::io(
+            return Err(FileStorageError::io(
                 operation,
                 self.path.clone(),
                 source,
@@ -131,7 +131,7 @@ impl CustomDictionarySnapshot {
 }
 
 #[derive(Debug)]
-pub(super) enum CustomDictionaryStorageError {
+pub(super) enum FileStorageError {
     Io {
         operation: &'static str,
         path: PathBuf,
@@ -145,7 +145,7 @@ pub(super) enum CustomDictionaryStorageError {
     },
 }
 
-impl CustomDictionaryStorageError {
+impl FileStorageError {
     fn io(
         operation: &'static str,
         path: PathBuf,
@@ -161,7 +161,7 @@ impl CustomDictionaryStorageError {
     }
 }
 
-impl std::fmt::Display for CustomDictionaryStorageError {
+impl std::fmt::Display for FileStorageError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io {
@@ -185,7 +185,7 @@ impl std::fmt::Display for CustomDictionaryStorageError {
                 actual_len,
             } => write!(
                 formatter,
-                "custom dictionary changed since it was loaded at {path:?} (expected {}, found {}); reload it before saving",
+                "file changed since it was loaded at {path:?} (expected {}, found {}); reload it before saving",
                 describe_snapshot_len(*expected_len),
                 describe_snapshot_len(*actual_len),
             ),
@@ -193,7 +193,7 @@ impl std::fmt::Display for CustomDictionaryStorageError {
     }
 }
 
-impl std::error::Error for CustomDictionaryStorageError {
+impl std::error::Error for FileStorageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
@@ -212,11 +212,11 @@ fn describe_snapshot_len(length: Option<usize>) -> String {
 fn read_optional(
     path: &Path,
     operation: &'static str,
-) -> Result<Option<Vec<u8>>, CustomDictionaryStorageError> {
+) -> Result<Option<Vec<u8>>, FileStorageError> {
     match fs::read(path) {
         Ok(contents) => Ok(Some(contents)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(CustomDictionaryStorageError::io(
+        Err(source) => Err(FileStorageError::io(
             operation,
             path.to_path_buf(),
             source,
@@ -225,7 +225,7 @@ fn read_optional(
     }
 }
 
-fn create_temporary_file(target: &Path) -> Result<(PathBuf, File), CustomDictionaryStorageError> {
+fn create_temporary_file(target: &Path) -> Result<(PathBuf, File), FileStorageError> {
     let parent = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -252,7 +252,7 @@ fn create_temporary_file(target: &Path) -> Result<(PathBuf, File), CustomDiction
             Ok(file) => return Ok((last_candidate, file)),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(source) => {
-                return Err(CustomDictionaryStorageError::io(
+                return Err(FileStorageError::io(
                     "create temporary file",
                     last_candidate,
                     source,
@@ -262,7 +262,7 @@ fn create_temporary_file(target: &Path) -> Result<(PathBuf, File), CustomDiction
         }
     }
 
-    Err(CustomDictionaryStorageError::io(
+    Err(FileStorageError::io(
         "create temporary file",
         last_candidate,
         io::Error::new(
