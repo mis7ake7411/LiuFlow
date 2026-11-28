@@ -79,3 +79,7 @@ cargo check --target x86_64-unknown-linux-gnu --lib
 ```
 
 Linux 桌面輸入層尚未實作；上述命令只驗證共用核心，不代表 Linux 桌面輸入可用。
+
+## 第三方資料聲明
+
+繁簡轉換表的資料來源、修改方式及授權聲明見 [Third-party notices](licenses/THIRD_PARTY_NOTICES.md)。
