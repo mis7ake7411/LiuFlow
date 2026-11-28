@@ -21,6 +21,11 @@ const WORKER_START_TIMEOUT: Duration = Duration::from_millis(500);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ElementToken(u64);
 
+#[cfg(test)]
+pub(super) const fn test_element_token(value: u64) -> ElementToken {
+    ElementToken(value)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ProbeResult {
     Editable(ElementToken),

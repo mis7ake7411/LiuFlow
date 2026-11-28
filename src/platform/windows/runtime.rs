@@ -23,7 +23,7 @@ use liuflow::core::{
 };
 
 use super::{
-    candidate,
+    browser_focus, candidate,
     commit_queue::{EnqueueError, MAX_PENDING_COMMITS, PendingCommit, PendingCommitQueue},
     hook,
     tray::{self, TrayCommand},
@@ -129,11 +129,53 @@ const WINDOW_TITLE: &[u16] = &[
     76, 105, 117, 70, 108, 111, 119, 32, 45, 32, 22072, 34662, 31859, 36664, 20837, 27861, 0,
 ];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct FocusTarget {
     pub(super) foreground: HWND,
     pub(super) focus: HWND,
     pub(super) process_id: u32,
+    pub(super) uia_token: Option<super::browser_focus::ElementToken>,
+}
+
+impl PartialEq for FocusTarget {
+    fn eq(&self, other: &Self) -> bool {
+        if self.foreground != other.foreground || self.process_id != other.process_id {
+            return false;
+        }
+
+        match (self.uia_token, other.uia_token) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => self.focus == other.focus,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for FocusTarget {}
+
+impl FocusTarget {
+    pub(super) fn win32(foreground: HWND, focus: HWND, process_id: u32) -> Self {
+        Self {
+            foreground,
+            focus,
+            process_id,
+            uia_token: None,
+        }
+    }
+
+    pub(super) fn uia(
+        foreground: HWND,
+        focus: HWND,
+        process_id: u32,
+        token: super::browser_focus::ElementToken,
+    ) -> Self {
+        Self {
+            foreground,
+            focus,
+            process_id,
+            uia_token: Some(token),
+        }
+    }
 }
 
 pub(super) struct Runtime {
@@ -148,6 +190,7 @@ pub(super) struct Runtime {
     pub(super) candidate_label: HWND,
     pub(super) hook: HHOOK,
     pub(super) target: Option<FocusTarget>,
+    pub(super) focus_passthrough: hook::FocusPassThroughGuard,
     pub(super) pending_commits: PendingCommitQueue<FocusTarget>,
     pub(super) pending_commit_warning: Option<String>,
     pub(super) swallowed_keys: [bool; 256],
@@ -339,6 +382,7 @@ pub fn run() {
             candidate_label,
             hook: 0,
             target: None,
+            focus_passthrough: hook::FocusPassThroughGuard::default(),
             pending_commits: PendingCommitQueue::default(),
             pending_commit_warning: None,
             swallowed_keys: [false; 256],
@@ -786,20 +830,30 @@ fn toggle_enabled() {
         if runtime.engine.enabled() {
             runtime.engine.set_enabled(false);
             runtime.target = None;
+            runtime.focus_passthrough.reset();
+            hook::set_uia_ready(false);
             clear_pending_commits(runtime);
             runtime.status = "已停用。".to_owned();
             hook::uninstall(runtime.hook);
             runtime.hook = 0;
         } else {
+            let uia_ready = browser_focus::warm_up();
+            hook::set_uia_ready(uia_ready);
             match hook::install() {
                 Ok(hook) => {
                     runtime.hook = hook;
                     runtime.modifier_keys_down = hook::current_modifier_keys();
                     runtime.engine.set_enabled(true);
                     runtime.target = None;
-                    runtime.status = "已啟用。請在可編輯文字欄位輸入英文字碼。".to_owned();
+                    runtime.focus_passthrough.reset();
+                    runtime.status = if uia_ready {
+                        "已啟用。請在可編輯文字欄位輸入英文字碼。".to_owned()
+                    } else {
+                        "已啟用；瀏覽器欄位探測不可用，一般文字欄仍可輸入。".to_owned()
+                    };
                 }
                 Err(error) => {
+                    hook::set_uia_ready(false);
                     runtime.status = format!("安裝鍵盤 hook 失敗，Windows 錯誤碼 {error}。");
                 }
             }
@@ -818,6 +872,7 @@ fn toggle_input_mode() {
         runtime.shift_taps.invalidate_pending();
         let _discarded_raw_code = runtime.engine.toggle_mode();
         runtime.target = None;
+        runtime.focus_passthrough.reset();
         clear_pending_commits(runtime);
         runtime.status = match runtime.engine.mode() {
             Mode::Chinese => "已切換至中文模式。".to_owned(),
@@ -911,6 +966,7 @@ mod tests {
             foreground: 1,
             focus: 2,
             process_id: 3,
+            uia_token: None,
         };
         let mut target = Some(focus);
         let mut pending_commits = PendingCommitQueue::default();
