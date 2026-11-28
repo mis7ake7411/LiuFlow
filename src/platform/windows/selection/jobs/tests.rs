@@ -11,6 +11,14 @@ use crate::platform::windows::send_text::prepare_text;
 
 use super::*;
 
+#[test]
+fn selection_backend_rejects_manual_compatibility_targets() {
+    assert!(matches!(
+        backend_route(FocusTarget::compatibility(10, 11, 12, 7)),
+        Err(JobError::Unavailable)
+    ));
+}
+
 #[derive(Clone, Copy)]
 enum Effect {
     None,

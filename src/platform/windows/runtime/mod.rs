@@ -45,6 +45,7 @@ use super::{
     typing_sound::{self, KeySoundQueue},
 };
 
+pub(in crate::platform::windows) mod compatibility;
 pub(super) mod selected_text;
 
 const ID_TOGGLE: usize = 1001;
@@ -52,6 +53,7 @@ const ID_EXIT: usize = 1002;
 const ID_MODE: usize = 1003;
 const ID_MIXED_INPUT: usize = 1004;
 const ID_MODE_SWITCH_SHORTCUT: usize = 1005;
+const ID_TOGGLE_COMPATIBILITY_INPUT: usize = 1006;
 const BN_CLICKED: usize = 0;
 pub(super) const WM_REFRESH: u32 = WM_APP + 1;
 pub(super) const WM_SUBMIT: u32 = WM_APP + 2;
@@ -179,6 +181,8 @@ pub(super) struct Runtime {
     pub(super) executable_path: PathBuf,
     pub(super) dictionary_path: PathBuf,
     pub(super) startup_mode: Mode,
+    pub(super) compatibility_input: bool,
+    pub(super) observed_compatibility_epoch: Option<u64>,
     pub(super) display_options: candidate::DisplayOptions,
     pub(super) allow_width_switch: bool,
     pub(super) candidate_opacity_percent: i32,
@@ -198,6 +202,7 @@ pub(super) struct Runtime {
     pub(super) game_mode_commands: GameModeCommandRecognizer,
     pub(super) main_window: HWND,
     pub(super) status_label: HWND,
+    pub(super) compatibility_label: HWND,
     pub(super) toggle_button: HWND,
     pub(super) mode_button: HWND,
     pub(super) mixed_input_button: HWND,
@@ -345,7 +350,7 @@ pub fn run() {
             200,
             200,
             460,
-            300,
+            350,
             0,
             0,
             instance,
@@ -428,6 +433,18 @@ pub fn run() {
             34,
             ID_MODE_SWITCH_SHORTCUT,
         );
+        let compatibility_label = create_control(
+            instance,
+            main_window,
+            "STATIC",
+            "",
+            WS_CHILD | WS_VISIBLE,
+            18,
+            238,
+            410,
+            50,
+            ID_TOGGLE_COMPATIBILITY_INPUT,
+        );
         let (candidate_window, candidate_label) = candidate::create(instance, main_window);
         if status_label == 0
             || toggle_button == 0
@@ -435,6 +452,7 @@ pub fn run() {
             || mixed_input_button == 0
             || exit_button == 0
             || mode_switch_button == 0
+            || compatibility_label == 0
             || candidate_window == 0
             || candidate_label == 0
         {
@@ -449,6 +467,8 @@ pub fn run() {
             executable_path,
             dictionary_path: dictionary_path.clone(),
             startup_mode: Mode::Chinese,
+            compatibility_input: false,
+            observed_compatibility_epoch: None,
             display_options: candidate::DisplayOptions::default(),
             allow_width_switch: true,
             candidate_opacity_percent: 100,
@@ -468,6 +488,7 @@ pub fn run() {
             game_mode_commands: GameModeCommandRecognizer::default(),
             main_window,
             status_label,
+            compatibility_label,
             toggle_button,
             mode_button,
             mixed_input_button,
@@ -506,6 +527,7 @@ pub fn run() {
             runtime.status = "選取轉換背景工作未啟動；一般文字輸入仍可使用。".to_owned();
         }
         RUNTIME.with(|state| *state.borrow_mut() = Some(runtime));
+        super::input::compatibility::set_notification_window(main_window);
         RUNTIME.with(|state| {
             if let Some(runtime) = state.borrow_mut().as_mut() {
                 let requested_opacity = runtime.candidate_opacity_percent;
@@ -573,6 +595,11 @@ pub(super) fn refresh_window() {
             runtime.character_width,
             runtime.engine.mixed_input(),
             runtime.engine.output_script(),
+            compatibility::short_status(
+                runtime.compatibility_input,
+                runtime.engine.enabled(),
+                super::input::compatibility::is_enabled(),
+            ),
         );
         match runtime.tray.update_tooltip(&tooltip) {
             Ok(true) => runtime.tray_status = None,
@@ -611,12 +638,18 @@ pub(super) fn refresh_window() {
             "混合輸入：關閉"
         });
         let mode_switch_button = wide(runtime.mode_switch.toggle_button_label());
+        let compatibility_status = wide(&compatibility::status_label(
+            runtime.compatibility_input,
+            runtime.engine.enabled(),
+            super::input::compatibility::is_enabled(),
+        ));
         unsafe {
             SetWindowTextW(runtime.status_label, status.as_ptr());
             SetWindowTextW(runtime.toggle_button, toggle.as_ptr());
             SetWindowTextW(runtime.mode_button, mode_button.as_ptr());
             SetWindowTextW(runtime.mixed_input_button, mixed_input_button.as_ptr());
             SetWindowTextW(runtime.mode_switch_button, mode_switch_button.as_ptr());
+            SetWindowTextW(runtime.compatibility_label, compatibility_status.as_ptr());
         }
         candidate::refresh(runtime);
     });
@@ -814,6 +847,7 @@ fn apply_startup_settings(runtime: &mut Runtime, settings: &Settings) -> i32 {
     runtime.engine.set_output_script(settings.output_script);
     runtime.engine.set_mixed_input(settings.mixed_input);
     runtime.startup_mode = settings.startup_mode;
+    runtime.compatibility_input = settings.compatibility_input;
     runtime.mode_switch = match settings.mode_switch {
         ModeSwitchKey::ShiftTap => ModeSwitchShortcut::ShiftTap,
         ModeSwitchKey::CtrlSpace => ModeSwitchShortcut::CtrlSpace,
@@ -844,6 +878,7 @@ fn apply_startup_settings(runtime: &mut Runtime, settings: &Settings) -> i32 {
 fn capture_preferences(runtime: &Runtime) -> Settings {
     Settings {
         startup_mode: runtime.startup_mode,
+        compatibility_input: runtime.compatibility_input,
         output_script: runtime.engine.output_script(),
         mixed_input: runtime.engine.mixed_input(),
         mode_switch: match runtime.mode_switch {
@@ -922,6 +957,11 @@ fn update_tray_icon(readding: bool) {
             runtime.character_width,
             runtime.engine.mixed_input(),
             runtime.engine.output_script(),
+            compatibility::short_status(
+                runtime.compatibility_input,
+                runtime.engine.enabled(),
+                super::input::compatibility::is_enabled(),
+            ),
         );
         let result = if readding {
             runtime.tray.readd(&tooltip)
@@ -1024,6 +1064,22 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_REFRESH => {
+            refresh_window();
+            0
+        }
+        super::input::compatibility::WM_COMPATIBILITY_CHANGED => {
+            RUNTIME.with(|state| {
+                if let Some(runtime) = state.borrow_mut().as_mut() {
+                    compatibility::synchronize_epoch(runtime);
+                    if runtime.compatibility_input
+                        && runtime.engine.enabled()
+                        && !super::input::compatibility::is_enabled()
+                    {
+                        runtime.status =
+                            "相容輸入監測已停止；按鍵已交回目前使用中的程式。".to_owned();
+                    }
+                }
+            });
             refresh_window();
             0
         }
@@ -1142,8 +1198,10 @@ unsafe extern "system" fn window_proc(
         }
         WM_DESTROY => {
             unsafe { KillTimer(window, SELECTED_TEXT_TIMER_ID) };
+            super::input::compatibility::set_notification_window(0);
             RUNTIME.with(|state| {
                 if let Some(mut runtime) = state.borrow_mut().take() {
+                    compatibility::disable(&mut runtime);
                     clear_pending_commits(&mut runtime);
                     let _ = runtime.selected_text.stop_mouse_guard();
                     runtime.typing_sound_queue.reset_keys();
@@ -1495,6 +1553,7 @@ fn tray_menu_state() -> Option<tray::MenuState> {
     RUNTIME.with(|state| {
         state.borrow().as_ref().map(|runtime| tray::MenuState {
             enabled: runtime.engine.enabled(),
+            compatibility_input: runtime.compatibility_input,
             mode: runtime.engine.mode(),
             mixed_input: runtime.engine.mixed_input(),
             game_mode: runtime.game_mode,
@@ -1517,6 +1576,7 @@ fn dispatch_tray_command(command: TrayCommand, window: HWND) {
             SetForegroundWindow(window);
         },
         TrayCommand::ToggleEnabled => toggle_enabled(),
+        TrayCommand::ToggleCompatibilityInput => toggle_compatibility_input(),
         TrayCommand::ToggleGameMode => toggle_game_mode(),
         TrayCommand::SelectChinese => select_input_mode(Mode::Chinese),
         TrayCommand::SelectEnglish => select_input_mode(Mode::English),
@@ -1956,6 +2016,7 @@ fn toggle_enabled() {
         runtime.shift_taps.invalidate_pending();
 
         if runtime.engine.enabled() {
+            compatibility::disable(runtime);
             reset_game_mode(runtime);
             reset_exclusion_observation(runtime);
             runtime.engine.set_enabled(false);
@@ -1985,7 +2046,10 @@ fn toggle_enabled() {
                     runtime.target = None;
                     runtime.focus_passthrough.reset();
                     let mouse_ready = runtime.selected_text.start_mouse_guard().is_ok();
-                    runtime.status = if !mouse_ready {
+                    let compatibility_active = compatibility::apply_preference(runtime);
+                    runtime.status = if runtime.compatibility_input && !compatibility_active {
+                        "已啟用；相容輸入監測不可用，請確認焦點與滑鼠監測。".to_owned()
+                    } else if !mouse_ready {
                         "已啟用；滑鼠選取監測不可用，選取轉換無法使用。一般文字輸入仍可使用。"
                             .to_owned()
                     } else if !runtime.selected_text.worker_available() {
@@ -2002,6 +2066,28 @@ fn toggle_enabled() {
                 }
             }
         }
+    });
+    refresh_window();
+}
+
+fn toggle_compatibility_input() {
+    RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(runtime) = state.as_mut() else {
+            return;
+        };
+        compatibility::toggle_preference_state(runtime);
+        let active = compatibility::apply_preference(runtime);
+        persist_preferences(runtime);
+        runtime.status = if !runtime.compatibility_input {
+            "相容輸入已關閉。".to_owned()
+        } else if runtime.engine.enabled() && active {
+            "相容輸入已啟用。".to_owned()
+        } else if runtime.engine.enabled() {
+            "相容輸入監測不可用；設定已保留，按鍵暫時直接交給目前使用中的程式。".to_owned()
+        } else {
+            "相容輸入已設定；啟用 LiuFlow 後套用。".to_owned()
+        };
     });
     refresh_window();
 }

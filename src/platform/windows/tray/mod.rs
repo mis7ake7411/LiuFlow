@@ -38,6 +38,7 @@ const ID_TOGGLE_PRONUNCIATION: u32 = 4013;
 const ID_TOGGLE_CHARACTER_WIDTH: u32 = 4014;
 const ID_TOGGLE_WIDTH_SHORTCUT: u32 = 4015;
 const ID_TOGGLE_TYPING_SOUND: u32 = 4016;
+const ID_TOGGLE_COMPATIBILITY_INPUT: u32 = 4017;
 const ID_SET_CANDIDATE_OPACITY_BASE: u32 = 4100;
 const ID_SET_CANDIDATE_OPACITY_LAST: u32 = 4110;
 const ID_SET_TYPING_SOUND_VOLUME_BASE: u32 = 4200;
@@ -61,6 +62,7 @@ pub(super) enum TrayCommand {
     TogglePronunciation,
     ToggleCharacterWidth,
     ToggleWidthShortcut,
+    ToggleCompatibilityInput,
     SetCandidateOpacity(i32),
     ToggleTypingSound,
     SetTypingSoundVolume(i32),
@@ -73,6 +75,7 @@ pub(super) struct MenuState {
     pub(super) enabled: bool,
     pub(super) mode: Mode,
     pub(super) mixed_input: bool,
+    pub(super) compatibility_input: bool,
     pub(super) game_mode: bool,
     pub(super) output_script: OutputScript,
     pub(super) startup_mode: Mode,
@@ -261,6 +264,7 @@ pub(super) fn tooltip(
     character_width: CharacterWidth,
     mixed_input: bool,
     output_script: OutputScript,
+    compatibility_status: &str,
 ) -> String {
     let enabled = if enabled { "已啟用" } else { "已停用" };
     let mode = match mode {
@@ -277,7 +281,7 @@ pub(super) fn tooltip(
         OutputScript::Simplified => "簡體輸出",
     };
     format!(
-        "LiuFlow｜{enabled}｜{mode}｜{character_width}｜混合輸入：{mixed_input}｜{output_script}"
+        "LiuFlow｜{enabled}｜{mode}｜{character_width}｜混合輸入：{mixed_input}｜{output_script}｜相容輸入：{compatibility_status}"
     )
 }
 
@@ -401,7 +405,7 @@ fn append_menu_entry(menu: HMENU, entry: MenuEntry) -> bool {
     added != 0
 }
 
-fn menu_entries(state: MenuState) -> [MenuEntry; 19] {
+fn menu_entries(state: MenuState) -> [MenuEntry; 20] {
     let toggle_label = if state.enabled {
         "停用 LiuFlow"
     } else {
@@ -427,6 +431,11 @@ fn menu_entries(state: MenuState) -> [MenuEntry; 19] {
         chinese_mode,
         english_mode,
         MenuEntry::item(mixed_input_label, ID_TOGGLE_MIXED_INPUT, false),
+        MenuEntry::item(
+            "相容輸入",
+            ID_TOGGLE_COMPATIBILITY_INPUT,
+            state.compatibility_input,
+        ),
         traditional_output,
         simplified_output,
         MenuEntry::item(
@@ -555,6 +564,7 @@ pub(super) fn command_from_menu_id(id: u32) -> Option<TrayCommand> {
         ID_TOGGLE_PRONUNCIATION => Some(TrayCommand::TogglePronunciation),
         ID_TOGGLE_CHARACTER_WIDTH => Some(TrayCommand::ToggleCharacterWidth),
         ID_TOGGLE_WIDTH_SHORTCUT => Some(TrayCommand::ToggleWidthShortcut),
+        ID_TOGGLE_COMPATIBILITY_INPUT => Some(TrayCommand::ToggleCompatibilityInput),
         ID_SET_CANDIDATE_OPACITY_BASE..=ID_SET_CANDIDATE_OPACITY_LAST => Some(
             TrayCommand::SetCandidateOpacity(((id - ID_SET_CANDIDATE_OPACITY_BASE) * 10) as i32),
         ),

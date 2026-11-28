@@ -229,6 +229,9 @@ enum BackendRoute {
 }
 
 fn backend_route(target: FocusTarget) -> Result<BackendRoute, JobError> {
+    if target.compatibility_epoch().is_some() {
+        return Err(JobError::Unavailable);
+    }
     if target.uia_token.is_some() {
         return Ok(BackendRoute::Uia);
     }

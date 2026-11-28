@@ -18,6 +18,7 @@ fn send_text_with(
         current_policy,
         current_focus,
         || true,
+        || None,
         inject,
     )
 }
@@ -202,6 +203,7 @@ fn prepared_send_runs_final_guard_after_policy_and_focus_queries() {
             queries.borrow_mut().push("guard");
             still_valid.get()
         },
+        || None,
         |_| {
             injections += 1;
             2
@@ -211,6 +213,39 @@ fn prepared_send_runs_final_guard_after_policy_and_focus_queries() {
     assert!(matches!(result, Err(SendError::Cancelled)));
     assert_eq!(*queries.borrow(), ["policy", "focus", "guard"]);
     assert_eq!(injections, 0);
+}
+
+#[test]
+fn prepared_send_rejects_stale_compatibility_epoch_or_route_before_injection() {
+    let expected = FocusTarget::compatibility(1, 2, 3, 7);
+    let prepared = prepare_text("x").expect("text should prepare");
+
+    for (current_focus, current_epoch, stale_epoch) in [
+        (expected, Some(8), true),
+        (FocusTarget::win32(1, 2, 3), Some(7), false),
+    ] {
+        let mut injections = 0;
+        let result = send_prepared_with(
+            expected,
+            &prepared,
+            &rules(),
+            |_| ExclusionDecision::Allowed,
+            || Some(current_focus),
+            || true,
+            || current_epoch,
+            |_| {
+                injections += 1;
+                prepared.event_count
+            },
+        );
+
+        if stale_epoch {
+            assert!(matches!(result, Err(SendError::Cancelled)));
+        } else {
+            assert!(matches!(result, Err(SendError::StaleTarget)));
+        }
+        assert_eq!(injections, 0);
+    }
 }
 
 #[test]

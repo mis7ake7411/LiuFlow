@@ -82,6 +82,7 @@ pub(super) fn send_prepared_text(
         current_exclusion_decision,
         current_focus_target,
         still_current,
+        crate::platform::windows::input::compatibility::capture_epoch,
         |_| unsafe {
             SendInput(
                 prepared.event_count,
@@ -99,6 +100,7 @@ fn send_prepared_with(
     current_policy: impl FnOnce(&ExclusionRules) -> ExclusionDecision,
     current_focus: impl FnOnce() -> Option<FocusTarget>,
     still_current: impl FnOnce() -> bool,
+    current_compatibility_epoch: impl FnOnce() -> Option<u64>,
     inject: impl FnOnce(&[INPUT]) -> u32,
 ) -> Result<(), SendError> {
     match current_policy(rules) {
@@ -111,7 +113,10 @@ fn send_prepared_with(
         return Err(SendError::StaleTarget);
     }
 
-    if !still_current() {
+    let stale_compatibility_target = expected_target
+        .compatibility_epoch()
+        .is_some_and(|epoch| current_compatibility_epoch() != Some(epoch));
+    if stale_compatibility_target || !still_current() {
         return Err(SendError::Cancelled);
     }
 

@@ -12,6 +12,7 @@ fn missing_optional_fields_use_the_documented_defaults() {
     assert_eq!(settings.startup_mode, Mode::Chinese);
     assert_eq!(settings.output_script, OutputScript::Traditional);
     assert!(!settings.mixed_input);
+    assert!(!settings.compatibility_input);
     assert_eq!(settings.mode_switch, ModeSwitchKey::ShiftTap);
     assert_eq!(settings.candidate_width, 380);
     assert_eq!(settings.candidate_zoom_steps, 10);
@@ -20,9 +21,36 @@ fn missing_optional_fields_use_the_documented_defaults() {
     assert!(settings.allow_width_switch);
     assert_eq!(settings.candidate_opacity_percent, 100);
     assert!(!settings.typing_sound_enabled);
+    assert!(settings
+        .to_json_string()
+        .expect("default settings should serialize")
+        .contains("\"compatibility_input\": false"));
     assert_eq!(settings.typing_sound_volume_percent, 30);
     assert!(settings.excluded_process_patterns.is_empty());
     assert!(settings.excluded_window_title_patterns.is_empty());
+}
+
+#[test]
+fn compatibility_input_preference_round_trips() {
+    let settings = Settings::from_json_str(r#"{"version":1,"compatibility_input":true}"#)
+        .expect("the compatibility preference should load");
+    let json = settings
+        .to_json_string()
+        .expect("the compatibility preference should serialize");
+
+    assert!(json.contains("\"compatibility_input\": true"));
+    assert_eq!(Settings::from_json_str(&json).unwrap(), settings);
+}
+
+#[test]
+fn compatibility_input_preference_requires_a_boolean() {
+    for value in ["null", "0", "\"true\""] {
+        let json = format!(r#"{{"version":1,"compatibility_input":{value}}}"#);
+        let error = Settings::from_json_str(&json).unwrap_err();
+
+        assert_eq!(error.field(), "compatibility_input", "input: {json}");
+        assert!(error.reason().contains("boolean"), "input: {json}");
+    }
 }
 
 #[test]
@@ -31,6 +59,7 @@ fn all_nondefault_values_round_trip_as_stable_pretty_json() {
         startup_mode: Mode::English,
         output_script: OutputScript::Simplified,
         mixed_input: true,
+        compatibility_input: true,
         mode_switch: ModeSwitchKey::CtrlSpace,
         candidate_width: 500,
         candidate_zoom_steps: 30,
@@ -56,6 +85,7 @@ fn all_nondefault_values_round_trip_as_stable_pretty_json() {
             "  \"startup_mode\": \"english\",\n",
             "  \"output_script\": \"simplified\",\n",
             "  \"mixed_input\": true,\n",
+            "  \"compatibility_input\": true,\n",
             "  \"mode_switch\": \"ctrl_space\",\n",
             "  \"candidate_width\": 500,\n",
             "  \"candidate_zoom_steps\": 30,\n",

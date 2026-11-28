@@ -87,6 +87,23 @@ fn operation_ids_round_trip_through_nonzero_message_parameters() {
 }
 
 #[test]
+fn manual_compatibility_target_is_rejected_before_worker_availability_check() {
+    let mut state = State::default();
+
+    let error = state
+        .begin(
+            Command::SelectedCodesToText,
+            42,
+            Some(FocusTarget::compatibility(1, 2, 3, 7)),
+            dictionary(),
+            OutputScript::Traditional,
+        )
+        .expect_err("manual compatibility target must reject selection conversion");
+
+    assert_eq!(error, super::StartError::CompatibilityTarget);
+}
+
+#[test]
 fn zero_is_reserved_and_high_bit_message_ids_preserve_their_bits() {
     assert_eq!(encode_operation_id(0), None);
     assert_eq!(decode_operation_id(0), None);

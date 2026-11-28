@@ -36,6 +36,7 @@ use super::{
     },
     runtime::{
         RUNTIME, WM_REFRESH, WM_RUN_COMMAND, WM_SET_GAME_MODE, WM_TYPING_SOUND, command_message_id,
+        compatibility as runtime_compatibility,
     },
     typing_sound::KeySoundQueue,
 };
@@ -104,6 +105,19 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     }
     if event_origin.bypasses_engine() {
         return unsafe { CallNextHookEx(0, code, wparam, lparam) };
+    }
+    let compatibility_changed = RUNTIME.with(|state| {
+        state
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(runtime_compatibility::synchronize_epoch)
+    });
+    if compatibility_changed {
+        RUNTIME.with(|state| {
+            if let Some(runtime) = state.borrow().as_ref() {
+                unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+            }
+        });
     }
 
     let key_message = wparam as u32;
@@ -206,10 +220,17 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 if runtime.game_mode {
                     runtime.shift_taps.invalidate_pending();
                 }
+                let compatibility_unavailable =
+                    runtime_compatibility::should_bypass_unavailable_input(
+                        runtime.compatibility_input,
+                        runtime.engine.enabled(),
+                        super::input::compatibility::is_enabled(),
+                    );
                 if !excluded
                     && shift_tap
                     && mode_switch_allowed(runtime.engine.enabled(), runtime.game_mode)
                     && runtime.mode_switch.shift_enabled()
+                    && !compatibility_unavailable
                 {
                     toggle_mode_from_shift(runtime);
                 }
@@ -220,6 +241,27 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         false
     });
     if exclusion_state_changed {
+        RUNTIME.with(|state| {
+            if let Some(runtime) = state.borrow().as_ref() {
+                unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+            }
+        });
+    }
+    let navigation_cancelled = RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(runtime) = state.as_mut() else {
+            return false;
+        };
+        let modifiers = key_modifiers(virtual_key, event.flags, &runtime.modifier_keys_down);
+        runtime_compatibility::cancel_for_navigation(
+            runtime,
+            super::input::compatibility::is_enabled(),
+            is_down,
+            virtual_key,
+            modifiers,
+        )
+    });
+    if navigation_cancelled {
         RUNTIME.with(|state| {
             if let Some(runtime) = state.borrow().as_ref() {
                 unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
@@ -310,6 +352,45 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             runtime.shift_taps.invalidate_pending();
         }
     });
+
+    let compatibility_unavailable = RUNTIME.with(|state| {
+        state.borrow().as_ref().is_some_and(|runtime| {
+            runtime_compatibility::should_bypass_unavailable_input(
+                runtime.compatibility_input,
+                runtime.engine.enabled(),
+                super::input::compatibility::is_enabled(),
+            )
+        })
+    });
+    if compatibility_unavailable {
+        let consumed = RUNTIME.with(|state| {
+            let mut state = state.borrow_mut();
+            let Some(runtime) = state.as_mut() else {
+                return false;
+            };
+            if is_down {
+                let ctrl_space = vk == VK_SPACE as usize
+                    && runtime.ctrl_space_keys.update(true, false, false)
+                        == CtrlSpaceAction::Consume;
+                return ctrl_space
+                    || runtime.command_key_repeat.swallows_keydown(vk)
+                    || runtime.swallowed_keys[vk];
+            }
+
+            runtime.game_mode_commands.release_key(virtual_key as u16);
+            let ctrl_space = vk == VK_SPACE as usize
+                && runtime.ctrl_space_keys.update(false, false, false) == CtrlSpaceAction::Consume;
+            let command_repeat = runtime.command_key_repeat.release(vk);
+            let swallowed = runtime.swallowed_keys[vk];
+            runtime.swallowed_keys[vk] = false;
+            ctrl_space || command_repeat || swallowed
+        });
+        return if consumed {
+            1
+        } else {
+            unsafe { CallNextHookEx(0, code, wparam, lparam) }
+        };
+    }
 
     if virtual_key as u16 == VK_SPACE {
         let ctrl_space_action = RUNTIME.with(|state| {
@@ -586,17 +667,26 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 let is_selected_command =
                     super::runtime::selected_text::conversion_kind(command).is_some();
                 let message_parameter = if is_selected_command {
-                    match runtime.selected_text.begin(
-                        command,
-                        event.time,
+                    if !runtime_compatibility::selection_conversion_allowed(
+                        super::input::compatibility::is_enabled(),
                         command_focus,
-                        runtime.engine.dictionary_snapshot(),
-                        runtime.engine.output_script(),
                     ) {
-                        Ok(id) => super::runtime::selected_text::encode_operation_id(id),
-                        Err(error) => {
-                            runtime.status = error.message().to_owned();
-                            None
+                        runtime.selected_text.cancel();
+                        runtime.status = "相容輸入模式不支援選取轉換；未送出文字。".to_owned();
+                        None
+                    } else {
+                        match runtime.selected_text.begin(
+                            command,
+                            event.time,
+                            command_focus,
+                            runtime.engine.dictionary_snapshot(),
+                            runtime.engine.output_script(),
+                        ) {
+                            Ok(id) => super::runtime::selected_text::encode_operation_id(id),
+                            Err(error) => {
+                                runtime.status = error.message().to_owned();
+                                None
+                            }
                         }
                     }
                 } else {

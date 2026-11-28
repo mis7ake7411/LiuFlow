@@ -9,6 +9,7 @@ fn menu_state() -> MenuState {
         enabled: true,
         mode: Mode::Chinese,
         mixed_input: false,
+        compatibility_input: false,
         game_mode: false,
         output_script: OutputScript::Traditional,
         startup_mode: Mode::Chinese,
@@ -30,6 +31,10 @@ fn tray_menu_ids_map_to_distinct_tray_actions() {
     assert_eq!(
         command_from_menu_id(ID_TOGGLE_ENABLED),
         Some(TrayCommand::ToggleEnabled)
+    );
+    assert_eq!(
+        command_from_menu_id(ID_TOGGLE_COMPATIBILITY_INPUT),
+        Some(TrayCommand::ToggleCompatibilityInput)
     );
     assert_eq!(
         command_from_menu_id(ID_TOGGLE_GAME_MODE),
@@ -439,9 +444,10 @@ fn tooltip_includes_enabled_mode_and_mixed_input_state() {
             Mode::Chinese,
             CharacterWidth::Half,
             false,
-            OutputScript::Traditional
+            OutputScript::Traditional,
+            "關閉"
         ),
-        "LiuFlow｜已啟用｜中文模式｜半形｜混合輸入：關閉｜繁體輸出"
+        "LiuFlow｜已啟用｜中文模式｜半形｜混合輸入：關閉｜繁體輸出｜相容輸入：關閉"
     );
     assert_eq!(
         tooltip(
@@ -449,9 +455,48 @@ fn tooltip_includes_enabled_mode_and_mixed_input_state() {
             Mode::English,
             CharacterWidth::Full,
             true,
-            OutputScript::Simplified
+            OutputScript::Simplified,
+            "已啟用"
         ),
-        "LiuFlow｜已停用｜英文模式｜全形｜混合輸入：開啟｜簡體輸出"
+        "LiuFlow｜已停用｜英文模式｜全形｜混合輸入：開啟｜簡體輸出｜相容輸入：已啟用"
+    );
+}
+
+#[test]
+fn compatibility_input_menu_item_checks_the_saved_preference_and_fits_tooltip_limit() {
+    let entries = menu_entries(MenuState {
+        compatibility_input: true,
+        ..menu_state()
+    });
+    let item = entries
+        .iter()
+        .find(|entry| entry.id == ID_TOGGLE_COMPATIBILITY_INPUT)
+        .expect("compatibility input item should be present");
+    assert_eq!(item.label, "相容輸入");
+    assert!(item.checked);
+    assert_eq!(
+        command_from_menu_id(item.id),
+        Some(TrayCommand::ToggleCompatibilityInput)
+    );
+
+    let tooltip = tooltip(
+        true,
+        Mode::Chinese,
+        CharacterWidth::Half,
+        false,
+        OutputScript::Traditional,
+        "監測不可用",
+    );
+    let mut buffer = [0u16; 128];
+    assert!(tooltip.encode_utf16().count() <= 127);
+    write_tooltip(&mut buffer, &tooltip);
+    let terminator = buffer
+        .iter()
+        .position(|unit| *unit == 0)
+        .expect("tooltip should be terminated");
+    assert_eq!(
+        String::from_utf16(&buffer[..terminator]).expect("tooltip should be valid UTF-16"),
+        tooltip
     );
 }
 
