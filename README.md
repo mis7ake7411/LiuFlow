@@ -25,7 +25,19 @@ LiuFlow 是規劃中的 Windows 輸入法。首要目標是在目前應用程式
 
 Rust 原生 TSF 是目前建議的原型方向，尚非已核定的完整架構。原型應先隔離 COM／TSF 載入與組字生命週期，之後再決定候選、命令、設定和既有字庫的接入方式；字庫優先由使用者匯入其有權使用的資料。
 
-目前本機命令搜尋尚未找到 `rustc`、`cargo`、`cl` 或 `msbuild`，常見位置也未找到 Rust 與 Windows SDK。尚未安裝工具鏈、建立程式骨架或執行 TSF 註冊。開始可執行原型前，需先確認可用的 Windows 編譯工具鏈及其使用者層級安裝方式。
+目前開發電腦已在本專案的 `.tools` 安裝 Rust 1.100.1 與 Cargo 1.100.1，使用 `x86_64-pc-windows-gnu`。已通過呼叫 Windows API 的最小編譯與執行檢查，但尚未驗證 TSF DLL 的建置、註冊或宿主載入。GNU 工具鏈先供原型驗證；若 TSF 整合需要 MSVC，再依實測結果調整。
+
+### 在這台電腦使用 Rust
+
+在 `C:\Users\user\IdeaProjects\LiuFlow` 開啟一般權限的 PowerShell，執行：
+
+```powershell
+.\scripts\use-rust.ps1
+rustc --version
+cargo --version
+```
+
+這只設定**目前 PowerShell 視窗**的 `CARGO_HOME`、`RUSTUP_HOME` 與 `PATH`，不修改使用者或系統的永久 PATH。工具鏈本體保存在本專案的 `.tools`，該目錄不納入 Git。新電腦可先在同一目錄執行 `.\scripts\setup-rust.ps1`；它會從 Rust 官方網站下載安裝檔、驗證 SHA-256，並安裝到專案內。此步驟不要求管理員，但需要網路連線。
 
 ## 參考
 
