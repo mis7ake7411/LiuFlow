@@ -22,10 +22,7 @@ use windows_sys::Win32::{
     },
 };
 
-use liuflow::core::{
-    dictionary::Dictionary,
-    engine::{Action, Engine, Key, Mode},
-};
+use liuflow::core::engine::{Action, Engine, Key, Mode};
 
 use super::{
     browser_focus::{self, ProbeResult},
@@ -1001,6 +998,7 @@ fn is_alt_key(key: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use liuflow::core::dictionary::Dictionary;
 
     #[test]
     fn maps_period_key_when_unmodified() {
