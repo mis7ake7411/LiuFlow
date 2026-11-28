@@ -27,6 +27,7 @@ use super::{
     commit_queue::{EnqueueError, MAX_PENDING_COMMITS, PendingCommit, PendingCommitQueue},
     hook,
     input::{
+        focus::{FocusPassThroughGuard, FocusTarget, set_uia_ready},
         game_mode::GameModeCommandRecognizer,
         keyboard::{CtrlSpaceKeyTracker, ShiftTapTracker, current_modifier_keys},
     },
@@ -140,55 +141,6 @@ const WINDOW_TITLE: &[u16] = &[
     76, 105, 117, 70, 108, 111, 119, 32, 45, 32, 22072, 34662, 31859, 36664, 20837, 27861, 0,
 ];
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct FocusTarget {
-    pub(super) foreground: HWND,
-    pub(super) focus: HWND,
-    pub(super) process_id: u32,
-    pub(super) uia_token: Option<super::browser_focus::ElementToken>,
-}
-
-impl PartialEq for FocusTarget {
-    fn eq(&self, other: &Self) -> bool {
-        if self.foreground != other.foreground || self.process_id != other.process_id {
-            return false;
-        }
-
-        match (self.uia_token, other.uia_token) {
-            (Some(left), Some(right)) => left == right,
-            (None, None) => self.focus == other.focus,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for FocusTarget {}
-
-impl FocusTarget {
-    pub(super) fn win32(foreground: HWND, focus: HWND, process_id: u32) -> Self {
-        Self {
-            foreground,
-            focus,
-            process_id,
-            uia_token: None,
-        }
-    }
-
-    pub(super) fn uia(
-        foreground: HWND,
-        focus: HWND,
-        process_id: u32,
-        token: super::browser_focus::ElementToken,
-    ) -> Self {
-        Self {
-            foreground,
-            focus,
-            process_id,
-            uia_token: Some(token),
-        }
-    }
-}
-
 pub(super) struct Runtime {
     pub(super) engine: Engine,
     pub(super) game_mode: bool,
@@ -203,7 +155,7 @@ pub(super) struct Runtime {
     pub(super) candidate_label: HWND,
     pub(super) hook: HHOOK,
     pub(super) target: Option<FocusTarget>,
-    pub(super) focus_passthrough: hook::FocusPassThroughGuard,
+    pub(super) focus_passthrough: FocusPassThroughGuard,
     pub(super) pending_commits: PendingCommitQueue<FocusTarget>,
     pub(super) pending_commit_warning: Option<String>,
     pub(super) swallowed_keys: [bool; 256],
@@ -400,7 +352,7 @@ pub fn run() {
             candidate_label,
             hook: 0,
             target: None,
-            focus_passthrough: hook::FocusPassThroughGuard::default(),
+            focus_passthrough: FocusPassThroughGuard::default(),
             pending_commits: PendingCommitQueue::default(),
             pending_commit_warning: None,
             swallowed_keys: [false; 256],
@@ -957,14 +909,14 @@ fn toggle_enabled() {
             runtime.engine.set_enabled(false);
             runtime.target = None;
             runtime.focus_passthrough.reset();
-            hook::set_uia_ready(false);
+            set_uia_ready(false);
             clear_pending_commits(runtime);
             runtime.status = "已停用。".to_owned();
             hook::uninstall(runtime.hook);
             runtime.hook = 0;
         } else {
             let uia_ready = browser_focus::warm_up();
-            hook::set_uia_ready(uia_ready);
+            set_uia_ready(uia_ready);
             match hook::install() {
                 Ok(hook) => {
                     runtime.hook = hook;
@@ -979,7 +931,7 @@ fn toggle_enabled() {
                     };
                 }
                 Err(error) => {
-                    hook::set_uia_ready(false);
+                    set_uia_ready(false);
                     runtime.status = format!("安裝鍵盤 hook 失敗，Windows 錯誤碼 {error}。");
                 }
             }
@@ -1089,7 +1041,7 @@ mod tests {
             candidate_label: 0,
             hook: 0,
             target: None,
-            focus_passthrough: hook::FocusPassThroughGuard::default(),
+            focus_passthrough: FocusPassThroughGuard::default(),
             pending_commits: PendingCommitQueue::default(),
             pending_commit_warning: None,
             swallowed_keys: [false; 256],
@@ -1194,9 +1146,9 @@ mod tests {
         assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
         let focus = FocusTarget::win32(1, 2, 3);
         runtime.target = Some(focus);
-        runtime
-            .focus_passthrough
-            .block_after_passthrough(hook::FocusObservation::Editable(focus));
+        runtime.focus_passthrough.block_after_passthrough(
+            super::super::input::focus::FocusObservation::Editable(focus),
+        );
         runtime
             .pending_commits
             .enqueue(
@@ -1216,11 +1168,9 @@ mod tests {
         assert_eq!(runtime.target, None);
         assert_eq!(runtime.pending_commits.pop_front(), None);
         assert_eq!(runtime.pending_commit_warning, None);
-        assert!(
-            !runtime
-                .focus_passthrough
-                .must_pass_through(hook::FocusObservation::Editable(focus))
-        );
+        assert!(!runtime.focus_passthrough.must_pass_through(
+            super::super::input::focus::FocusObservation::Editable(focus)
+        ));
 
         assert!(!set_game_mode(&mut runtime, true));
         assert!(set_game_mode(&mut runtime, false));

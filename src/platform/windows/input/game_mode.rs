@@ -1,4 +1,4 @@
-use super::super::runtime::FocusTarget;
+use super::focus::FocusTarget;
 use liuflow::core::engine::Key;
 use windows_sys::Win32::{Foundation::HWND, UI::Input::KeyboardAndMouse::VK_SPACE};
 

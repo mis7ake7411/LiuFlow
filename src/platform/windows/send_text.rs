@@ -4,7 +4,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
 };
 
-use super::{hook::current_focus_target, runtime::FocusTarget};
+use super::input::focus::{FocusTarget, current_focus_target};
 
 pub(super) const INJECTION_TAG: usize = 0x4C49_5546_4C4F_5701;
 

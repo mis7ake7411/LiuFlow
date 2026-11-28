@@ -1,19 +1,14 @@
-use std::{
-    mem::{size_of, zeroed},
-    ptr::null,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::ptr::null;
 
 use windows_sys::Win32::{
     Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM},
-    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
+    System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::VK_SPACE,
         WindowsAndMessaging::{
-            CallNextHookEx, GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow,
-            GetGUIThreadInfo, GetWindowLongW, GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT,
-            PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN,
-            WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            CallNextHookEx, GetForegroundWindow, HHOOK, KBDLLHOOKSTRUCT, PostMessageW,
+            SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
+            WM_SYSKEYDOWN, WM_SYSKEYUP,
         },
     },
 };
@@ -21,16 +16,19 @@ use windows_sys::Win32::{
 use liuflow::core::engine::{Action, Engine, Key, Mode};
 
 use super::{
-    browser_focus::{self, ProbeResult},
-    input::game_mode::mode_switch_allowed,
     input::keyboard::{
         CtrlSpaceAction, is_modifier_key, is_plain_ctrl_space, key_modifiers,
         keyboard_event_origin, map_key, modifier_breaks_game_mode_command, normalize_virtual_key,
         physical_modifier_snapshot, reconcile_modifier_state, should_consume_swallowed_repeat,
     },
-    runtime::{
-        FocusTarget, RUNTIME, WM_REFRESH, WM_RUN_COMMAND, WM_SET_GAME_MODE, command_message_id,
+    input::{
+        focus::{
+            FocusObservation, FocusTarget, current_focus_observation, current_focus_target,
+            focus_observation_matches,
+        },
+        game_mode::mode_switch_allowed,
     },
+    runtime::{RUNTIME, WM_REFRESH, WM_RUN_COMMAND, WM_SET_GAME_MODE, command_message_id},
 };
 
 pub(super) fn install() -> Result<HHOOK, u32> {
@@ -498,137 +496,6 @@ enum ShiftToggleDecision {
     CancelComposition,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum FocusObservation {
-    Editable(FocusTarget),
-    Ineligible(FocusTarget),
-    Unavailable { foreground: HWND },
-    Timeout { foreground: HWND },
-    NoTarget { foreground: Option<HWND> },
-}
-
-impl FocusObservation {
-    fn foreground(self) -> Option<HWND> {
-        match self {
-            Self::Editable(target) | Self::Ineligible(target) => Some(target.foreground),
-            Self::Unavailable { foreground } | Self::Timeout { foreground } => Some(foreground),
-            Self::NoTarget { foreground } => foreground,
-        }
-    }
-
-    fn editable_target(self) -> Option<FocusTarget> {
-        match self {
-            Self::Editable(target) => Some(target),
-            Self::Ineligible(_)
-            | Self::Unavailable { .. }
-            | Self::Timeout { .. }
-            | Self::NoTarget { .. } => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BlockedFocus {
-    Target(FocusTarget),
-    Foreground(HWND),
-}
-
-#[derive(Default)]
-pub(super) struct FocusPassThroughGuard {
-    blocked: Option<BlockedFocus>,
-}
-
-impl FocusPassThroughGuard {
-    pub(super) fn must_pass_through(&mut self, observation: FocusObservation) -> bool {
-        let Some(blocked) = self.blocked else {
-            return false;
-        };
-        if blocked_focus_matches(blocked, observation) {
-            true
-        } else {
-            self.blocked = None;
-            false
-        }
-    }
-
-    pub(super) fn block_after_passthrough(&mut self, observation: FocusObservation) -> bool {
-        let blocked = match observation {
-            FocusObservation::Editable(target) | FocusObservation::Ineligible(target) => {
-                Some(BlockedFocus::Target(target))
-            }
-            FocusObservation::Unavailable { foreground }
-            | FocusObservation::Timeout { foreground } => {
-                Some(BlockedFocus::Foreground(foreground))
-            }
-            FocusObservation::NoTarget {
-                foreground: Some(foreground),
-            } => Some(BlockedFocus::Foreground(foreground)),
-            FocusObservation::NoTarget { foreground: None } => None,
-        };
-        let changed = self.blocked != blocked;
-        self.blocked = blocked;
-        changed
-    }
-
-    pub(super) fn reset(&mut self) {
-        self.blocked = None;
-    }
-}
-
-fn blocked_focus_matches(blocked: BlockedFocus, current: FocusObservation) -> bool {
-    match blocked {
-        BlockedFocus::Target(previous) => match current {
-            FocusObservation::Editable(target) | FocusObservation::Ineligible(target) => {
-                target == previous
-            }
-            FocusObservation::Unavailable { .. }
-            | FocusObservation::Timeout { .. }
-            | FocusObservation::NoTarget { .. } => current
-                .foreground()
-                .map_or(true, |foreground| foreground == previous.foreground),
-        },
-        BlockedFocus::Foreground(previous) => current
-            .foreground()
-            .map_or(true, |foreground| foreground == previous),
-    }
-}
-
-fn focus_observation_matches(observation: FocusObservation, expected: Option<FocusTarget>) -> bool {
-    observation.editable_target() == expected
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Win32EditRoute {
-    Editable,
-    Ineligible,
-    UseUia,
-    Unavailable,
-}
-
-fn classify_win32_edit_route(class_name: Option<&str>, style: Option<u32>) -> Win32EditRoute {
-    let Some(class_name) = class_name else {
-        return Win32EditRoute::Unavailable;
-    };
-    if matches!(
-        class_name,
-        "Edit" | "RichEdit20W" | "RICHEDIT50W" | "RichEditD2DPT"
-    ) {
-        if style.is_some_and(is_supported_edit_style) {
-            Win32EditRoute::Editable
-        } else {
-            Win32EditRoute::Ineligible
-        }
-    } else {
-        Win32EditRoute::UseUia
-    }
-}
-
-static UIA_READY: AtomicBool = AtomicBool::new(false);
-
-pub(super) fn set_uia_ready(ready: bool) {
-    UIA_READY.store(ready, Ordering::Release);
-}
-
 fn shift_toggle_decision(
     composing: bool,
     expected_target: Option<FocusTarget>,
@@ -643,238 +510,10 @@ fn shift_toggle_decision(
     }
 }
 
-pub(super) fn current_focus_target() -> Option<FocusTarget> {
-    current_focus_observation().editable_target()
-}
-
-pub(super) fn current_focus_observation() -> FocusObservation {
-    unsafe {
-        let foreground = GetForegroundWindow();
-        if foreground == 0 {
-            return FocusObservation::NoTarget { foreground: None };
-        }
-        let mut process_id = 0u32;
-        let thread_id = GetWindowThreadProcessId(foreground, &mut process_id);
-        if thread_id == 0 || process_id == 0 {
-            return FocusObservation::Unavailable { foreground };
-        }
-        if process_id == GetCurrentProcessId() {
-            return FocusObservation::NoTarget {
-                foreground: Some(foreground),
-            };
-        }
-
-        let mut information: GUITHREADINFO = zeroed();
-        information.cbSize = size_of::<GUITHREADINFO>() as u32;
-        if GetGUIThreadInfo(thread_id, &mut information) == 0 || information.hwndFocus == 0 {
-            return FocusObservation::Unavailable { foreground };
-        }
-
-        let mut focused_process_id = 0u32;
-        GetWindowThreadProcessId(information.hwndFocus, &mut focused_process_id);
-        if focused_process_id != process_id || focused_process_id == 0 {
-            return FocusObservation::Unavailable { foreground };
-        }
-
-        let mut class_name = [0u16; 64];
-        let count = GetClassNameW(
-            information.hwndFocus,
-            class_name.as_mut_ptr(),
-            class_name.len() as i32,
-        );
-        if count <= 0 {
-            return FocusObservation::Unavailable { foreground };
-        }
-        let class_name = String::from_utf16_lossy(&class_name[..count as usize]);
-        let route = classify_win32_edit_route(
-            Some(&class_name),
-            Some(GetWindowLongW(information.hwndFocus, GWL_STYLE) as u32),
-        );
-
-        match route {
-            Win32EditRoute::Editable => FocusObservation::Editable(FocusTarget::win32(
-                foreground,
-                information.hwndFocus,
-                process_id,
-            )),
-            Win32EditRoute::Ineligible => FocusObservation::Ineligible(FocusTarget::win32(
-                foreground,
-                information.hwndFocus,
-                process_id,
-            )),
-            Win32EditRoute::Unavailable => FocusObservation::Unavailable { foreground },
-            Win32EditRoute::UseUia => {
-                if !UIA_READY.load(Ordering::Acquire) {
-                    return FocusObservation::Unavailable { foreground };
-                }
-                match browser_focus::probe_foreground_edit(foreground) {
-                    ProbeResult::Editable(token) => FocusObservation::Editable(FocusTarget::uia(
-                        foreground,
-                        information.hwndFocus,
-                        process_id,
-                        token,
-                    )),
-                    ProbeResult::Ineligible(token) => FocusObservation::Ineligible(
-                        FocusTarget::uia(foreground, information.hwndFocus, process_id, token),
-                    ),
-                    ProbeResult::Unavailable => FocusObservation::Unavailable { foreground },
-                    ProbeResult::Timeout => FocusObservation::Timeout { foreground },
-                }
-            }
-        }
-    }
-}
-
-fn is_supported_edit_style(style: u32) -> bool {
-    style != 0 && style & (0x20 | 0x0800) == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use liuflow::core::dictionary::Dictionary;
-
-    #[test]
-    fn rejects_zero_password_and_read_only_edit_styles() {
-        assert!(!is_supported_edit_style(0));
-        assert!(!is_supported_edit_style(0x20));
-        assert!(!is_supported_edit_style(0x0800));
-        assert!(is_supported_edit_style(0x4000_0000));
-    }
-
-    #[test]
-    fn standard_password_and_read_only_edits_never_fall_back_to_uia() {
-        assert_eq!(
-            classify_win32_edit_route(Some("Edit"), Some(0x20)),
-            Win32EditRoute::Ineligible
-        );
-        assert_eq!(
-            classify_win32_edit_route(Some("Edit"), Some(0x0800)),
-            Win32EditRoute::Ineligible
-        );
-        assert_eq!(
-            classify_win32_edit_route(Some("RichEdit20W"), Some(0x20)),
-            Win32EditRoute::Ineligible
-        );
-        assert_eq!(
-            classify_win32_edit_route(Some("Chrome_RenderWidgetHostHWND"), Some(0)),
-            Win32EditRoute::UseUia
-        );
-    }
-
-    #[test]
-    fn browser_focus_identity_uses_uia_token_instead_of_shared_hwnd() {
-        let first = FocusTarget {
-            foreground: 1,
-            focus: 2,
-            process_id: 3,
-            uia_token: Some(super::super::browser_focus::test_element_token(10)),
-        };
-        let same_element = FocusTarget { focus: 99, ..first };
-        let other_element = FocusTarget {
-            uia_token: Some(super::super::browser_focus::test_element_token(11)),
-            ..first
-        };
-
-        assert_eq!(first, same_element);
-        assert_ne!(first, other_element);
-    }
-
-    #[test]
-    fn ineligible_first_key_blocks_following_key_in_same_uia_element() {
-        let target = FocusTarget {
-            foreground: 1,
-            focus: 2,
-            process_id: 3,
-            uia_token: Some(super::super::browser_focus::test_element_token(10)),
-        };
-        let mut guard = FocusPassThroughGuard::default();
-
-        guard.block_after_passthrough(FocusObservation::Ineligible(target));
-
-        assert!(guard.must_pass_through(FocusObservation::Editable(target)));
-    }
-
-    #[test]
-    fn a_different_uia_token_can_retry_with_the_current_first_key() {
-        let old = FocusTarget {
-            foreground: 1,
-            focus: 2,
-            process_id: 3,
-            uia_token: Some(super::super::browser_focus::test_element_token(10)),
-        };
-        let new = FocusTarget {
-            uia_token: Some(super::super::browser_focus::test_element_token(11)),
-            ..old
-        };
-        let mut guard = FocusPassThroughGuard::default();
-        guard.block_after_passthrough(FocusObservation::Ineligible(old));
-
-        assert!(!guard.must_pass_through(FocusObservation::Editable(new)));
-    }
-
-    #[test]
-    fn unknown_uia_focus_stays_blocked_for_the_same_foreground_window() {
-        let target = FocusTarget {
-            foreground: 1,
-            focus: 2,
-            process_id: 3,
-            uia_token: Some(super::super::browser_focus::test_element_token(10)),
-        };
-        let mut guard = FocusPassThroughGuard::default();
-        guard.block_after_passthrough(FocusObservation::Timeout { foreground: 1 });
-
-        assert!(guard.must_pass_through(FocusObservation::Editable(target)));
-        assert!(
-            !guard.must_pass_through(FocusObservation::Editable(FocusTarget {
-                foreground: 4,
-                ..target
-            }))
-        );
-    }
-
-    #[test]
-    fn focus_switch_without_an_editable_target_blocks_until_foreground_changes() {
-        let same_foreground = FocusObservation::NoTarget {
-            foreground: Some(4),
-        };
-        let mut guard = FocusPassThroughGuard::default();
-
-        guard.block_after_passthrough(same_foreground);
-
-        assert!(guard.must_pass_through(same_foreground));
-        assert!(guard.must_pass_through(FocusObservation::Timeout { foreground: 4 }));
-        assert!(!guard.must_pass_through(FocusObservation::NoTarget {
-            foreground: Some(5),
-        }));
-    }
-
-    #[test]
-    fn a_changed_composition_focus_is_not_a_valid_target() {
-        let target = FocusTarget {
-            foreground: 1,
-            focus: 2,
-            process_id: 3,
-            uia_token: Some(super::super::browser_focus::test_element_token(10)),
-        };
-        let other_dom_element = FocusTarget {
-            uia_token: Some(super::super::browser_focus::test_element_token(11)),
-            ..target
-        };
-
-        assert!(focus_observation_matches(
-            FocusObservation::Editable(target),
-            Some(target)
-        ));
-        assert!(!focus_observation_matches(
-            FocusObservation::Editable(other_dom_element),
-            Some(target)
-        ));
-        assert!(!focus_observation_matches(
-            FocusObservation::Timeout { foreground: 1 },
-            Some(target)
-        ));
-    }
 
     #[test]
     fn shift_tap_with_changed_composition_focus_cancels_without_switching_mode() {

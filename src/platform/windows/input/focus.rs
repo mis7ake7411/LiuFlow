@@ -1,0 +1,298 @@
+use std::{
+    mem::{size_of, zeroed},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use windows_sys::Win32::{
+    Foundation::HWND,
+    System::Threading::GetCurrentProcessId,
+    UI::WindowsAndMessaging::{
+        GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
+        GetWindowLongW, GetWindowThreadProcessId,
+    },
+};
+
+use super::super::browser_focus::{self, ProbeResult};
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::platform::windows) struct FocusTarget {
+    pub(in crate::platform::windows) foreground: HWND,
+    pub(in crate::platform::windows) focus: HWND,
+    pub(in crate::platform::windows) process_id: u32,
+    pub(in crate::platform::windows) uia_token: Option<super::super::browser_focus::ElementToken>,
+}
+
+impl PartialEq for FocusTarget {
+    fn eq(&self, other: &Self) -> bool {
+        if self.foreground != other.foreground || self.process_id != other.process_id {
+            return false;
+        }
+
+        match (self.uia_token, other.uia_token) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => self.focus == other.focus,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for FocusTarget {}
+
+impl FocusTarget {
+    pub(in crate::platform::windows) fn win32(
+        foreground: HWND,
+        focus: HWND,
+        process_id: u32,
+    ) -> Self {
+        Self {
+            foreground,
+            focus,
+            process_id,
+            uia_token: None,
+        }
+    }
+
+    pub(in crate::platform::windows) fn uia(
+        foreground: HWND,
+        focus: HWND,
+        process_id: u32,
+        token: super::super::browser_focus::ElementToken,
+    ) -> Self {
+        Self {
+            foreground,
+            focus,
+            process_id,
+            uia_token: Some(token),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::platform::windows) enum FocusObservation {
+    Editable(FocusTarget),
+    Ineligible(FocusTarget),
+    Unavailable { foreground: HWND },
+    Timeout { foreground: HWND },
+    NoTarget { foreground: Option<HWND> },
+}
+
+impl FocusObservation {
+    fn foreground(self) -> Option<HWND> {
+        match self {
+            Self::Editable(target) | Self::Ineligible(target) => Some(target.foreground),
+            Self::Unavailable { foreground } | Self::Timeout { foreground } => Some(foreground),
+            Self::NoTarget { foreground } => foreground,
+        }
+    }
+
+    pub(in crate::platform::windows) fn editable_target(self) -> Option<FocusTarget> {
+        match self {
+            Self::Editable(target) => Some(target),
+            Self::Ineligible(_)
+            | Self::Unavailable { .. }
+            | Self::Timeout { .. }
+            | Self::NoTarget { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BlockedFocus {
+    Target(FocusTarget),
+    Foreground(HWND),
+}
+
+#[derive(Default)]
+pub(in crate::platform::windows) struct FocusPassThroughGuard {
+    blocked: Option<BlockedFocus>,
+}
+
+impl FocusPassThroughGuard {
+    pub(in crate::platform::windows) fn must_pass_through(
+        &mut self,
+        observation: FocusObservation,
+    ) -> bool {
+        let Some(blocked) = self.blocked else {
+            return false;
+        };
+        if blocked_focus_matches(blocked, observation) {
+            true
+        } else {
+            self.blocked = None;
+            false
+        }
+    }
+
+    pub(in crate::platform::windows) fn block_after_passthrough(
+        &mut self,
+        observation: FocusObservation,
+    ) -> bool {
+        let blocked = match observation {
+            FocusObservation::Editable(target) | FocusObservation::Ineligible(target) => {
+                Some(BlockedFocus::Target(target))
+            }
+            FocusObservation::Unavailable { foreground }
+            | FocusObservation::Timeout { foreground } => {
+                Some(BlockedFocus::Foreground(foreground))
+            }
+            FocusObservation::NoTarget {
+                foreground: Some(foreground),
+            } => Some(BlockedFocus::Foreground(foreground)),
+            FocusObservation::NoTarget { foreground: None } => None,
+        };
+        let changed = self.blocked != blocked;
+        self.blocked = blocked;
+        changed
+    }
+
+    pub(in crate::platform::windows) fn reset(&mut self) {
+        self.blocked = None;
+    }
+}
+
+fn blocked_focus_matches(blocked: BlockedFocus, current: FocusObservation) -> bool {
+    match blocked {
+        BlockedFocus::Target(previous) => match current {
+            FocusObservation::Editable(target) | FocusObservation::Ineligible(target) => {
+                target == previous
+            }
+            FocusObservation::Unavailable { .. }
+            | FocusObservation::Timeout { .. }
+            | FocusObservation::NoTarget { .. } => current
+                .foreground()
+                .map_or(true, |foreground| foreground == previous.foreground),
+        },
+        BlockedFocus::Foreground(previous) => current
+            .foreground()
+            .map_or(true, |foreground| foreground == previous),
+    }
+}
+
+pub(in crate::platform::windows) fn focus_observation_matches(
+    observation: FocusObservation,
+    expected: Option<FocusTarget>,
+) -> bool {
+    observation.editable_target() == expected
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Win32EditRoute {
+    Editable,
+    Ineligible,
+    UseUia,
+    Unavailable,
+}
+
+fn classify_win32_edit_route(class_name: Option<&str>, style: Option<u32>) -> Win32EditRoute {
+    let Some(class_name) = class_name else {
+        return Win32EditRoute::Unavailable;
+    };
+    if matches!(
+        class_name,
+        "Edit" | "RichEdit20W" | "RICHEDIT50W" | "RichEditD2DPT"
+    ) {
+        if style.is_some_and(is_supported_edit_style) {
+            Win32EditRoute::Editable
+        } else {
+            Win32EditRoute::Ineligible
+        }
+    } else {
+        Win32EditRoute::UseUia
+    }
+}
+
+static UIA_READY: AtomicBool = AtomicBool::new(false);
+
+pub(in crate::platform::windows) fn set_uia_ready(ready: bool) {
+    UIA_READY.store(ready, Ordering::Release);
+}
+
+pub(in crate::platform::windows) fn current_focus_target() -> Option<FocusTarget> {
+    current_focus_observation().editable_target()
+}
+
+pub(in crate::platform::windows) fn current_focus_observation() -> FocusObservation {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground == 0 {
+            return FocusObservation::NoTarget { foreground: None };
+        }
+        let mut process_id = 0u32;
+        let thread_id = GetWindowThreadProcessId(foreground, &mut process_id);
+        if thread_id == 0 || process_id == 0 {
+            return FocusObservation::Unavailable { foreground };
+        }
+        if process_id == GetCurrentProcessId() {
+            return FocusObservation::NoTarget {
+                foreground: Some(foreground),
+            };
+        }
+
+        let mut information: GUITHREADINFO = zeroed();
+        information.cbSize = size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(thread_id, &mut information) == 0 || information.hwndFocus == 0 {
+            return FocusObservation::Unavailable { foreground };
+        }
+
+        let mut focused_process_id = 0u32;
+        GetWindowThreadProcessId(information.hwndFocus, &mut focused_process_id);
+        if focused_process_id != process_id || focused_process_id == 0 {
+            return FocusObservation::Unavailable { foreground };
+        }
+
+        let mut class_name = [0u16; 64];
+        let count = GetClassNameW(
+            information.hwndFocus,
+            class_name.as_mut_ptr(),
+            class_name.len() as i32,
+        );
+        if count <= 0 {
+            return FocusObservation::Unavailable { foreground };
+        }
+        let class_name = String::from_utf16_lossy(&class_name[..count as usize]);
+        let route = classify_win32_edit_route(
+            Some(&class_name),
+            Some(GetWindowLongW(information.hwndFocus, GWL_STYLE) as u32),
+        );
+
+        match route {
+            Win32EditRoute::Editable => FocusObservation::Editable(FocusTarget::win32(
+                foreground,
+                information.hwndFocus,
+                process_id,
+            )),
+            Win32EditRoute::Ineligible => FocusObservation::Ineligible(FocusTarget::win32(
+                foreground,
+                information.hwndFocus,
+                process_id,
+            )),
+            Win32EditRoute::Unavailable => FocusObservation::Unavailable { foreground },
+            Win32EditRoute::UseUia => {
+                if !UIA_READY.load(Ordering::Acquire) {
+                    return FocusObservation::Unavailable { foreground };
+                }
+                match browser_focus::probe_foreground_edit(foreground) {
+                    ProbeResult::Editable(token) => FocusObservation::Editable(FocusTarget::uia(
+                        foreground,
+                        information.hwndFocus,
+                        process_id,
+                        token,
+                    )),
+                    ProbeResult::Ineligible(token) => FocusObservation::Ineligible(
+                        FocusTarget::uia(foreground, information.hwndFocus, process_id, token),
+                    ),
+                    ProbeResult::Unavailable => FocusObservation::Unavailable { foreground },
+                    ProbeResult::Timeout => FocusObservation::Timeout { foreground },
+                }
+            }
+        }
+    }
+}
+
+fn is_supported_edit_style(style: u32) -> bool {
+    style != 0 && style & (0x20 | 0x0800) == 0
+}
+
+#[cfg(test)]
+#[path = "focus/tests.rs"]
+mod tests;
