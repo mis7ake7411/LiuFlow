@@ -11,6 +11,7 @@ pub enum Key {
     NextPage,
     Enter,
     Escape,
+    Shortcut,
     Other,
 }
 
@@ -165,6 +166,7 @@ impl Engine {
                     Action::PassThrough
                 }
             }
+            Key::Shortcut => Action::PassThrough,
             Key::Character(_) | Key::Other => {
                 if self.code.take().is_some() {
                     self.candidate_page = 0;

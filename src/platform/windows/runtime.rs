@@ -53,6 +53,7 @@ pub(super) struct Runtime {
     pub(super) pending_commit: Option<(FocusTarget, String)>,
     pub(super) swallowed_keys: [bool; 256],
     pub(super) modifier_keys_down: [bool; 256],
+    pub(super) shift_taps: hook::ShiftTapTracker,
     pub(super) status: String,
 }
 
@@ -214,6 +215,7 @@ pub fn run() {
             pending_commit: None,
             swallowed_keys: [false; 256],
             modifier_keys_down: [false; 256],
+            shift_taps: hook::ShiftTapTracker::default(),
             status: format!(
                 "已載入字庫：{} 筆字碼。按「啟用」開始。",
                 dictionary_path.display()
@@ -418,6 +420,7 @@ fn toggle_enabled() {
         let Some(runtime) = state.as_mut() else {
             return;
         };
+        runtime.shift_taps.invalidate_pending();
 
         if runtime.engine.enabled() {
             runtime.engine.set_enabled(false);
@@ -451,6 +454,7 @@ fn toggle_input_mode() {
             return;
         };
 
+        runtime.shift_taps.invalidate_pending();
         let _discarded_raw_code = runtime.engine.toggle_mode();
         runtime.target = None;
         runtime.pending_commit = None;

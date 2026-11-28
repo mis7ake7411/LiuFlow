@@ -8,8 +8,8 @@ use windows_sys::Win32::{
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
     UI::{
         Input::KeyboardAndMouse::{
-            GetKeyState, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU,
-            VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_PERIOD, VK_RCONTROL, VK_RETURN, VK_RMENU,
+            GetAsyncKeyState, GetKeyState, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LCONTROL,
+            VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_PERIOD, VK_RCONTROL, VK_RETURN, VK_RMENU,
             VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
         },
         WindowsAndMessaging::{
@@ -60,18 +60,43 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         return unsafe { CallNextHookEx(0, code, wparam, lparam) };
     }
 
-    let vk = event.vkCode as usize;
+    let virtual_key = normalize_virtual_key(event.vkCode, event.scanCode);
+    let vk = virtual_key as usize;
     if vk >= 256 {
         return unsafe { CallNextHookEx(0, code, wparam, lparam) };
     }
-    if is_modifier_key(event.vkCode) {
-        RUNTIME.with(|state| {
-            if let Some(runtime) = state.borrow_mut().as_mut() {
-                runtime.modifier_keys_down[vk] = is_down;
+    let modifier_event = is_modifier_key(virtual_key).then_some(virtual_key as u16);
+    RUNTIME.with(|state| {
+        if let Some(runtime) = state.borrow_mut().as_mut() {
+            let snapshot = physical_modifier_snapshot(modifier_event);
+            reconcile_modifier_state(
+                &mut runtime.shift_taps,
+                &mut runtime.modifier_keys_down,
+                &snapshot,
+                modifier_event,
+            );
+            if let Some(modifier) = modifier_event {
+                let shift_tap = runtime.shift_taps.update(
+                    modifier,
+                    is_down,
+                    event.time,
+                    &mut runtime.modifier_keys_down,
+                );
+                if shift_tap && runtime.engine.enabled() {
+                    toggle_mode_from_shift(runtime);
+                }
             }
-        });
+        }
+    });
+    if modifier_event.is_some() {
         return unsafe { CallNextHookEx(0, code, wparam, lparam) };
     }
+
+    RUNTIME.with(|state| {
+        if let Some(runtime) = state.borrow_mut().as_mut() {
+            runtime.shift_taps.invalidate_pending();
+        }
+    });
 
     if is_up {
         let swallowed = RUNTIME.with(|state| {
@@ -100,21 +125,23 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         }
 
         let was_swallowed = runtime.swallowed_keys[vk];
-        let key = map_key(event.vkCode, event.flags, &runtime.modifier_keys_down);
+        let key = map_key(virtual_key, event.flags, &runtime.modifier_keys_down);
         let composing = runtime.engine.code().is_some();
         if !composing && should_consume_swallowed_repeat(key, was_swallowed, composing) {
             result = 1;
             return;
         }
         if composing {
-            let current = current_focus_target();
-            if current != runtime.target {
-                runtime.engine.set_enabled(true);
-                runtime.target = None;
-                runtime.status = "組字已取消：前景視窗或焦點已變更。".to_owned();
-                unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
-                result = if was_swallowed { 1 } else { 0 };
-                return;
+            if !matches!(key, Key::Shortcut) {
+                let current = current_focus_target();
+                if current != runtime.target {
+                    runtime.engine.set_enabled(true);
+                    runtime.target = None;
+                    runtime.status = "組字已取消：前景視窗或焦點已變更。".to_owned();
+                    unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+                    result = if was_swallowed { 1 } else { 0 };
+                    return;
+                }
             }
         } else if matches!(key, Key::Character(_)) {
             let Some(target) = current_focus_target() else {
@@ -189,6 +216,73 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     }
 }
 
+fn toggle_mode_from_shift(runtime: &mut super::runtime::Runtime) {
+    let composing = runtime.engine.code().is_some();
+    let current_target = current_focus_target();
+    if shift_toggle_decision(composing, runtime.target, current_target)
+        == ShiftToggleDecision::CancelComposition
+    {
+        runtime.engine.set_enabled(true);
+        runtime.target = None;
+        runtime.status = "組字已取消：前景視窗或焦點已變更，未切換模式。".to_owned();
+        unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+        return;
+    }
+
+    let original_target = runtime.target;
+    let raw_code = runtime.engine.toggle_mode();
+    runtime.target = None;
+
+    if let Some(raw_code) = raw_code {
+        let target = original_target.filter(|target| current_focus_target() == Some(*target));
+        if let Some(target) = target {
+            if runtime.pending_commit.is_some() {
+                runtime.status = "送字佇列忙碌；本次已取消且未重送。".to_owned();
+            } else {
+                runtime.pending_commit = Some((target, raw_code));
+                let posted = unsafe { PostMessageW(runtime.main_window, WM_SUBMIT, 0, 0) };
+                if posted == 0 {
+                    let error = unsafe { GetLastError() };
+                    runtime.pending_commit = None;
+                    runtime.status =
+                        format!("無法排入送字作業（Windows 錯誤碼 {error}）；已取消且未重送。");
+                } else {
+                    runtime.status = "已切換至英文模式，原碼送字已排程。".to_owned();
+                }
+            }
+        } else {
+            runtime.status = "組字已取消：前景視窗或焦點已變更，未送出原碼。".to_owned();
+        }
+    } else {
+        runtime.status = match runtime.engine.mode() {
+            liuflow::core::engine::Mode::Chinese => "已切換至中文模式。".to_owned(),
+            liuflow::core::engine::Mode::English => "已切換至英文模式。".to_owned(),
+        };
+    }
+
+    unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ShiftToggleDecision {
+    ToggleMode,
+    CancelComposition,
+}
+
+fn shift_toggle_decision(
+    composing: bool,
+    expected_target: Option<FocusTarget>,
+    current_target: Option<FocusTarget>,
+) -> ShiftToggleDecision {
+    if composing
+        && !matches!((expected_target, current_target), (Some(expected), Some(current)) if expected == current)
+    {
+        ShiftToggleDecision::CancelComposition
+    } else {
+        ShiftToggleDecision::ToggleMode
+    }
+}
+
 pub(super) fn current_focus_target() -> Option<FocusTarget> {
     unsafe {
         let foreground = GetForegroundWindow();
@@ -258,13 +352,10 @@ struct KeyModifiers {
 pub(super) fn current_modifier_keys() -> [bool; 256] {
     let mut pressed = [false; 256];
     for key in [
-        VK_CONTROL,
         VK_LCONTROL,
         VK_RCONTROL,
-        VK_MENU,
         VK_LMENU,
         VK_RMENU,
-        VK_SHIFT,
         VK_LSHIFT,
         VK_RSHIFT,
         VK_LWIN,
@@ -294,10 +385,11 @@ fn any_key_down(keys: &[u16], pressed: &[bool; 256]) -> bool {
 fn map_key_with_modifiers(virtual_key: u32, modifiers: KeyModifiers) -> Key {
     let is_letter = (b'A' as u32..=b'Z' as u32).contains(&virtual_key);
     let control_shortcut = modifiers.control || modifiers.alt || modifiers.windows;
+    if control_shortcut {
+        return Key::Shortcut;
+    }
+
     if is_letter {
-        if control_shortcut {
-            return Key::Other;
-        }
         let uppercase = modifiers.shift ^ modifiers.caps_lock;
         let letter = if uppercase {
             virtual_key as u8 as char
@@ -308,7 +400,7 @@ fn map_key_with_modifiers(virtual_key: u32, modifiers: KeyModifiers) -> Key {
     }
 
     if (0x30..=0x39).contains(&virtual_key) || (0x60..=0x69).contains(&virtual_key) {
-        return if control_shortcut || modifiers.shift {
+        return if modifiers.shift {
             Key::Other
         } else {
             let digit = if virtual_key <= 0x39 {
@@ -321,7 +413,7 @@ fn map_key_with_modifiers(virtual_key: u32, modifiers: KeyModifiers) -> Key {
     }
 
     if virtual_key as u16 == VK_OEM_PERIOD {
-        return if control_shortcut || modifiers.shift {
+        return if modifiers.shift {
             Key::Other
         } else {
             Key::Character('.')
@@ -329,21 +421,121 @@ fn map_key_with_modifiers(virtual_key: u32, modifiers: KeyModifiers) -> Key {
     }
 
     if virtual_key as u16 == VK_SPACE {
-        return if control_shortcut {
-            Key::Other
-        } else if modifiers.shift {
+        return if modifiers.shift {
             Key::NextPage
         } else {
             Key::Space
         };
     }
 
-    let modified_control_key = control_shortcut || modifiers.shift;
     match virtual_key as u16 {
-        VK_BACK if !modified_control_key => Key::Backspace,
-        VK_RETURN if !modified_control_key => Key::Enter,
-        VK_ESCAPE if !modified_control_key => Key::Escape,
+        VK_BACK if !modifiers.shift => Key::Backspace,
+        VK_RETURN if modifiers.shift => Key::Shortcut,
+        VK_RETURN => Key::Enter,
+        VK_ESCAPE if !modifiers.shift => Key::Escape,
         _ => Key::Other,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShiftTap {
+    started_at: u32,
+    valid: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ShiftTapTracker {
+    taps: [Option<ShiftTap>; 256],
+}
+
+impl Default for ShiftTapTracker {
+    fn default() -> Self {
+        Self { taps: [None; 256] }
+    }
+}
+
+impl ShiftTapTracker {
+    pub(super) fn update(
+        &mut self,
+        virtual_key: u16,
+        is_down: bool,
+        event_time: u32,
+        pressed: &mut [bool; 256],
+    ) -> bool {
+        let key_index = virtual_key as usize;
+        if is_shift_key(virtual_key) {
+            if is_down {
+                if !pressed[key_index] {
+                    let another_shift_down = any_shift_down(pressed);
+                    let valid = !another_shift_down && !any_shortcut_modifier_down(pressed);
+                    if another_shift_down {
+                        self.invalidate_pending();
+                    }
+                    self.taps[key_index] = Some(ShiftTap {
+                        started_at: event_time,
+                        valid,
+                    });
+                    pressed[key_index] = true;
+                }
+                false
+            } else {
+                let was_down = pressed[key_index];
+                pressed[key_index] = false;
+                self.taps[key_index]
+                    .take()
+                    .filter(|_| was_down)
+                    .map(|tap| tap.valid && event_time.wrapping_sub(tap.started_at) < 500)
+                    .unwrap_or(false)
+            }
+        } else {
+            if is_down && any_shift_down(pressed) {
+                self.invalidate_pending();
+            }
+            pressed[key_index] = is_down;
+            false
+        }
+    }
+
+    pub(super) fn invalidate_pending(&mut self) {
+        for tap in self.taps.iter_mut().flatten() {
+            tap.valid = false;
+        }
+    }
+}
+
+fn is_shift_key(virtual_key: u16) -> bool {
+    matches!(virtual_key, VK_SHIFT | VK_LSHIFT | VK_RSHIFT)
+}
+
+fn any_shift_down(pressed: &[bool; 256]) -> bool {
+    [VK_SHIFT, VK_LSHIFT, VK_RSHIFT]
+        .iter()
+        .any(|key| pressed[*key as usize])
+}
+
+fn any_shortcut_modifier_down(pressed: &[bool; 256]) -> bool {
+    [
+        VK_CONTROL,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_MENU,
+        VK_LMENU,
+        VK_RMENU,
+        VK_LWIN,
+        VK_RWIN,
+    ]
+    .iter()
+    .any(|key| pressed[*key as usize])
+}
+
+fn normalize_virtual_key(virtual_key: u32, scan_code: u32) -> u32 {
+    if virtual_key != VK_SHIFT as u32 {
+        return virtual_key;
+    }
+    match scan_code {
+        0x2a => VK_LSHIFT as u32,
+        0x36 => VK_RSHIFT as u32,
+        _ => virtual_key,
     }
 }
 
@@ -379,6 +571,99 @@ fn is_modifier_key(virtual_key: u32) -> bool {
     )
 }
 
+const MODIFIER_KEYS: [u16; 11] = [
+    VK_CONTROL,
+    VK_LCONTROL,
+    VK_RCONTROL,
+    VK_MENU,
+    VK_LMENU,
+    VK_RMENU,
+    VK_SHIFT,
+    VK_LSHIFT,
+    VK_RSHIFT,
+    VK_LWIN,
+    VK_RWIN,
+];
+
+const SIDE_MODIFIER_KEYS: [u16; 8] = [
+    VK_LCONTROL,
+    VK_RCONTROL,
+    VK_LMENU,
+    VK_RMENU,
+    VK_LSHIFT,
+    VK_RSHIFT,
+    VK_LWIN,
+    VK_RWIN,
+];
+
+fn physical_modifier_snapshot(current_event: Option<u16>) -> [bool; 256] {
+    let mut snapshot = [false; 256];
+    for key in SIDE_MODIFIER_KEYS {
+        if should_reconcile_modifier(key, current_event) {
+            snapshot[key as usize] = (unsafe { GetAsyncKeyState(key as i32) }) < 0;
+        }
+    }
+
+    for (generic, left, right) in [
+        (VK_CONTROL, VK_LCONTROL, VK_RCONTROL),
+        (VK_MENU, VK_LMENU, VK_RMENU),
+        (VK_SHIFT, VK_LSHIFT, VK_RSHIFT),
+    ] {
+        if should_reconcile_modifier(generic, current_event) {
+            snapshot[generic as usize] = snapshot[left as usize] || snapshot[right as usize];
+        }
+    }
+    snapshot
+}
+
+fn reconcile_modifier_state(
+    tracker: &mut ShiftTapTracker,
+    pressed: &mut [bool; 256],
+    snapshot: &[bool; 256],
+    current_event: Option<u16>,
+) {
+    let mut changed = false;
+    for key in MODIFIER_KEYS {
+        if !should_reconcile_modifier(key, current_event) {
+            continue;
+        }
+
+        let index = key as usize;
+        if pressed[index] != snapshot[index] {
+            if is_shift_key(key) && pressed[index] && !snapshot[index] {
+                tracker.taps[index] = None;
+            }
+            pressed[index] = snapshot[index];
+            changed = true;
+        }
+    }
+    if changed {
+        tracker.invalidate_pending();
+    }
+}
+
+fn should_reconcile_modifier(key: u16, current_event: Option<u16>) -> bool {
+    let Some(current_event) = current_event else {
+        return true;
+    };
+    !same_modifier_family(key, current_event)
+}
+
+fn same_modifier_family(first: u16, second: u16) -> bool {
+    (is_shift_key(first) && is_shift_key(second))
+        || (is_control_key(first) && is_control_key(second))
+        || (is_alt_key(first) && is_alt_key(second))
+        || first == second
+}
+
+fn is_control_key(key: u16) -> bool {
+    matches!(key, VK_CONTROL | VK_LCONTROL | VK_RCONTROL)
+}
+
+fn is_alt_key(key: u16) -> bool {
+    matches!(key, VK_MENU | VK_LMENU | VK_RMENU)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,7 +696,7 @@ mod tests {
                     ..KeyModifiers::default()
                 }
             ),
-            Key::Other
+            Key::Shortcut
         );
         assert_eq!(
             map_key_with_modifiers(
@@ -421,7 +706,7 @@ mod tests {
                     ..KeyModifiers::default()
                 }
             ),
-            Key::Other
+            Key::Shortcut
         );
     }
 
@@ -435,7 +720,7 @@ mod tests {
                     ..KeyModifiers::default()
                 }
             ),
-            Key::Other
+            Key::Shortcut
         );
     }
 
@@ -449,7 +734,7 @@ mod tests {
                     ..KeyModifiers::default()
                 }
             ),
-            Key::Other
+            Key::Shortcut
         );
         for modifiers in [
             KeyModifiers {
@@ -470,7 +755,7 @@ mod tests {
         ] {
             assert_eq!(
                 map_key_with_modifiers(VK_SPACE as u32, modifiers),
-                Key::Other
+                Key::Shortcut
             );
         }
         assert_eq!(
@@ -495,7 +780,7 @@ mod tests {
                     ..KeyModifiers::default()
                 }
             ),
-            Key::Other
+            Key::Shortcut
         );
     }
 
@@ -558,7 +843,14 @@ mod tests {
         for digit in 0..=9u32 {
             for virtual_key in [0x30 + digit, 0x60 + digit] {
                 for modifier in modifiers {
-                    assert_eq!(map_key_with_modifiers(virtual_key, modifier), Key::Other);
+                    assert_eq!(
+                        map_key_with_modifiers(virtual_key, modifier),
+                        if modifier.control || modifier.alt || modifier.windows {
+                            Key::Shortcut
+                        } else {
+                            Key::Other
+                        }
+                    );
                 }
             }
         }
@@ -590,5 +882,176 @@ mod tests {
         assert!(!is_supported_edit_style(0x20));
         assert!(!is_supported_edit_style(0x0800));
         assert!(is_supported_edit_style(0x4000_0000));
+    }
+
+    #[test]
+    fn shift_tap_uses_wrapping_event_time_and_repeat_does_not_restart_it() {
+        let mut tracker = ShiftTapTracker::default();
+        let mut pressed = [false; 256];
+
+        assert!(!tracker.update(VK_LSHIFT, true, u32::MAX - 100, &mut pressed));
+        assert!(!tracker.update(VK_LSHIFT, true, u32::MAX - 20, &mut pressed));
+        assert!(tracker.update(VK_LSHIFT, false, 100, &mut pressed));
+    }
+
+    #[test]
+    fn long_shift_hold_does_not_make_a_tap() {
+        let mut tracker = ShiftTapTracker::default();
+        let mut pressed = [false; 256];
+
+        tracker.update(VK_LSHIFT, true, 100, &mut pressed);
+        tracker.update(VK_LSHIFT, true, 590, &mut pressed);
+
+        assert!(!tracker.update(VK_LSHIFT, false, 600, &mut pressed));
+    }
+
+    #[test]
+    fn another_physical_key_invalidates_a_shift_tap() {
+        let mut tracker = ShiftTapTracker::default();
+        let mut pressed = [false; 256];
+
+        tracker.update(VK_LSHIFT, true, 100, &mut pressed);
+        tracker.invalidate_pending();
+
+        assert!(!tracker.update(VK_LSHIFT, false, 150, &mut pressed));
+    }
+
+    #[test]
+    fn shortcut_modifier_invalidates_shift_tap_even_when_released_first() {
+        let mut tracker = ShiftTapTracker::default();
+        let mut pressed = [false; 256];
+
+        tracker.update(VK_LCONTROL, true, 90, &mut pressed);
+        tracker.update(VK_LSHIFT, true, 100, &mut pressed);
+        tracker.update(VK_LCONTROL, false, 110, &mut pressed);
+
+        assert!(!tracker.update(VK_LSHIFT, false, 120, &mut pressed));
+    }
+
+    #[test]
+    fn left_right_and_generic_shortcut_modifiers_invalidate_shift_taps() {
+        for modifier in [
+            VK_CONTROL,
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_MENU,
+            VK_LMENU,
+            VK_RMENU,
+            VK_LWIN,
+            VK_RWIN,
+        ] {
+            let mut tracker = ShiftTapTracker::default();
+            let mut pressed = [false; 256];
+            tracker.update(VK_LSHIFT, true, 100, &mut pressed);
+
+            tracker.update(modifier, true, 110, &mut pressed);
+            assert!(pressed[modifier as usize]);
+            tracker.update(modifier, false, 120, &mut pressed);
+            assert!(!pressed[modifier as usize]);
+
+            assert!(!tracker.update(VK_LSHIFT, false, 130, &mut pressed));
+        }
+    }
+
+    #[test]
+    fn overlapping_left_and_right_shift_taps_are_both_invalidated() {
+        for release_order in [[VK_LSHIFT, VK_RSHIFT], [VK_RSHIFT, VK_LSHIFT]] {
+            let mut tracker = ShiftTapTracker::default();
+            let mut pressed = [false; 256];
+            tracker.update(VK_LSHIFT, true, 100, &mut pressed);
+            tracker.update(VK_RSHIFT, true, 120, &mut pressed);
+
+            assert!(!tracker.update(release_order[0], false, 130, &mut pressed));
+            assert!(!tracker.update(release_order[1], false, 140, &mut pressed));
+        }
+    }
+
+    #[test]
+    fn generic_shift_uses_scan_code_to_track_left_and_right_sides() {
+        let left = normalize_virtual_key(VK_SHIFT as u32, 0x2a) as u16;
+        let right = normalize_virtual_key(VK_SHIFT as u32, 0x36) as u16;
+        assert_eq!(normalize_virtual_key(VK_SHIFT as u32, 0), VK_SHIFT as u32);
+
+        let mut tracker = ShiftTapTracker::default();
+        let mut pressed = [false; 256];
+        tracker.update(left, true, 100, &mut pressed);
+        assert!(tracker.update(left, false, 150, &mut pressed));
+        tracker.update(right, true, 200, &mut pressed);
+        assert!(tracker.update(right, false, 250, &mut pressed));
+    }
+
+    #[test]
+    fn shift_tap_with_changed_composition_focus_cancels_without_switching_mode() {
+        let target = FocusTarget {
+            foreground: 1,
+            focus: 2,
+            process_id: 3,
+        };
+        let changed = FocusTarget { focus: 4, ..target };
+
+        assert_eq!(
+            shift_toggle_decision(true, Some(target), Some(changed)),
+            ShiftToggleDecision::CancelComposition
+        );
+        assert_eq!(
+            shift_toggle_decision(true, Some(target), Some(target)),
+            ShiftToggleDecision::ToggleMode
+        );
+        assert_eq!(
+            shift_toggle_decision(false, None, None),
+            ShiftToggleDecision::ToggleMode
+        );
+        assert_eq!(
+            shift_toggle_decision(true, None, None),
+            ShiftToggleDecision::CancelComposition
+        );
+    }
+
+    #[test]
+    fn reconciliation_recovers_missed_shortcut_and_shift_releases() {
+        let mut tracker = ShiftTapTracker::default();
+        let mut pressed = [false; 256];
+        tracker.update(VK_LCONTROL, true, 90, &mut pressed);
+        let snapshot = [false; 256];
+
+        reconcile_modifier_state(&mut tracker, &mut pressed, &snapshot, None);
+
+        assert!(!pressed[VK_LCONTROL as usize]);
+        assert_eq!(
+            map_key_with_modifiers(
+                b'A' as u32,
+                KeyModifiers {
+                    control: any_key_down(&[VK_CONTROL, VK_LCONTROL, VK_RCONTROL], &pressed),
+                    ..KeyModifiers::default()
+                }
+            ),
+            Key::Character('a')
+        );
+
+        tracker.update(VK_LSHIFT, true, 100, &mut pressed);
+        reconcile_modifier_state(&mut tracker, &mut pressed, &snapshot, None);
+
+        assert!(!pressed[VK_LSHIFT as usize]);
+        assert!(!tracker.update(VK_LSHIFT, false, 150, &mut pressed));
+    }
+
+    #[test]
+    fn reconciliation_excludes_current_modifier_key_until_its_event_is_applied() {
+        let mut tracker = ShiftTapTracker::default();
+        let mut pressed = [false; 256];
+        let mut snapshot = [false; 256];
+        snapshot[VK_LSHIFT as usize] = true;
+
+        reconcile_modifier_state(&mut tracker, &mut pressed, &snapshot, Some(VK_LCONTROL));
+        assert!(!pressed[VK_LCONTROL as usize]);
+        assert!(pressed[VK_LSHIFT as usize]);
+        tracker.update(VK_LCONTROL, true, 10, &mut pressed);
+        assert!(pressed[VK_LCONTROL as usize]);
+
+        snapshot[VK_LCONTROL as usize] = true;
+        reconcile_modifier_state(&mut tracker, &mut pressed, &snapshot, Some(VK_LCONTROL));
+        assert!(pressed[VK_LCONTROL as usize]);
+        tracker.update(VK_LCONTROL, false, 20, &mut pressed);
+        assert!(!pressed[VK_LCONTROL as usize]);
     }
 }

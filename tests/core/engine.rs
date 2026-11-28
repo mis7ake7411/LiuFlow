@@ -143,6 +143,17 @@ fn unavailable_numeric_selection_passes_through_without_clearing_composition() {
 }
 
 #[test]
+fn shortcuts_pass_through_without_clearing_composition_or_candidate_page() {
+    let mut engine = engine_with_candidates(13);
+    engine.process(Key::Character('a'));
+    engine.process(Key::NextPage);
+
+    assert_eq!(engine.process(Key::Shortcut), Action::PassThrough);
+    assert_eq!(engine.code(), Some("a"));
+    assert_eq!(engine.candidate_page_info(), (1, 3));
+}
+
+#[test]
 fn next_page_preserves_code_and_space_commits_the_first_visible_candidate() {
     let mut engine = engine_with_candidates(13);
     engine.process(Key::Character('a'));
@@ -296,6 +307,7 @@ fn english_mode_passes_keys_through_without_starting_composition() {
         Key::NextPage,
         Key::Enter,
         Key::Escape,
+        Key::Shortcut,
         Key::Other,
     ] {
         assert_eq!(engine.process(key), Action::PassThrough);
