@@ -5,5 +5,6 @@ pub mod engine;
 pub mod exclusions;
 mod phonetic;
 pub mod pinyin;
+pub mod selection_conversion;
 pub mod settings;
 pub mod width;

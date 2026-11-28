@@ -7,6 +7,7 @@ use super::custom_dictionary::{CustomDictionary, CustomDictionaryError};
 pub struct Dictionary {
     entries: HashMap<String, Vec<String>>,
     reverse_index: HashMap<String, String>,
+    code_aliases: HashMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -42,6 +43,7 @@ impl Dictionary {
 
         let mut entries = HashMap::with_capacity(definitions.len());
         let mut reverse_index: HashMap<String, String> = HashMap::with_capacity(definitions.len());
+        let mut code_aliases: HashMap<String, String> = HashMap::with_capacity(definitions.len());
         for (code, raw_candidates) in definitions {
             let normalized_code = code.to_ascii_lowercase();
             let candidates = raw_candidates
@@ -63,12 +65,18 @@ impl Dictionary {
                 } else {
                     format!("{normalized_code}{index}")
                 };
+                let mut records_alias = false;
                 if let Some(current) = reverse_index.get_mut(candidate) {
                     if representation.len() < current.len() {
-                        *current = representation;
+                        *current = representation.clone();
+                        records_alias = true;
                     }
                 } else {
-                    reverse_index.insert(candidate.clone(), representation);
+                    reverse_index.insert(candidate.clone(), representation.clone());
+                    records_alias = true;
+                }
+                if records_alias {
+                    code_aliases.insert(representation, candidate.clone());
                 }
             }
 
@@ -78,6 +86,7 @@ impl Dictionary {
         Ok(Self {
             entries,
             reverse_index,
+            code_aliases,
         })
     }
 
@@ -121,7 +130,9 @@ impl Dictionary {
                     .unwrap_or(true);
                 if should_replace {
                     self.reverse_index
-                        .insert(candidate.to_owned(), representation);
+                        .insert(candidate.to_owned(), representation.clone());
+                    self.code_aliases
+                        .insert(representation, candidate.to_owned());
                 }
             }
         }
@@ -168,6 +179,31 @@ impl Dictionary {
     /// form encountered while loading the JSON.
     pub fn shortest_code_for(&self, candidate: &str) -> Option<&str> {
         self.reverse_index.get(candidate).map(String::as_str)
+    }
+
+    pub(super) fn selected_candidate_for(&self, code: &str) -> Option<&str> {
+        let normalized = code.to_ascii_lowercase();
+        if let Some(candidate) = self.code_aliases.get(&normalized) {
+            return Some(candidate);
+        }
+        if let Some(candidates) = self.entries.get(&normalized) {
+            return candidates.first().map(String::as_str);
+        }
+
+        let suffix = normalized.chars().next_back()?;
+        let index = match suffix {
+            'v' => 1,
+            'r' => 2,
+            's' => 3,
+            'f' => 4,
+            'w' => 5,
+            _ => return None,
+        };
+        let base = &normalized[..normalized.len() - 1];
+        self.entries
+            .get(base)
+            .and_then(|candidates| candidates.get(index))
+            .map(String::as_str)
     }
 
     pub fn len(&self) -> usize {
