@@ -7,7 +7,7 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM},
-    Graphics::Gdi::{COLOR_WINDOW, UpdateWindow},
+    Graphics::Gdi::{COLOR_WINDOW, HFONT, UpdateWindow},
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem, GetMessageW,
@@ -43,6 +43,8 @@ pub(super) const WM_RUN_COMMAND: u32 = WM_APP + 4;
 const COMMAND_ID_ABOUT: usize = 1;
 const COMMAND_ID_SHORT_WINDOW: usize = 2;
 const COMMAND_ID_LONG_WINDOW: usize = 3;
+const COMMAND_ID_INCREASE_ZOOM: usize = 4;
+const COMMAND_ID_DECREASE_ZOOM: usize = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ModeSwitchShortcut {
@@ -88,6 +90,8 @@ pub(super) fn command_message_id(command: Command) -> WPARAM {
         Command::About => COMMAND_ID_ABOUT,
         Command::ShortWindow => COMMAND_ID_SHORT_WINDOW,
         Command::LongWindow => COMMAND_ID_LONG_WINDOW,
+        Command::IncreaseZoom => COMMAND_ID_INCREASE_ZOOM,
+        Command::DecreaseZoom => COMMAND_ID_DECREASE_ZOOM,
     }
 }
 
@@ -96,6 +100,8 @@ fn command_from_message_id(message_id: WPARAM) -> Option<Command> {
         COMMAND_ID_ABOUT => Some(Command::About),
         COMMAND_ID_SHORT_WINDOW => Some(Command::ShortWindow),
         COMMAND_ID_LONG_WINDOW => Some(Command::LongWindow),
+        COMMAND_ID_INCREASE_ZOOM => Some(Command::IncreaseZoom),
+        COMMAND_ID_DECREASE_ZOOM => Some(Command::DecreaseZoom),
         _ => None,
     }
 }
@@ -196,6 +202,9 @@ pub(super) struct Runtime {
     pub(super) swallowed_keys: [bool; 256],
     pub(super) command_key_repeat: CommandKeyRepeatState,
     pub(super) candidate_width: i32,
+    pub(super) candidate_default_font: HFONT,
+    pub(super) candidate_zoom_steps: i32,
+    pub(super) candidate_zoom_font: HFONT,
     pub(super) modifier_keys_down: [bool; 256],
     pub(super) shift_taps: hook::ShiftTapTracker,
     pub(super) ctrl_space_keys: hook::CtrlSpaceKeyTracker,
@@ -388,6 +397,9 @@ pub fn run() {
             swallowed_keys: [false; 256],
             command_key_repeat: CommandKeyRepeatState::default(),
             candidate_width: candidate::DEFAULT_POPUP_WIDTH,
+            candidate_default_font: candidate::initial_font(candidate_label),
+            candidate_zoom_steps: candidate::DEFAULT_ZOOM_STEPS,
+            candidate_zoom_font: 0,
             modifier_keys_down: [false; 256],
             shift_taps: hook::ShiftTapTracker::default(),
             ctrl_space_keys: hook::CtrlSpaceKeyTracker::default(),
@@ -651,6 +663,11 @@ unsafe extern "system" fn window_proc(
                     clear_pending_commits(&mut runtime);
                     runtime.tray.remove();
                     hook::uninstall(runtime.hook);
+                    candidate::destroy_zoom_font(
+                        runtime.candidate_label,
+                        runtime.candidate_default_font,
+                        runtime.candidate_zoom_font,
+                    );
                 }
             });
             unsafe { PostQuitMessage(0) };
@@ -677,6 +694,26 @@ fn execute_command(command: Command) {
                 if let Some(width) = candidate::candidate_width_for_command(command) {
                     runtime.candidate_width = width;
                     runtime.status = format!("候選視窗寬度已設為 {width} px。");
+                }
+            }
+            Command::IncreaseZoom | Command::DecreaseZoom => {
+                let current = runtime.candidate_zoom_steps;
+                let next = candidate::zoom_steps_after_command(current, command)
+                    .expect("zoom command should have a zoom step");
+                if next == current {
+                    let bound = if command == Command::IncreaseZoom {
+                        candidate::MAX_ZOOM_STEPS * 10
+                    } else {
+                        candidate::MIN_ZOOM_STEPS * 10
+                    };
+                    runtime.status = format!("候選視窗縮放已達 {bound}% 邊界。");
+                } else if candidate::set_zoom(runtime, next).is_ok() {
+                    runtime.status = format!(
+                        "候選視窗縮放已設為 {}%。",
+                        runtime.candidate_zoom_steps * 10
+                    );
+                } else {
+                    runtime.status = "候選視窗字型建立失敗，縮放維持原設定。".to_owned();
                 }
             }
         }
@@ -1010,25 +1047,31 @@ mod tests {
             (Command::About, 1),
             (Command::ShortWindow, 2),
             (Command::LongWindow, 3),
+            (Command::IncreaseZoom, 4),
+            (Command::DecreaseZoom, 5),
         ] {
             assert_eq!(command_message_id(command), id);
             assert_eq!(command_from_message_id(id), Some(command));
         }
         assert_eq!(command_from_message_id(0), None);
-        assert_eq!(command_from_message_id(4), None);
+        assert_eq!(command_from_message_id(6), None);
     }
 
     #[test]
     fn command_repeat_state_swallow_finishing_key_until_its_key_up() {
-        let mut state = CommandKeyRepeatState::default();
-        state.begin(0x4e);
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_OEM_MINUS, VK_OEM_PLUS};
 
-        assert!(state.swallows_keydown(0x4e));
-        assert!(!state.swallows_keydown(0x41));
-        assert!(!state.release(0x41));
-        assert!(state.swallows_keydown(0x4e));
-        assert!(state.release(0x4e));
-        assert!(!state.swallows_keydown(0x4e));
+        for finishing_key in [VK_OEM_PLUS as usize, VK_OEM_MINUS as usize] {
+            let mut state = CommandKeyRepeatState::default();
+            state.begin(finishing_key);
+
+            assert!(state.swallows_keydown(finishing_key));
+            assert!(!state.swallows_keydown(0x41));
+            assert!(!state.release(0x41));
+            assert!(state.swallows_keydown(finishing_key));
+            assert!(state.release(finishing_key));
+            assert!(!state.swallows_keydown(finishing_key));
+        }
     }
 
     #[test]

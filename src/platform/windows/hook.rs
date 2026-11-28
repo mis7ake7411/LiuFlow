@@ -10,8 +10,9 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, GetKeyState, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LCONTROL,
-            VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_1, VK_OEM_7, VK_OEM_COMMA, VK_OEM_PERIOD,
-            VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
+            VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_1, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS,
+            VK_OEM_PERIOD, VK_OEM_PLUS, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN,
+            VK_SHIFT, VK_SPACE,
         },
         WindowsAndMessaging::{
             CallNextHookEx, GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow,
@@ -740,6 +741,20 @@ fn map_key_with_modifiers(virtual_key: u32, modifiers: KeyModifiers) -> Key {
         VK_OEM_PERIOD => return map_ascii_punctuation('.', modifiers),
         VK_OEM_1 => return map_ascii_punctuation(';', modifiers),
         VK_OEM_7 => return map_ascii_punctuation('\'', modifiers),
+        VK_OEM_PLUS => {
+            return if modifiers.shift {
+                Key::Character('+')
+            } else {
+                Key::Other
+            };
+        }
+        VK_OEM_MINUS => {
+            return if modifiers.shift {
+                Key::Other
+            } else {
+                Key::Character('-')
+            };
+        }
         _ => {}
     }
 
@@ -1055,6 +1070,39 @@ mod tests {
                 Key::Character(character)
             );
         }
+    }
+
+    #[test]
+    fn maps_physical_plus_and_minus_keys_for_zoom_commands() {
+        assert_eq!(
+            map_key_with_modifiers(
+                VK_OEM_PLUS as u32,
+                KeyModifiers {
+                    shift: true,
+                    ..KeyModifiers::default()
+                }
+            ),
+            Key::Character('+')
+        );
+        assert_eq!(
+            map_key_with_modifiers(VK_OEM_MINUS as u32, KeyModifiers::default()),
+            Key::Character('-')
+        );
+
+        assert_eq!(
+            map_key_with_modifiers(VK_OEM_PLUS as u32, KeyModifiers::default()),
+            Key::Other
+        );
+        assert_eq!(
+            map_key_with_modifiers(
+                VK_OEM_MINUS as u32,
+                KeyModifiers {
+                    shift: true,
+                    ..KeyModifiers::default()
+                }
+            ),
+            Key::Other
+        );
     }
 
     #[test]

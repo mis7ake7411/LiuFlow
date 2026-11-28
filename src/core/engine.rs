@@ -27,6 +27,8 @@ pub enum Command {
     About,
     ShortWindow,
     LongWindow,
+    IncreaseZoom,
+    DecreaseZoom,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -149,7 +151,10 @@ impl Engine {
         }
 
         match key {
-            Key::Character(character) if is_raw_code_character(character) => {
+            Key::Character(character)
+                if is_raw_code_character(character)
+                    || (matches!(character, '+' | '-') && self.code.as_deref() == Some(",,,")) =>
+            {
                 self.candidate_page = 0;
                 let code = self.code.get_or_insert_with(String::new);
                 let reserved_prefix = is_reserved_prefix(code)
@@ -285,6 +290,10 @@ fn comma_command(code: &str) -> Option<Command> {
         Some(Command::LongWindow)
     } else if code.eq_ignore_ascii_case(",,,version") {
         Some(Command::About)
+    } else if code == ",,,+" {
+        Some(Command::IncreaseZoom)
+    } else if code == ",,,-" {
+        Some(Command::DecreaseZoom)
     } else {
         None
     }

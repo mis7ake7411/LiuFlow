@@ -127,6 +127,72 @@ fn comma_commands_dispatch_on_the_final_character_and_clear_composition() {
 }
 
 #[test]
+fn comma_zoom_commands_dispatch_on_plus_or_minus_and_clear_composition() {
+    for (final_key, expected_command) in [
+        (Key::Character('+'), Command::IncreaseZoom),
+        (Key::Character('-'), Command::DecreaseZoom),
+    ] {
+        let mut engine = engine();
+        for character in ",,,".chars() {
+            assert_eq!(engine.process(Key::Character(character)), Action::Updated);
+        }
+
+        assert_eq!(engine.process(final_key), Action::Command(expected_command));
+        assert_eq!(engine.code(), None);
+        assert_eq!(engine.candidate_page_info(), (0, 0));
+    }
+}
+
+#[test]
+fn plus_and_minus_pass_through_outside_the_exact_zoom_prefix() {
+    for key in [Key::Character('+'), Key::Character('-')] {
+        let mut empty = engine();
+        assert_eq!(empty.process(key), Action::PassThrough);
+        assert_eq!(empty.code(), None);
+
+        let mut composing = engine();
+        assert_eq!(composing.process(Key::Character('a')), Action::Updated);
+        assert_eq!(composing.process(key), Action::CancelledPassThrough);
+        assert_eq!(composing.code(), None);
+
+        let mut reserved_unknown = engine();
+        for character in ",,,x".chars() {
+            assert_eq!(
+                reserved_unknown.process(Key::Character(character)),
+                Action::Updated
+            );
+        }
+        assert_eq!(reserved_unknown.process(key), Action::CancelledPassThrough);
+        assert_eq!(reserved_unknown.code(), None);
+    }
+}
+
+#[test]
+fn zoom_commands_require_enabled_chinese_mode() {
+    for key in [Key::Character('+'), Key::Character('-')] {
+        let mut disabled = engine();
+        disabled.set_enabled(false);
+        for character in ",,,".chars() {
+            assert_eq!(
+                disabled.process(Key::Character(character)),
+                Action::PassThrough
+            );
+        }
+        assert_eq!(disabled.process(key), Action::PassThrough);
+
+        let mut english = engine();
+        english.toggle_mode();
+        for character in ",,,".chars() {
+            assert_eq!(
+                english.process(Key::Character(character)),
+                Action::PassThrough
+            );
+        }
+        assert_eq!(english.process(key), Action::PassThrough);
+    }
+}
+
+#[test]
 fn unknown_triple_comma_command_stays_reserved_until_escape() {
     let mut engine = engine();
     for character in ",,,x".chars() {
