@@ -49,6 +49,8 @@ fn test_runtime() -> Runtime {
 
 struct ReloadTestDirectory(PathBuf);
 
+const TEST_PINYI_SOURCE: &str = "VERSION_0.01\nz o 6\nㄈ ㄟ ˊ\nzo6 肥\n";
+
 impl ReloadTestDirectory {
     fn new() -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -84,14 +86,28 @@ fn saved_custom_dictionary_reloads_without_losing_mode_or_queued_text() {
     let base = directory.path().join("liu.json");
     fs::write(&base, r#"{"chardefs":{"a":["啊"]}}"#).unwrap();
     fs::write(directory.path().join("custom.json"), r#"{"a":["呀"]}"#).unwrap();
+    fs::write(directory.path().join("pinyi.txt"), TEST_PINYI_SOURCE).unwrap();
 
     let mut runtime = test_runtime();
     runtime.executable_path = executable;
     runtime.dictionary_path = base;
+    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
+        .expect("test dictionary should be valid");
+    let (engine, warning) = engine_with_optional_pinyin(dictionary, &runtime.executable_path);
+    assert_eq!(warning, None);
+    runtime.engine = engine;
     runtime.engine.set_enabled(true);
     runtime.engine.set_mixed_input(true);
     runtime.engine.set_output_script(OutputScript::Simplified);
-    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    for key in [
+        Key::Character('\''),
+        Key::Character(';'),
+        Key::Character('z'),
+        Key::Character('o'),
+    ] {
+        assert_eq!(runtime.engine.process(key), Action::Updated);
+    }
+    assert_eq!(runtime.engine.code(), Some("';zo"));
     let previous_target = FocusTarget::win32(1, 2, 3);
     runtime.target = Some(previous_target);
     runtime
@@ -111,10 +127,96 @@ fn saved_custom_dictionary_reloads_without_losing_mode_or_queued_text() {
     assert!(runtime.engine.mixed_input());
     assert_eq!(runtime.engine.output_script(), OutputScript::Simplified);
     assert_eq!(runtime.engine.code(), None);
+    assert!(runtime.engine.pinyin_available());
+    assert_eq!(
+        runtime.engine.query_kind(),
+        liuflow::core::engine::QueryKind::Liu
+    );
     assert_eq!(runtime.target, None);
     assert_eq!(runtime.pending_commits.pop_front().unwrap().text, "已排隊");
+    for key in [
+        Key::Character('\''),
+        Key::Character(';'),
+        Key::Character('z'),
+        Key::Character('o'),
+        Key::Digit(6),
+    ] {
+        assert_eq!(runtime.engine.process(key), Action::Updated);
+    }
+    assert_eq!(runtime.engine.visible_candidates().unwrap(), ["肥"]);
+    assert_eq!(
+        runtime.engine.process(Key::Digit(0)),
+        Action::Commit("肥".to_owned())
+    );
     assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
     assert_eq!(runtime.engine.candidates().unwrap(), ["啊", "呀"]);
+}
+
+#[test]
+fn startup_loads_optional_pinyin_from_beside_the_executable() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    fs::write(directory.path().join("pinyi.txt"), TEST_PINYI_SOURCE).unwrap();
+    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
+        .expect("test dictionary should be valid");
+
+    let (mut engine, warning) = engine_with_optional_pinyin(dictionary, &executable);
+
+    assert_eq!(warning, None);
+    assert!(engine.pinyin_available());
+    engine.set_enabled(true);
+    for key in [
+        Key::Character('\''),
+        Key::Character(';'),
+        Key::Character('z'),
+        Key::Character('o'),
+        Key::Digit(6),
+    ] {
+        assert_eq!(engine.process(key), Action::Updated);
+    }
+    assert_eq!(engine.visible_candidates().unwrap(), ["肥"]);
+    assert_eq!(
+        engine.process(Key::Digit(0)),
+        Action::Commit("肥".to_owned())
+    );
+}
+
+#[test]
+fn missing_optional_pinyin_has_no_warning_and_keeps_ordinary_liu_input() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
+        .expect("test dictionary should be valid");
+
+    let (mut engine, warning) = engine_with_optional_pinyin(dictionary, &executable);
+
+    assert_eq!(warning, None);
+    assert!(!engine.pinyin_available());
+    engine.set_enabled(true);
+    assert_eq!(engine.process(Key::Character('a')), Action::Updated);
+    assert_eq!(engine.candidates().unwrap(), ["啊"]);
+}
+
+#[test]
+fn malformed_optional_pinyin_warns_and_keeps_ordinary_liu_input() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let pinyin_path = directory.path().join("pinyi.txt");
+    fs::write(&pinyin_path, "not a pinyi file").unwrap();
+    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
+        .expect("test dictionary should be valid");
+
+    let (mut engine, warning) = engine_with_optional_pinyin(dictionary, &executable);
+
+    let warning = warning.expect("malformed optional pinyin should warn");
+    assert!(warning.contains(&pinyin_path.display().to_string()));
+    assert!(warning.contains("not a pinyi file"));
+    assert!(warning.contains("同音與注音查詢無法使用"));
+    assert!(warning.contains("一般嘸蝦米輸入仍可使用"));
+    assert!(!engine.pinyin_available());
+    engine.set_enabled(true);
+    assert_eq!(engine.process(Key::Character('a')), Action::Updated);
+    assert_eq!(engine.candidates().unwrap(), ["啊"]);
 }
 
 #[test]

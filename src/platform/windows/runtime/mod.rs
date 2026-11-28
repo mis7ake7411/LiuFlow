@@ -17,7 +17,10 @@ use windows_sys::Win32::{
     },
 };
 
-use liuflow::core::engine::{Command, Engine, Mode, OutputScript};
+use liuflow::core::{
+    dictionary::Dictionary,
+    engine::{Command, Engine, Mode, OutputScript},
+};
 
 use super::{
     browser_focus, candidate,
@@ -31,6 +34,7 @@ use super::{
         game_mode::GameModeCommandRecognizer,
         keyboard::{CtrlSpaceKeyTracker, ShiftTapTracker, current_modifier_keys},
     },
+    pinyin_files::{self, PinyinLoad},
     tray::{self, TrayCommand},
 };
 
@@ -205,6 +209,28 @@ fn custom_dictionary_warning(load: &CustomJsonLoad) -> Option<String> {
     }
 }
 
+fn pinyin_warning(load: &PinyinLoad) -> Option<String> {
+    match load {
+        PinyinLoad::Ignored { path, reason } => Some(format!(
+            "注音字庫載入失敗：{}\n{}\n同音與注音查詢無法使用，一般嘸蝦米輸入仍可使用。",
+            path.display(),
+            reason
+        )),
+        PinyinLoad::Absent { .. } | PinyinLoad::Loaded { .. } => None,
+    }
+}
+
+fn engine_with_optional_pinyin(
+    dictionary: Dictionary,
+    executable: &Path,
+) -> (Engine, Option<String>) {
+    let loaded = pinyin_files::load_optional(executable);
+    let warning = pinyin_warning(&loaded.status);
+    let mut engine = Engine::new(dictionary);
+    engine.set_pinyin_dictionary(loaded.dictionary);
+    (engine, warning)
+}
+
 pub fn run() {
     let executable_path = match std::env::current_exe() {
         Ok(path) => path,
@@ -236,7 +262,11 @@ pub fn run() {
     if let Some(warning) = custom_dictionary_warning(&loaded_dictionary.custom_json) {
         unsafe { show_message(&warning, "LiuFlow：自訂字庫警告") };
     }
-    let dictionary = loaded_dictionary.dictionary;
+    let (engine, pinyin_warning) =
+        engine_with_optional_pinyin(loaded_dictionary.dictionary, &executable_path);
+    if let Some(warning) = pinyin_warning {
+        unsafe { show_message(&warning, "LiuFlow：注音字庫警告") };
+    }
 
     unsafe {
         let instance = GetModuleHandleW(null());
@@ -370,7 +400,7 @@ pub fn run() {
         }
 
         let runtime = Runtime {
-            engine: Engine::new(dictionary),
+            engine,
             executable_path,
             dictionary_path: dictionary_path.clone(),
             game_mode: false,
