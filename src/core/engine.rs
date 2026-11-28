@@ -73,6 +73,12 @@ impl Engine {
         }
     }
 
+    /// 替換字庫並清除目前組字與候選頁，保留其他輸入狀態。
+    pub fn replace_dictionary(&mut self, dictionary: Dictionary) {
+        self.dictionary = dictionary;
+        self.clear_composition();
+    }
+
     pub fn enabled(&self) -> bool {
         self.enabled
     }

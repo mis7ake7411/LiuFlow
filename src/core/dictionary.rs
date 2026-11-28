@@ -1,5 +1,7 @@
 use std::{collections::HashMap, fmt, fs, io, path::Path};
 
+use super::custom_dictionary::{CustomDictionary, CustomDictionaryError};
+
 /// The source dictionary is an external local file and is never copied into the binary.
 #[derive(Debug, Default)]
 pub struct Dictionary {
@@ -81,57 +83,45 @@ impl Dictionary {
 
     /// Merges a UCL-style custom dictionary after the existing candidates.
     pub fn merge_custom_json_str(&mut self, source: &str) -> Result<(), DictionaryError> {
-        let root: serde_json::Value =
-            serde_json::from_str(source).map_err(|_| DictionaryError::InvalidJson)?;
-        let definitions = root
-            .as_object()
-            .ok_or(DictionaryError::InvalidSchema("頂層必須是物件"))?;
-
-        let mut custom_entries = Vec::with_capacity(definitions.len());
-        for (code, raw_candidates) in definitions {
-            if code.is_empty() || !code.is_ascii() || code.len() > 5 {
-                return Err(DictionaryError::InvalidSchema(
-                    "自訂字碼必須是 1 到 5 個 ASCII 字元",
-                ));
+        let custom_dictionary = CustomDictionary::parse(source).map_err(|error| match error {
+            CustomDictionaryError::InvalidJson => DictionaryError::InvalidJson,
+            CustomDictionaryError::InvalidSchema(message) => {
+                DictionaryError::InvalidSchema(message)
             }
-
-            let candidates = raw_candidates
-                .as_array()
-                .ok_or(DictionaryError::InvalidSchema("每個字碼的候選值必須是陣列"))?;
-            let mut values = Vec::with_capacity(candidates.len());
-            for candidate in candidates {
-                values.push(
-                    candidate
-                        .as_str()
-                        .ok_or(DictionaryError::InvalidSchema("候選值必須是字串"))?
-                        .to_owned(),
-                );
+            CustomDictionaryError::InvalidCode => {
+                DictionaryError::InvalidSchema("自訂字碼必須是 1 到 5 個 ASCII 字元")
             }
-            custom_entries.push((code.to_ascii_lowercase(), values));
-        }
+            CustomDictionaryError::EmptyCandidate => {
+                DictionaryError::InvalidSchema("候選值不能是空字串")
+            }
+            CustomDictionaryError::ItemNotFound => {
+                DictionaryError::InvalidSchema("找不到要修改的候選")
+            }
+        })?;
 
-        for (code, candidates) in custom_entries {
-            let entry = self.entries.entry(code.clone()).or_default();
+        for (code, candidates) in custom_dictionary.iter() {
+            let entry = self.entries.entry(code.to_owned()).or_default();
             for candidate in candidates {
-                if entry.contains(&candidate) {
+                if entry.contains(candidate) {
                     continue;
                 }
 
                 let index = entry.len();
                 let representation = if index == 0 {
-                    code.clone()
+                    code.to_owned()
                 } else {
                     format!("{code}{index}")
                 };
-                entry.push(candidate.clone());
+                entry.push(candidate.to_owned());
 
                 let should_replace = self
                     .reverse_index
-                    .get(&candidate)
+                    .get(candidate)
                     .map(|current| representation.len() < current.len())
                     .unwrap_or(true);
                 if should_replace {
-                    self.reverse_index.insert(candidate, representation);
+                    self.reverse_index
+                        .insert(candidate.to_owned(), representation);
                 }
             }
         }

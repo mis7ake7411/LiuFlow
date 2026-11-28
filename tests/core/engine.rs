@@ -775,3 +775,39 @@ fn toggling_mode_clears_composition_and_candidate_page() {
     assert_eq!(engine.code(), None);
     assert_eq!(engine.candidate_page_info(), (0, 0));
 }
+
+#[test]
+fn replacing_dictionary_clears_composition_and_page_and_uses_new_entries() {
+    let mut engine = engine_with_candidates(13);
+    engine.process(Key::Character('a'));
+    engine.process(Key::NextPage);
+    assert_eq!(engine.candidate_page_info(), (1, 3));
+
+    let replacement = Dictionary::from_json_str(r#"{"chardefs":{"a":["new"]}}"#)
+        .expect("replacement dictionary should load");
+    engine.replace_dictionary(replacement);
+
+    assert!(engine.enabled());
+    assert_eq!(engine.code(), None);
+    assert_eq!(engine.candidate_page_info(), (0, 0));
+    assert_eq!(engine.process(Key::Character('a')), Action::Updated);
+    assert_eq!(engine.candidates().unwrap(), ["new"]);
+}
+
+#[test]
+fn replacing_dictionary_preserves_mode_enabled_and_output_settings() {
+    let mut engine = engine();
+    engine.set_mixed_input(true);
+    engine.set_output_script(OutputScript::Simplified);
+    engine.toggle_mode();
+    assert_eq!(engine.mode(), Mode::English);
+
+    let replacement = Dictionary::from_json_str(r#"{"chardefs":{}}"#)
+        .expect("replacement dictionary should load");
+    engine.replace_dictionary(replacement);
+
+    assert!(engine.enabled());
+    assert_eq!(engine.mode(), Mode::English);
+    assert_eq!(engine.output_script(), OutputScript::Simplified);
+    assert!(engine.mixed_input());
+}
