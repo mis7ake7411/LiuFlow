@@ -1460,6 +1460,15 @@ fn submit_pending() {
         let result = super::send_text::send_text(pending.target, &pending.text, &rules);
         match result {
             Ok(()) => final_status = Some("文字已送出。".to_owned()),
+            Err(super::send_text::SendError::Preparation(
+                super::send_text::PreparationError::TooLarge,
+            )) => final_status = Some("文字內容過長，無法送出。".to_owned()),
+            Err(super::send_text::SendError::Preparation(
+                super::send_text::PreparationError::AllocationFailed,
+            )) => final_status = Some("記憶體不足，無法準備文字輸入。".to_owned()),
+            Err(super::send_text::SendError::Cancelled) => {
+                final_status = Some("目標內容已變更，文字未送出。".to_owned());
+            }
             Err(super::send_text::SendError::Partial(count, expected)) => {
                 final_status = Some(format!(
                     "送字結果不完整（{count}/{expected} 個輸入事件）；未自動重送。"

@@ -13,12 +13,51 @@ use super::input::{
 
 pub(super) const INJECTION_TAG: usize = 0x4C49_5546_4C4F_5701;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PreparationError {
+    TooLarge,
+    AllocationFailed,
+}
+
+pub(super) struct PreparedText {
+    inputs: Vec<INPUT>,
+    event_count: u32,
+}
+
 #[derive(Debug)]
 pub(super) enum SendError {
+    Preparation(PreparationError),
+    Cancelled,
     StaleTarget,
     Excluded(ExclusionReason),
     ExclusionUnavailable,
     Partial(u32, u32),
+}
+
+fn checked_event_count(utf16_len: usize) -> Result<u32, PreparationError> {
+    utf16_len
+        .checked_mul(2)
+        .and_then(|count| u32::try_from(count).ok())
+        .ok_or(PreparationError::TooLarge)
+}
+
+pub(super) fn prepare_text(text: &str) -> Result<PreparedText, PreparationError> {
+    let event_count = checked_event_count(text.encode_utf16().count())?;
+    let capacity = usize::try_from(event_count).map_err(|_| PreparationError::TooLarge)?;
+    let mut inputs = Vec::new();
+    inputs
+        .try_reserve_exact(capacity)
+        .map_err(|_| PreparationError::AllocationFailed)?;
+
+    for unit in text.encode_utf16() {
+        inputs.push(input_event(unit, 0));
+        inputs.push(input_event(unit, KEYEVENTF_KEYUP));
+    }
+
+    Ok(PreparedText {
+        inputs,
+        event_count,
+    })
 }
 
 pub(super) fn send_text(
@@ -26,28 +65,40 @@ pub(super) fn send_text(
     text: &str,
     rules: &ExclusionRules,
 ) -> Result<(), SendError> {
-    send_text_with(
+    let prepared = prepare_text(text).map_err(SendError::Preparation)?;
+    send_prepared_text(expected_target, &prepared, rules, || true)
+}
+
+pub(super) fn send_prepared_text(
+    expected_target: FocusTarget,
+    prepared: &PreparedText,
+    rules: &ExclusionRules,
+    still_current: impl FnOnce() -> bool,
+) -> Result<(), SendError> {
+    send_prepared_with(
         expected_target,
-        text,
+        prepared,
         rules,
         current_exclusion_decision,
         current_focus_target,
-        |inputs| unsafe {
+        still_current,
+        |_| unsafe {
             SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
+                prepared.event_count,
+                prepared.inputs.as_ptr(),
                 size_of::<INPUT>() as i32,
             )
         },
     )
 }
 
-fn send_text_with(
+fn send_prepared_with(
     expected_target: FocusTarget,
-    text: &str,
+    prepared: &PreparedText,
     rules: &ExclusionRules,
     current_policy: impl FnOnce(&ExclusionRules) -> ExclusionDecision,
     current_focus: impl FnOnce() -> Option<FocusTarget>,
+    still_current: impl FnOnce() -> bool,
     inject: impl FnOnce(&[INPUT]) -> u32,
 ) -> Result<(), SendError> {
     match current_policy(rules) {
@@ -60,20 +111,16 @@ fn send_text_with(
         return Err(SendError::StaleTarget);
     }
 
-    let utf16: Vec<u16> = text.encode_utf16().collect();
-    let mut inputs = Vec::with_capacity(utf16.len().saturating_mul(2));
-    for unit in utf16 {
-        inputs.push(input_event(unit, 0));
-        inputs.push(input_event(unit, KEYEVENTF_KEYUP));
+    if !still_current() {
+        return Err(SendError::Cancelled);
     }
 
-    let expected = inputs.len() as u32;
-    let inserted = inject(&inputs);
-    if inserted == expected {
+    let inserted = inject(&prepared.inputs);
+    if inserted == prepared.event_count {
         Ok(())
     } else {
         // The OS may have accepted only part of the text. Never retry this input.
-        Err(SendError::Partial(inserted, expected))
+        Err(SendError::Partial(inserted, prepared.event_count))
     }
 }
 

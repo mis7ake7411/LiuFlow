@@ -1,5 +1,26 @@
 use super::*;
+use std::cell::{Cell, RefCell};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYBDINPUT, KEYEVENTF_UNICODE};
+
+fn send_text_with(
+    expected_target: FocusTarget,
+    text: &str,
+    rules: &ExclusionRules,
+    current_policy: impl FnOnce(&ExclusionRules) -> ExclusionDecision,
+    current_focus: impl FnOnce() -> Option<FocusTarget>,
+    inject: impl FnOnce(&[INPUT]) -> u32,
+) -> Result<(), SendError> {
+    let prepared = prepare_text(text).map_err(SendError::Preparation)?;
+    send_prepared_with(
+        expected_target,
+        &prepared,
+        rules,
+        current_policy,
+        current_focus,
+        || true,
+        inject,
+    )
+}
 
 fn target() -> FocusTarget {
     FocusTarget::win32(1, 2, 3)
@@ -119,4 +140,92 @@ fn partial_send_is_reported_without_retry() {
 
     assert!(matches!(result, Err(SendError::Partial(1, 2))));
     assert_eq!(injections, 1);
+}
+
+#[test]
+fn prepared_text_preserves_braces_tabs_line_feed_and_emoji() {
+    let prepared = prepare_text("{wait}\t\n😀").expect("text should prepare");
+    let events = prepared
+        .inputs
+        .iter()
+        .map(|input| unsafe { input.Anonymous.ki })
+        .collect::<Vec<KEYBDINPUT>>();
+
+    assert_eq!(prepared.event_count, 20);
+    assert_eq!(events.len(), 20);
+    assert_eq!(
+        events.iter().map(|event| event.wScan).collect::<Vec<_>>(),
+        [
+            0x007B, 0x007B, 0x0077, 0x0077, 0x0061, 0x0061, 0x0069, 0x0069, 0x0074, 0x0074, 0x007D,
+            0x007D, 0x0009, 0x0009, 0x000A, 0x000A, 0xD83D, 0xD83D, 0xDE00, 0xDE00,
+        ]
+    );
+}
+
+#[test]
+fn event_count_overflow_is_rejected_without_allocating() {
+    let overflowing_utf16_len = usize::MAX / 2 + 1;
+    assert_eq!(
+        checked_event_count(overflowing_utf16_len),
+        Err(PreparationError::TooLarge)
+    );
+}
+
+#[test]
+fn empty_text_prepares_zero_events() {
+    let prepared = prepare_text("").expect("empty text should prepare");
+
+    assert_eq!(prepared.event_count, 0);
+    assert!(prepared.inputs.is_empty());
+}
+
+#[test]
+fn prepared_send_runs_final_guard_after_policy_and_focus_queries() {
+    let prepared = prepare_text("x").expect("text should prepare");
+    let still_valid = Cell::new(true);
+    let queries = RefCell::new(Vec::new());
+    let mut injections = 0;
+    let result = send_prepared_with(
+        target(),
+        &prepared,
+        &rules(),
+        |_| {
+            queries.borrow_mut().push("policy");
+            still_valid.set(false);
+            ExclusionDecision::Allowed
+        },
+        || {
+            queries.borrow_mut().push("focus");
+            Some(target())
+        },
+        || {
+            queries.borrow_mut().push("guard");
+            still_valid.get()
+        },
+        |_| {
+            injections += 1;
+            2
+        },
+    );
+
+    assert!(matches!(result, Err(SendError::Cancelled)));
+    assert_eq!(*queries.borrow(), ["policy", "focus", "guard"]);
+    assert_eq!(injections, 0);
+}
+
+#[test]
+fn prepared_text_returns_from_a_worker_thread_within_the_bound() {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        sender
+            .send(prepare_text("worker😀"))
+            .expect("receiver should remain available");
+    });
+
+    let prepared = receiver
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("worker should prepare text before timeout")
+        .expect("text should prepare");
+    worker.join().expect("worker should complete");
+    assert_eq!(prepared.event_count, 16);
 }
