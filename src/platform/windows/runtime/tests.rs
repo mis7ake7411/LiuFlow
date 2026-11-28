@@ -1742,6 +1742,189 @@ fn stale_focus_event_cannot_cancel_current_composition() {
 }
 
 #[test]
+fn allowed_focus_change_cancels_composition_and_queued_commit() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    runtime.engine.set_output_script(OutputScript::Simplified);
+    runtime.engine.set_mixed_input(true);
+    let mode = runtime.engine.mode();
+    let output_script = runtime.engine.output_script();
+    let mixed_input = runtime.engine.mixed_input();
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+
+    let old_target = FocusTarget::win32(1, 2, 3);
+    runtime.target = Some(old_target);
+    runtime.last_exclusion_decision =
+        Some(super::super::input::exclusions::ExclusionDecision::Allowed);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target: old_target,
+                text: "old foreground text".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+
+    let changed = handle_focus_changed(
+        &mut runtime,
+        4,
+        4,
+        200,
+        super::super::input::exclusions::ExclusionDecision::Allowed,
+    );
+
+    assert!(changed);
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.target, None);
+    assert_eq!(runtime.pending_commits.pop_front(), None);
+    assert!(runtime.engine.enabled());
+    assert_eq!(runtime.engine.mode(), mode);
+    assert_eq!(runtime.engine.output_script(), output_script);
+    assert_eq!(runtime.engine.mixed_input(), mixed_input);
+    assert_eq!(runtime.status, "焦點已切換；舊視窗組字與待送內容已取消。");
+}
+
+#[test]
+fn allowed_focus_notification_for_same_foreground_preserves_composition_and_commit() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+
+    let target = FocusTarget::win32(4, 2, 3);
+    runtime.target = Some(target);
+    runtime.last_exclusion_decision =
+        Some(super::super::input::exclusions::ExclusionDecision::Allowed);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target,
+                text: "current foreground text".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+
+    let changed = handle_focus_changed(
+        &mut runtime,
+        4,
+        4,
+        201,
+        super::super::input::exclusions::ExclusionDecision::Allowed,
+    );
+
+    assert!(!changed);
+    assert_eq!(runtime.engine.code(), Some("a"));
+    assert_eq!(runtime.target, Some(target));
+    assert_eq!(
+        runtime.pending_commits.pop_front(),
+        Some(PendingCommit {
+            target,
+            text: "current foreground text".to_owned(),
+        })
+    );
+    assert!(runtime.status.is_empty());
+}
+
+#[test]
+fn stale_allowed_focus_notification_preserves_current_composition_and_commit() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+
+    let target = FocusTarget::win32(5, 2, 3);
+    runtime.target = Some(target);
+    runtime.last_exclusion_decision =
+        Some(super::super::input::exclusions::ExclusionDecision::Allowed);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target,
+                text: "current foreground text".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+
+    let changed = handle_focus_changed(
+        &mut runtime,
+        4,
+        5,
+        202,
+        super::super::input::exclusions::ExclusionDecision::Allowed,
+    );
+
+    assert!(!changed);
+    assert_eq!(runtime.engine.code(), Some("a"));
+    assert_eq!(runtime.target, Some(target));
+    assert_eq!(
+        runtime.pending_commits.pop_front(),
+        Some(PendingCommit {
+            target,
+            text: "current foreground text".to_owned(),
+        })
+    );
+    assert!(runtime.status.is_empty());
+}
+
+#[test]
+fn allowed_focus_change_prunes_stale_commits_without_composition() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    runtime.engine.set_output_script(OutputScript::Simplified);
+    runtime.engine.set_mixed_input(true);
+    let mode = runtime.engine.mode();
+    let output_script = runtime.engine.output_script();
+    let mixed_input = runtime.engine.mixed_input();
+    let stale_target = FocusTarget::win32(1, 2, 3);
+    let current_target = FocusTarget::win32(4, 5, 6);
+
+    for commit in [
+        PendingCommit {
+            target: stale_target,
+            text: "stale foreground text".to_owned(),
+        },
+        PendingCommit {
+            target: current_target,
+            text: "current foreground text".to_owned(),
+        },
+    ] {
+        runtime
+            .pending_commits
+            .enqueue(commit, || Ok(()))
+            .expect("test commit should be queued");
+    }
+
+    let changed = handle_focus_changed(
+        &mut runtime,
+        4,
+        4,
+        203,
+        super::super::input::exclusions::ExclusionDecision::Allowed,
+    );
+
+    assert!(changed);
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.target, None);
+    assert_eq!(
+        runtime.pending_commits.pop_front(),
+        Some(PendingCommit {
+            target: current_target,
+            text: "current foreground text".to_owned(),
+        })
+    );
+    assert_eq!(runtime.pending_commits.pop_front(), None);
+    assert!(runtime.engine.enabled());
+    assert_eq!(runtime.engine.mode(), mode);
+    assert_eq!(runtime.engine.output_script(), output_script);
+    assert_eq!(runtime.engine.mixed_input(), mixed_input);
+    assert_eq!(runtime.status, "焦點已切換；舊視窗組字與待送內容已取消。");
+}
+
+#[test]
 fn focus_event_cancels_only_selected_operations_not_newer_than_the_event() {
     let mut runtime = test_runtime();
     let cancelled = seed_selected_operation(&mut runtime);

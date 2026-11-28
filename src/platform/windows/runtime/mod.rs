@@ -1102,6 +1102,11 @@ unsafe extern "system" fn window_proc(
                 return 0;
             };
             let decision = current_exclusion_decision(&rules);
+            let verified_foreground = unsafe { GetForegroundWindow() };
+            if verified_foreground != source_foreground || verified_foreground != current_foreground
+            {
+                return 0;
+            }
             let changed = RUNTIME.with(|state| {
                 let mut state = state.borrow_mut();
                 let Some(runtime) = state.as_mut() else {
@@ -1170,6 +1175,29 @@ fn recover_focus_after_event(
     true
 }
 
+fn cancel_stale_foreground_input(runtime: &mut Runtime, current_foreground: HWND) -> bool {
+    let stale_target = runtime
+        .target
+        .is_some_and(|target| target.foreground != current_foreground);
+    let removed_commits = runtime
+        .pending_commits
+        .retain_targets(|target| target.foreground == current_foreground);
+
+    if stale_target {
+        let enabled = runtime.engine.enabled();
+        runtime.engine.set_enabled(enabled);
+        runtime.target = None;
+        runtime.shift_taps.invalidate_pending();
+        runtime.game_mode_commands.reset();
+    }
+
+    let changed = stale_target || removed_commits > 0;
+    if changed {
+        runtime.status = "焦點已切換；舊視窗組字與待送內容已取消。".to_owned();
+    }
+    changed
+}
+
 fn handle_focus_changed(
     runtime: &mut Runtime,
     source_foreground: HWND,
@@ -1183,8 +1211,14 @@ fn handle_focus_changed(
     let changed = apply_exclusion_decision(runtime, decision);
     match decision {
         ExclusionDecision::Allowed => {
-            recover_focus_after_event(runtime, source_foreground, current_foreground, event_time)
-                || changed
+            let recovered = recover_focus_after_event(
+                runtime,
+                source_foreground,
+                current_foreground,
+                event_time,
+            );
+            let stale_input = cancel_stale_foreground_input(runtime, current_foreground);
+            recovered || stale_input || changed
         }
         ExclusionDecision::Excluded(_) | ExclusionDecision::Unavailable => changed,
     }

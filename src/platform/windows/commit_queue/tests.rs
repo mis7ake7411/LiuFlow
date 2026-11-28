@@ -155,3 +155,125 @@ fn clearing_pending_commits_allows_a_new_wake() {
     assert_eq!(wake_count.get(), 2);
     assert_eq!(queue.pop_front(), Some(commit(focus, "after clear")));
 }
+
+#[test]
+fn retain_targets_removes_matching_items_and_preserves_remaining_fifo() {
+    let old_first = TestFocus {
+        foreground: 1,
+        focus: 2,
+        process_id: 3,
+    };
+    let current_first = TestFocus {
+        foreground: 4,
+        focus: 5,
+        process_id: 6,
+    };
+    let old_second = TestFocus {
+        foreground: 1,
+        focus: 7,
+        process_id: 8,
+    };
+    let current_second = TestFocus {
+        foreground: 4,
+        focus: 9,
+        process_id: 10,
+    };
+    let wake_count = Cell::new(0);
+    let mut queue = PendingCommitQueue::default();
+
+    for pending in [
+        commit(old_first, "old first"),
+        commit(current_first, "current first"),
+        commit(old_second, "old second"),
+        commit(current_second, "current second"),
+    ] {
+        assert_eq!(
+            queue.enqueue(pending, || {
+                wake_count.set(wake_count.get() + 1);
+                Ok(())
+            }),
+            Ok(())
+        );
+    }
+
+    assert_eq!(queue.retain_targets(|target| target.foreground == 4), 2);
+
+    assert_eq!(wake_count.get(), 1);
+    assert_eq!(
+        queue.pop_front(),
+        Some(commit(current_first, "current first"))
+    );
+    assert_eq!(
+        queue.pop_front(),
+        Some(commit(current_second, "current second"))
+    );
+    assert_eq!(queue.pop_front(), None);
+}
+
+#[test]
+fn retain_targets_with_all_items_keeps_queue_and_order_unchanged() {
+    let first = TestFocus {
+        foreground: 1,
+        focus: 2,
+        process_id: 3,
+    };
+    let second = TestFocus {
+        foreground: 4,
+        focus: 5,
+        process_id: 6,
+    };
+    let wake_count = Cell::new(0);
+    let mut queue = PendingCommitQueue::default();
+
+    for pending in [commit(first, "first"), commit(second, "second")] {
+        assert_eq!(
+            queue.enqueue(pending, || {
+                wake_count.set(wake_count.get() + 1);
+                Ok(())
+            }),
+            Ok(())
+        );
+    }
+
+    assert_eq!(queue.retain_targets(|_| true), 0);
+
+    assert_eq!(wake_count.get(), 1);
+    assert_eq!(queue.pop_front(), Some(commit(first, "first")));
+    assert_eq!(queue.pop_front(), Some(commit(second, "second")));
+    assert_eq!(queue.pop_front(), None);
+}
+
+#[test]
+fn retain_targets_removing_all_items_allows_a_new_wake() {
+    let focus = TestFocus {
+        foreground: 1,
+        focus: 2,
+        process_id: 3,
+    };
+    let wake_count = Cell::new(0);
+    let mut queue = PendingCommitQueue::default();
+
+    for text in ["first", "second"] {
+        assert_eq!(
+            queue.enqueue(commit(focus, text), || {
+                wake_count.set(wake_count.get() + 1);
+                Ok(())
+            }),
+            Ok(())
+        );
+    }
+
+    assert_eq!(queue.retain_targets(|_| false), 2);
+    assert_eq!(queue.pop_front(), None);
+    assert_eq!(
+        queue.enqueue(commit(focus, "after removal"), || {
+            wake_count.set(wake_count.get() + 1);
+            Ok(())
+        }),
+        Ok(())
+    );
+
+    assert_eq!(wake_count.get(), 2);
+    assert_eq!(queue.pop_front(), Some(commit(focus, "after removal")));
+    assert_eq!(queue.pop_front(), None);
+}

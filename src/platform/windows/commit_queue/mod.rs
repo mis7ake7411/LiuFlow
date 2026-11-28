@@ -60,6 +60,12 @@ impl<T> PendingCommitQueue<T> {
         self.items.clear();
     }
 
+    pub(super) fn retain_targets(&mut self, mut predicate: impl FnMut(&T) -> bool) -> usize {
+        let previous_len = self.items.len();
+        self.items.retain(|commit| predicate(&commit.target));
+        previous_len - self.items.len()
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.items.len()
