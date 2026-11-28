@@ -2,6 +2,7 @@ use super::conversion::traditional_to_simplified;
 use super::dictionary::Dictionary;
 use super::phonetic::PhoneticComposition;
 use super::pinyin::PinyinDictionary;
+use std::sync::Arc;
 
 const CANDIDATES_PER_PAGE: usize = 6;
 const RESERVED_PREFIX_MAX_BYTES: usize = 32;
@@ -61,7 +62,7 @@ pub enum Action {
 }
 
 pub struct Engine {
-    dictionary: Dictionary,
+    dictionary: Arc<Dictionary>,
     enabled: bool,
     mode: Mode,
     output_script: OutputScript,
@@ -76,7 +77,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(dictionary: Dictionary) -> Self {
         Self {
-            dictionary,
+            dictionary: Arc::new(dictionary),
             enabled: false,
             mode: Mode::Chinese,
             output_script: OutputScript::Traditional,
@@ -91,8 +92,13 @@ impl Engine {
 
     /// 替換字庫並清除目前組字與候選頁，保留其他輸入狀態。
     pub fn replace_dictionary(&mut self, dictionary: Dictionary) {
-        self.dictionary = dictionary;
+        self.dictionary = Arc::new(dictionary);
         self.clear_composition();
+    }
+
+    /// 取得目前字庫的不可變快照，可交由背景工作讀取。
+    pub fn dictionary_snapshot(&self) -> Arc<Dictionary> {
+        Arc::clone(&self.dictionary)
     }
 
     pub fn enabled(&self) -> bool {

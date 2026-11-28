@@ -1203,3 +1203,74 @@ fn replacing_dictionary_preserves_mode_enabled_and_output_settings() {
     assert_eq!(engine.output_script(), OutputScript::Simplified);
     assert!(engine.mixed_input());
 }
+
+#[test]
+fn dictionary_snapshot_retains_lookup_and_reverse_results_after_replacement() {
+    let mut engine = engine();
+    let snapshot = engine.dictionary_snapshot();
+    let replacement =
+        Dictionary::from_json_str(r#"{"chardefs":{"a":["replacement"],"b":["beta"]}}"#)
+            .expect("replacement dictionary should load");
+
+    engine.replace_dictionary(replacement);
+
+    assert_eq!(snapshot.lookup("a").unwrap(), ["alpha"]);
+    assert_eq!(snapshot.shortest_code_for("alpha"), Some("a"));
+    assert_eq!(snapshot.shortest_code_for("replacement"), None);
+}
+
+#[test]
+fn dictionary_snapshot_created_after_replacement_uses_current_dictionary() {
+    let mut engine = engine();
+    let replacement =
+        Dictionary::from_json_str(r#"{"chardefs":{"a":["replacement"],"b":["beta"]}}"#)
+            .expect("replacement dictionary should load");
+    engine.replace_dictionary(replacement);
+
+    let snapshot = engine.dictionary_snapshot();
+
+    assert!(std::sync::Arc::ptr_eq(
+        &snapshot,
+        &engine.dictionary_snapshot()
+    ));
+    assert_eq!(snapshot.lookup("a").unwrap(), ["replacement"]);
+    assert_eq!(snapshot.shortest_code_for("replacement"), Some("a"));
+    assert_eq!(snapshot.shortest_code_for("alpha"), None);
+}
+
+#[test]
+fn dictionary_snapshot_can_be_read_on_another_thread_after_replacement() {
+    use std::sync::mpsc;
+
+    let mut engine = engine();
+    let snapshot = engine.dictionary_snapshot();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (result_tx, result_rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        release_rx
+            .recv()
+            .expect("dictionary replacement should release snapshot reader");
+        let lookup = snapshot.lookup("a").map(<[String]>::to_vec);
+        let reverse = snapshot.shortest_code_for("alpha").map(str::to_owned);
+        result_tx
+            .send((lookup, reverse))
+            .expect("snapshot result should be received");
+    });
+
+    engine.replace_dictionary(
+        Dictionary::from_json_str(r#"{"chardefs":{"a":["replacement"]}}"#)
+            .expect("replacement dictionary should load"),
+    );
+    release_tx
+        .send(())
+        .expect("snapshot reader should be waiting for replacement");
+
+    let (lookup, reverse) = result_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("snapshot reader should return results within five seconds");
+    reader
+        .join()
+        .expect("snapshot reader should exit after sending results");
+    assert_eq!(lookup.as_deref(), Some(["alpha".to_owned()].as_slice()));
+    assert_eq!(reverse.as_deref(), Some("a"));
+}
