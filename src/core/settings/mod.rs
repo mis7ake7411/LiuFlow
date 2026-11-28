@@ -24,6 +24,8 @@ pub struct Settings {
     pub show_pronunciation: bool,
     pub allow_width_switch: bool,
     pub candidate_opacity_percent: i32,
+    pub typing_sound_enabled: bool,
+    pub typing_sound_volume_percent: i32,
 }
 
 impl Default for Settings {
@@ -39,6 +41,8 @@ impl Default for Settings {
             show_pronunciation: false,
             allow_width_switch: true,
             candidate_opacity_percent: 100,
+            typing_sound_enabled: false,
+            typing_sound_volume_percent: 30,
         }
     }
 }
@@ -130,6 +134,16 @@ impl Settings {
                 "candidate_opacity_percent",
                 defaults.candidate_opacity_percent,
             )?,
+            typing_sound_enabled: optional_bool(
+                object,
+                "typing_sound_enabled",
+                defaults.typing_sound_enabled,
+            )?,
+            typing_sound_volume_percent: optional_i32(
+                object,
+                "typing_sound_volume_percent",
+                defaults.typing_sound_volume_percent,
+            )?,
         };
         settings.validate()?;
         Ok(settings)
@@ -156,6 +170,14 @@ impl Settings {
                 "must be between 0 and 100 and a multiple of 10",
             ));
         }
+        if !(0..=100).contains(&self.typing_sound_volume_percent)
+            || self.typing_sound_volume_percent % 10 != 0
+        {
+            return Err(SettingsError::new(
+                "typing_sound_volume_percent",
+                "must be between 0 and 100 and a multiple of 10",
+            ));
+        }
         Ok(())
     }
 
@@ -176,7 +198,7 @@ impl Settings {
         };
 
         Ok(format!(
-            "{{\n  \"version\": {SETTINGS_VERSION},\n  \"startup_mode\": \"{startup_mode}\",\n  \"output_script\": \"{output_script}\",\n  \"mixed_input\": {},\n  \"mode_switch\": \"{mode_switch}\",\n  \"candidate_width\": {},\n  \"candidate_zoom_steps\": {},\n  \"show_short_code\": {},\n  \"show_pronunciation\": {},\n  \"allow_width_switch\": {},\n  \"candidate_opacity_percent\": {}\n}}",
+            "{{\n  \"version\": {SETTINGS_VERSION},\n  \"startup_mode\": \"{startup_mode}\",\n  \"output_script\": \"{output_script}\",\n  \"mixed_input\": {},\n  \"mode_switch\": \"{mode_switch}\",\n  \"candidate_width\": {},\n  \"candidate_zoom_steps\": {},\n  \"show_short_code\": {},\n  \"show_pronunciation\": {},\n  \"allow_width_switch\": {},\n  \"candidate_opacity_percent\": {},\n  \"typing_sound_enabled\": {},\n  \"typing_sound_volume_percent\": {}\n}}",
             self.mixed_input,
             self.candidate_width,
             self.candidate_zoom_steps,
@@ -184,12 +206,14 @@ impl Settings {
             self.show_pronunciation,
             self.allow_width_switch,
             self.candidate_opacity_percent,
+            self.typing_sound_enabled,
+            self.typing_sound_volume_percent,
         ))
     }
 }
 
 fn reject_unknown_fields(object: &Map<String, Value>) -> Result<(), SettingsError> {
-    const KNOWN_FIELDS: [&str; 11] = [
+    const KNOWN_FIELDS: [&str; 13] = [
         "version",
         "startup_mode",
         "output_script",
@@ -201,6 +225,8 @@ fn reject_unknown_fields(object: &Map<String, Value>) -> Result<(), SettingsErro
         "show_pronunciation",
         "allow_width_switch",
         "candidate_opacity_percent",
+        "typing_sound_enabled",
+        "typing_sound_volume_percent",
     ];
 
     if let Some(field) = object

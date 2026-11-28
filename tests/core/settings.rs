@@ -19,6 +19,8 @@ fn missing_optional_fields_use_the_documented_defaults() {
     assert!(!settings.show_pronunciation);
     assert!(settings.allow_width_switch);
     assert_eq!(settings.candidate_opacity_percent, 100);
+    assert!(!settings.typing_sound_enabled);
+    assert_eq!(settings.typing_sound_volume_percent, 30);
 }
 
 #[test]
@@ -34,6 +36,8 @@ fn all_nondefault_values_round_trip_as_stable_pretty_json() {
         show_pronunciation: true,
         allow_width_switch: false,
         candidate_opacity_percent: 30,
+        typing_sound_enabled: true,
+        typing_sound_volume_percent: 70,
     };
 
     let json = settings
@@ -54,7 +58,9 @@ fn all_nondefault_values_round_trip_as_stable_pretty_json() {
             "  \"show_short_code\": false,\n",
             "  \"show_pronunciation\": true,\n",
             "  \"allow_width_switch\": false,\n",
-            "  \"candidate_opacity_percent\": 30\n",
+            "  \"candidate_opacity_percent\": 30,\n",
+            "  \"typing_sound_enabled\": true,\n",
+            "  \"typing_sound_volume_percent\": 70\n",
             "}"
         )
     );
@@ -125,6 +131,26 @@ fn unknown_keys_and_invalid_scalar_values_are_rejected_with_field_context() {
         (
             r#"{"version":1,"candidate_opacity_percent":null}"#,
             "candidate_opacity_percent",
+        ),
+        (
+            r#"{"version":1,"typing_sound_enabled":"true"}"#,
+            "typing_sound_enabled",
+        ),
+        (
+            r#"{"version":1,"typing_sound_enabled":null}"#,
+            "typing_sound_enabled",
+        ),
+        (
+            r#"{"version":1,"typing_sound_volume_percent":"70"}"#,
+            "typing_sound_volume_percent",
+        ),
+        (
+            r#"{"version":1,"typing_sound_volume_percent":70.0}"#,
+            "typing_sound_volume_percent",
+        ),
+        (
+            r#"{"version":1,"typing_sound_volume_percent":null}"#,
+            "typing_sound_volume_percent",
         ),
     ] {
         let error = Settings::from_json_str(json).unwrap_err();
@@ -240,6 +266,53 @@ fn candidate_opacity_validation_and_serialization_reject_invalid_public_values()
             settings.to_json_string().unwrap_err().field(),
             "candidate_opacity_percent",
             "opacity: {opacity}"
+        );
+    }
+}
+
+#[test]
+fn typing_sound_volume_accepts_every_ten_percent_step_from_zero_to_one_hundred() {
+    for volume in (0..=100).step_by(10) {
+        let json = format!(r#"{{"version":1,"typing_sound_volume_percent":{volume}}}"#);
+        assert_eq!(
+            Settings::from_json_str(&json)
+                .unwrap()
+                .typing_sound_volume_percent,
+            volume
+        );
+    }
+}
+
+#[test]
+fn typing_sound_volume_rejects_out_of_range_and_non_ten_percent_values() {
+    for volume in [-10, 1, 99, 110] {
+        let json = format!(r#"{{"version":1,"typing_sound_volume_percent":{volume}}}"#);
+        let error = Settings::from_json_str(&json).unwrap_err();
+        assert_eq!(
+            error.field(),
+            "typing_sound_volume_percent",
+            "input: {json}"
+        );
+        assert!(!error.reason().is_empty(), "input: {json}");
+    }
+}
+
+#[test]
+fn typing_sound_volume_validation_and_serialization_reject_invalid_public_values() {
+    for volume in [-10, 1, 99, 110] {
+        let settings = Settings {
+            typing_sound_volume_percent: volume,
+            ..Settings::default()
+        };
+        assert_eq!(
+            settings.validate().unwrap_err().field(),
+            "typing_sound_volume_percent",
+            "volume: {volume}"
+        );
+        assert_eq!(
+            settings.to_json_string().unwrap_err().field(),
+            "typing_sound_volume_percent",
+            "volume: {volume}"
         );
     }
 }

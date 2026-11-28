@@ -168,6 +168,8 @@ pub(super) struct Runtime {
     pub(super) candidate_opacity_percent: i32,
     pub(super) candidate_applied_opacity_percent: Option<i32>,
     pub(super) candidate_opacity_warning: Option<String>,
+    pub(super) typing_sound_enabled: bool,
+    pub(super) typing_sound_volume_percent: i32,
     pub(super) character_width: CharacterWidth,
     pub(super) full_width_keys: [bool; 256],
     pub(super) game_mode: bool,
@@ -429,6 +431,8 @@ pub fn run() {
             candidate_opacity_percent: 100,
             candidate_applied_opacity_percent: None,
             candidate_opacity_warning: None,
+            typing_sound_enabled: false,
+            typing_sound_volume_percent: 30,
             character_width: CharacterWidth::Half,
             full_width_keys: [false; 256],
             game_mode: false,
@@ -672,6 +676,8 @@ fn apply_startup_settings(runtime: &mut Runtime, settings: &Settings) -> i32 {
     };
     runtime.allow_width_switch = settings.allow_width_switch;
     runtime.candidate_opacity_percent = settings.candidate_opacity_percent;
+    runtime.typing_sound_enabled = settings.typing_sound_enabled;
+    runtime.typing_sound_volume_percent = settings.typing_sound_volume_percent;
     settings.candidate_zoom_steps
 }
 
@@ -690,6 +696,8 @@ fn capture_preferences(runtime: &Runtime) -> Settings {
         show_pronunciation: runtime.display_options.show_pronunciation,
         allow_width_switch: runtime.allow_width_switch,
         candidate_opacity_percent: runtime.candidate_opacity_percent,
+        typing_sound_enabled: runtime.typing_sound_enabled,
+        typing_sound_volume_percent: runtime.typing_sound_volume_percent,
     }
 }
 

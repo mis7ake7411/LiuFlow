@@ -24,6 +24,8 @@ fn test_runtime() -> Runtime {
         candidate_opacity_percent: 100,
         candidate_applied_opacity_percent: None,
         candidate_opacity_warning: None,
+        typing_sound_enabled: false,
+        typing_sound_volume_percent: 30,
         character_width: CharacterWidth::Half,
         full_width_keys: [false; 256],
         game_mode: false,
@@ -376,7 +378,7 @@ fn startup_settings_apply_preferences_without_enabling_or_restoring_session_stat
     let executable = directory.path().join("liuflow.exe");
     fs::write(
         directory.path().join("liuflow.json"),
-        r#"{"version":1,"startup_mode":"english","output_script":"simplified","mixed_input":true,"mode_switch":"ctrl_space","candidate_width":500,"candidate_zoom_steps":12,"show_short_code":false,"show_pronunciation":true,"allow_width_switch":false,"candidate_opacity_percent":30}"#,
+        r#"{"version":1,"startup_mode":"english","output_script":"simplified","mixed_input":true,"mode_switch":"ctrl_space","candidate_width":500,"candidate_zoom_steps":12,"show_short_code":false,"show_pronunciation":true,"allow_width_switch":false,"candidate_opacity_percent":30,"typing_sound_enabled":true,"typing_sound_volume_percent":70}"#,
     )
     .unwrap();
     let loaded = super::super::settings_files::load(&executable);
@@ -395,6 +397,8 @@ fn startup_settings_apply_preferences_without_enabling_or_restoring_session_stat
     assert_eq!(runtime.startup_mode, Mode::English);
     assert!(!runtime.allow_width_switch);
     assert_eq!(runtime.candidate_opacity_percent, 30);
+    assert!(runtime.typing_sound_enabled);
+    assert_eq!(runtime.typing_sound_volume_percent, 70);
     assert_eq!(runtime.mode_switch, ModeSwitchShortcut::CtrlSpace);
     assert_eq!(runtime.candidate_width, 500);
     assert_eq!(runtime.candidate_zoom_steps, candidate::DEFAULT_ZOOM_STEPS);
@@ -661,6 +665,8 @@ fn changed_preferences_save_and_reload_without_persisting_current_input_mode() {
     };
     runtime.allow_width_switch = false;
     runtime.candidate_opacity_percent = 30;
+    runtime.typing_sound_enabled = true;
+    runtime.typing_sound_volume_percent = 70;
     persist_preferences(&mut runtime);
 
     let reloaded = super::super::settings_files::load(&executable);
@@ -677,6 +683,8 @@ fn changed_preferences_save_and_reload_without_persisting_current_input_mode() {
             show_pronunciation: true,
             allow_width_switch: false,
             candidate_opacity_percent: 30,
+            typing_sound_enabled: true,
+            typing_sound_volume_percent: 70,
         }
     );
     assert_eq!(runtime.engine.mode(), Mode::Chinese);
