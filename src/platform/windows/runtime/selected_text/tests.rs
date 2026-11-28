@@ -18,6 +18,11 @@ use super::{
     conversion_kind, decode_operation_id, encode_operation_id, job_input, send_commit_with,
 };
 
+#[test]
+fn mouse_observer_health_is_false_without_a_guard() {
+    assert!(!State::default().mouse_observer_is_healthy());
+}
+
 impl State {
     pub(in crate::platform::windows) fn seed_test_operation(
         &mut self,

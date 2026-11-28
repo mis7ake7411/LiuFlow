@@ -8,9 +8,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use super::*;
 
 #[test]
-fn activation_requires_all_guards_and_the_same_current_stamp() {
+fn activation_requires_all_hooks_and_the_same_healthy_mouse_observer() {
     let mut transitions = Vec::new();
-    assert!(enable_with_guards(
+    assert!(apply_preference_with_guards(
+        true,
         true,
         true,
         true,
@@ -25,7 +26,8 @@ fn activation_requires_all_guards_and_the_same_current_stamp() {
         (true, true, false),
     ] {
         let mut transitions = Vec::new();
-        assert!(!enable_with_guards(
+        assert!(!apply_preference_with_guards(
+            true,
             engine,
             keyboard,
             focus,
@@ -35,21 +37,59 @@ fn activation_requires_all_guards_and_the_same_current_stamp() {
         assert_eq!(transitions, [false]);
     }
 
-    let stamp_current = Cell::new(true);
+    let observer_healthy = Cell::new(true);
     let mut transitions = Vec::new();
-    assert!(!enable_with_guards(
+    assert!(!apply_preference_with_guards(
         true,
         true,
         true,
-        || stamp_current.get(),
+        true,
+        || observer_healthy.get(),
         |enabled| {
             transitions.push(enabled);
             if enabled {
-                stamp_current.set(false);
+                observer_healthy.set(false);
             }
         },
     ));
     assert_eq!(transitions, [true, false]);
+}
+
+#[test]
+fn activation_fails_closed_when_the_mouse_observer_is_already_unhealthy() {
+    let mut transitions = Vec::new();
+
+    assert!(!apply_preference_with_guards(
+        true,
+        true,
+        true,
+        true,
+        || false,
+        |enabled| transitions.push(enabled),
+    ));
+
+    assert_eq!(transitions, [false]);
+}
+
+#[test]
+fn applying_a_disabled_preference_turns_monitoring_off_without_checking_observers() {
+    let observer_check_called = Cell::new(false);
+    let mut transitions = Vec::new();
+
+    assert!(!apply_preference_with_guards(
+        false,
+        true,
+        true,
+        true,
+        || {
+            observer_check_called.set(true);
+            true
+        },
+        |enabled| transitions.push(enabled),
+    ));
+
+    assert!(!observer_check_called.get());
+    assert_eq!(transitions, [false]);
 }
 
 #[test]

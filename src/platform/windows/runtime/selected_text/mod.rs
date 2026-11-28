@@ -182,6 +182,12 @@ impl State {
             .and_then(MouseGuard::capture_stamp)
     }
 
+    pub(in crate::platform::windows) fn mouse_observer_is_healthy(&self) -> bool {
+        self.mouse_guard
+            .as_ref()
+            .is_some_and(MouseGuard::is_healthy)
+    }
+
     pub(in crate::platform::windows) fn start_mouse_guard(
         &mut self,
     ) -> Result<(), crate::platform::windows::input::mouse_guard::GuardError> {
@@ -234,9 +240,7 @@ impl State {
             return Err(StartError::MissingTarget);
         };
         let mouse = self
-            .mouse_guard
-            .as_ref()
-            .and_then(MouseGuard::capture_stamp)
+            .capture_mouse_stamp()
             .ok_or(StartError::MouseUnavailable)?;
         let deadline = Instant::now()
             .checked_add(OPERATION_TIMEOUT)

@@ -10,20 +10,26 @@ use crate::platform::windows::input::{
 
 use super::{ModeSwitchShortcut, Runtime, clear_pending_commits};
 
-pub(in crate::platform::windows) fn enable_with_guards(
+pub(in crate::platform::windows) fn apply_preference_with_guards(
+    preference_enabled: bool,
     engine_enabled: bool,
     keyboard_hook_installed: bool,
     focus_hook_installed: bool,
-    mut stamp_is_current: impl FnMut() -> bool,
+    mut mouse_observer_is_healthy: impl FnMut() -> bool,
     mut set_enabled: impl FnMut(bool),
 ) -> bool {
-    if !engine_enabled || !keyboard_hook_installed || !focus_hook_installed || !stamp_is_current() {
+    if !preference_enabled
+        || !engine_enabled
+        || !keyboard_hook_installed
+        || !focus_hook_installed
+        || !mouse_observer_is_healthy()
+    {
         set_enabled(false);
         return false;
     }
 
     set_enabled(true);
-    if stamp_is_current() {
+    if mouse_observer_is_healthy() {
         true
     } else {
         set_enabled(false);
@@ -202,23 +208,12 @@ pub(in crate::platform::windows) fn toggle_preference_state(runtime: &mut Runtim
 }
 
 pub(in crate::platform::windows) fn apply_preference(runtime: &mut Runtime) -> bool {
-    if !runtime.compatibility_input {
-        input_compatibility::set_enabled(false);
-        synchronize_epoch(runtime);
-        return false;
-    }
-
-    let Some(stamp) = runtime.selected_text.capture_mouse_stamp() else {
-        input_compatibility::set_enabled(false);
-        synchronize_epoch(runtime);
-        return false;
-    };
-
-    let active = enable_with_guards(
+    let active = apply_preference_with_guards(
+        runtime.compatibility_input,
         runtime.engine.enabled(),
         runtime.hook != 0,
         runtime.focus_event_hook.is_installed(),
-        || stamp.is_current(),
+        || runtime.selected_text.mouse_observer_is_healthy(),
         input_compatibility::set_enabled,
     );
     synchronize_epoch(runtime);

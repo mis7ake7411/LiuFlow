@@ -13,8 +13,8 @@ use windows_sys::Win32::UI::{
 };
 
 use super::{
-    GuardError, MouseStamp, SharedState, begin_stop, complete_startup, dispatch_mouse_callback,
-    is_mouse_activity, wait_for_worker,
+    GuardError, MouseStamp, SharedState, WorkerExitInvalidation, begin_stop, complete_startup,
+    dispatch_mouse_callback, is_mouse_activity, wait_for_worker,
 };
 
 #[test]
@@ -100,12 +100,15 @@ fn callback_observes_valid_activity_before_chaining() {
 fn activity_and_stop_invalidate_captured_stamps() {
     let state = Arc::new(SharedState::new());
     state.activate();
+    assert!(state.is_healthy());
     let activity_stamp = state.capture_stamp_with(|_| false).unwrap();
     state.record_activity();
+    assert!(state.is_healthy());
     assert!(!activity_stamp.is_current());
 
     let stop_stamp = state.capture_stamp_with(|_| false).unwrap();
     state.invalidate();
+    assert!(!state.is_healthy());
     assert!(!stop_stamp.is_current());
 }
 
@@ -139,6 +142,90 @@ fn capture_refuses_when_any_mouse_button_is_held() {
         queried,
         [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2].map(i32::from)
     );
+}
+
+#[test]
+fn compatibility_activation_survives_mouse_activity_and_a_held_button() {
+    let state = Arc::new(SharedState::new());
+    state.activate();
+    state.record_activity();
+
+    assert!(
+        state
+            .capture_stamp_with(|key| key == VK_XBUTTON2 as i32)
+            .is_none()
+    );
+
+    let mut enabled = false;
+    let active = crate::platform::windows::runtime::compatibility::apply_preference_with_guards(
+        true,
+        true,
+        true,
+        true,
+        || state.is_healthy(),
+        |value| {
+            enabled = value;
+            if value {
+                state.record_activity();
+            }
+        },
+    );
+
+    assert!(active);
+    assert!(enabled);
+    assert!(state.is_healthy());
+    assert_eq!(state.epoch.load(std::sync::atomic::Ordering::Acquire), 2);
+}
+
+#[test]
+fn compatibility_activation_is_disabled_if_mouse_observer_stops_during_publish() {
+    let state = Arc::new(SharedState::new());
+    state.activate();
+    let mut enabled = false;
+
+    let active = crate::platform::windows::runtime::compatibility::apply_preference_with_guards(
+        true,
+        true,
+        true,
+        true,
+        || state.is_healthy(),
+        |value| {
+            enabled = value;
+            if value {
+                begin_stop(&state, |_| true);
+            }
+        },
+    );
+
+    assert!(!active);
+    assert!(!enabled);
+    assert!(!state.is_healthy());
+}
+
+#[test]
+fn compatibility_activation_is_disabled_if_mouse_worker_exits_during_publish() {
+    let state = Arc::new(SharedState::new());
+    state.activate();
+    let mut worker_exit = Some(WorkerExitInvalidation::new(Arc::clone(&state)));
+    let mut enabled = false;
+
+    let active = crate::platform::windows::runtime::compatibility::apply_preference_with_guards(
+        true,
+        true,
+        true,
+        true,
+        || state.is_healthy(),
+        |value| {
+            enabled = value;
+            if value {
+                drop(worker_exit.take());
+            }
+        },
+    );
+
+    assert!(!active);
+    assert!(!enabled);
+    assert!(!state.is_healthy());
 }
 
 #[test]

@@ -108,6 +108,10 @@ impl MouseGuard {
             .capture_stamp_with(|key| unsafe { GetAsyncKeyState(key) < 0 })
     }
 
+    pub(in crate::platform::windows) fn is_healthy(&self) -> bool {
+        self.state.is_healthy()
+    }
+
     pub(in crate::platform::windows) fn stop(mut self) -> Result<(), GuardError> {
         self.explicit_stop = true;
         self.stop_inner()
@@ -170,6 +174,10 @@ impl SharedState {
 
     fn should_continue_startup(&self) -> bool {
         !self.stop_requested.load(Ordering::Acquire)
+    }
+
+    fn is_healthy(&self) -> bool {
+        self.active.load(Ordering::Acquire)
     }
 
     fn record_activity(&self) {
