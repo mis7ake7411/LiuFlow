@@ -1,0 +1,75 @@
+use std::{fs, path::Path};
+
+use liuflow::core::dictionary::Dictionary;
+use serde_json::Value;
+
+#[test]
+fn looks_up_case_insensitively_and_preserves_source_candidate_order() {
+    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"abc":["first","second"]}}"#)
+        .expect("valid dictionary should load");
+
+    assert_eq!(
+        dictionary.lookup("AbC"),
+        Some(["first".to_owned(), "second".to_owned()].as_slice())
+    );
+}
+
+#[test]
+fn rejects_missing_chardefs_and_non_string_candidate_values() {
+    assert!(Dictionary::from_json_str(r#"{"other":{}}"#).is_err());
+    assert!(Dictionary::from_json_str(r#"{"chardefs":{"a":[1]}}"#).is_err());
+}
+
+#[test]
+fn only_looks_up_one_to_five_ascii_characters() {
+    let dictionary = Dictionary::from_json_str(
+        r#"{"chardefs":{"a":["one"],"abcde":["five"],"abcdef":["six"]}}"#,
+    )
+    .expect("valid dictionary should load");
+
+    assert!(dictionary.lookup("").is_none());
+    assert_eq!(
+        dictionary
+            .lookup("A")
+            .map(|candidates| candidates[0].as_str()),
+        Some("one")
+    );
+    assert_eq!(
+        dictionary
+            .lookup("abcde")
+            .map(|candidates| candidates[0].as_str()),
+        Some("five")
+    );
+    assert!(dictionary.lookup("abcdef").is_none());
+    assert!(dictionary.lookup("注").is_none());
+}
+
+#[test]
+fn loads_local_dictionary_and_keeps_real_candidate_order_when_available() {
+    let path = Path::new("docs/liu.json");
+    if !path.exists() {
+        return;
+    }
+
+    let source = fs::read_to_string(path).expect("local dictionary should be readable");
+    let original: Value = serde_json::from_str(&source).expect("local dictionary should be JSON");
+    let original_entries = original["chardefs"]
+        .as_object()
+        .expect("chardefs should be an object");
+    let dictionary = Dictionary::from_path(path).expect("local dictionary should load");
+
+    assert_eq!(dictionary.len(), original_entries.len());
+    let expected = original_entries["a"]
+        .as_array()
+        .expect("code a should exist");
+    let actual = dictionary.lookup("A").expect("code a should be searchable");
+    assert_eq!(actual.len(), expected.len());
+    assert!(
+        actual
+            .iter()
+            .zip(expected)
+            .all(|(actual, expected)| expected.as_str() == Some(actual.as_str()))
+    );
+    assert!(dictionary.lookup("s.").is_some());
+    assert!(dictionary.lookup("v.").is_some());
+}

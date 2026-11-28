@@ -1,0 +1,21 @@
+[package]
+name = "liuflow"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["platform-windows"]
+platform-windows = ["dep:windows-sys"]
+
+[dependencies]
+serde_json = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.52.0", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -1,0 +1,382 @@
+use std::{cell::RefCell, mem::zeroed, path::PathBuf, ptr::null};
+
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Graphics::Gdi::{COLOR_WINDOW, UpdateWindow},
+    System::LibraryLoader::GetModuleHandleW,
+    UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HHOOK,
+        LoadCursorW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SetWindowTextW, ShowWindow,
+        WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW,
+        WS_VISIBLE,
+    },
+};
+
+use liuflow::core::{dictionary::Dictionary, engine::Engine};
+
+use super::{candidate, hook};
+
+const ID_TOGGLE: usize = 1001;
+const ID_EXIT: usize = 1002;
+pub(super) const WM_REFRESH: u32 = WM_APP + 1;
+pub(super) const WM_SUBMIT: u32 = WM_APP + 2;
+
+const MAIN_CLASS: &[u16] = &[76, 105, 117, 70, 108, 111, 119, 77, 97, 105, 110, 0];
+const WINDOW_TITLE: &[u16] = &[
+    76, 105, 117, 70, 108, 111, 119, 32, 45, 32, 23255, 20837, 27861, 0,
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct FocusTarget {
+    pub(super) foreground: HWND,
+    pub(super) focus: HWND,
+    pub(super) process_id: u32,
+}
+
+pub(super) struct Runtime {
+    pub(super) engine: Engine,
+    pub(super) main_window: HWND,
+    pub(super) status_label: HWND,
+    pub(super) toggle_button: HWND,
+    pub(super) candidate_window: HWND,
+    pub(super) candidate_label: HWND,
+    pub(super) hook: HHOOK,
+    pub(super) target: Option<FocusTarget>,
+    pub(super) pending_commit: Option<(FocusTarget, String)>,
+    pub(super) swallowed_keys: [bool; 256],
+    pub(super) modifier_keys_down: [bool; 256],
+    pub(super) status: String,
+}
+
+thread_local! {
+    pub(super) static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
+}
+
+pub fn run() {
+    let dictionary_path = match std::env::args_os().nth(1) {
+        Some(path) => PathBuf::from(path),
+        None => {
+            unsafe {
+                show_message(
+                    "請將字庫檔案路徑作為第一個參數，例如：liuflow.exe docs\\liu.json",
+                    "LiuFlow：需要指定字庫",
+                )
+            };
+            return;
+        }
+    };
+
+    let dictionary = match Dictionary::from_path(&dictionary_path) {
+        Ok(dictionary) => dictionary,
+        Err(error) => {
+            let message = format!("無法載入指定字庫。\n{error}");
+            unsafe { show_message(&message, "LiuFlow：字庫載入失敗") };
+            return;
+        }
+    };
+
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        if instance == 0 {
+            show_message("無法取得程式執行個體。", "LiuFlow：啟動失敗");
+            return;
+        }
+
+        let window_class = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: 0,
+            hCursor: LoadCursorW(0, windows_sys::Win32::UI::WindowsAndMessaging::IDC_ARROW),
+            hbrBackground: (COLOR_WINDOW + 1) as _,
+            lpszMenuName: null(),
+            lpszClassName: MAIN_CLASS.as_ptr(),
+        };
+        if RegisterClassW(&window_class) == 0 {
+            show_message("無法建立 LiuFlow 主視窗。", "LiuFlow：啟動失敗");
+            return;
+        }
+
+        let main_window = CreateWindowExW(
+            0,
+            MAIN_CLASS.as_ptr(),
+            WINDOW_TITLE.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            200,
+            200,
+            460,
+            190,
+            0,
+            0,
+            instance,
+            null(),
+        );
+        if main_window == 0 {
+            show_message("無法建立 LiuFlow 主視窗。", "LiuFlow：啟動失敗");
+            return;
+        }
+
+        let status_label = create_control(
+            instance,
+            main_window,
+            "STATIC",
+            "",
+            WS_CHILD | WS_VISIBLE,
+            18,
+            18,
+            410,
+            54,
+            0,
+        );
+        let toggle_button = create_control(
+            instance,
+            main_window,
+            "BUTTON",
+            "啟用",
+            WS_CHILD | WS_VISIBLE,
+            18,
+            88,
+            120,
+            34,
+            ID_TOGGLE,
+        );
+        let exit_button = create_control(
+            instance,
+            main_window,
+            "BUTTON",
+            "退出",
+            WS_CHILD | WS_VISIBLE,
+            154,
+            88,
+            120,
+            34,
+            ID_EXIT,
+        );
+        let (candidate_window, candidate_label) = candidate::create(instance, main_window);
+        if status_label == 0
+            || toggle_button == 0
+            || exit_button == 0
+            || candidate_window == 0
+            || candidate_label == 0
+        {
+            show_message("無法建立 LiuFlow 視窗控制項。", "LiuFlow：啟動失敗");
+            DestroyWindow(main_window);
+            return;
+        }
+
+        let runtime = Runtime {
+            engine: Engine::new(dictionary),
+            main_window,
+            status_label,
+            toggle_button,
+            candidate_window,
+            candidate_label,
+            hook: 0,
+            target: None,
+            pending_commit: None,
+            swallowed_keys: [false; 256],
+            modifier_keys_down: [false; 256],
+            status: format!(
+                "已載入字庫：{} 筆字碼。按「啟用」開始。",
+                dictionary_path.display()
+            ),
+        };
+        RUNTIME.with(|state| *state.borrow_mut() = Some(runtime));
+        refresh_window();
+        ShowWindow(main_window, SW_SHOWNORMAL);
+        UpdateWindow(main_window);
+
+        let mut message = zeroed();
+        loop {
+            let result = GetMessageW(&mut message, 0, 0, 0);
+            if result <= 0 {
+                break;
+            }
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+pub(super) fn refresh_window() {
+    RUNTIME.with(|state| {
+        let binding = state.borrow();
+        let Some(runtime) = binding.as_ref() else {
+            return;
+        };
+        let status = if runtime.engine.enabled() {
+            format!(
+                "{}\n空白提交首候選；Enter 提交原碼；Esc 取消。",
+                runtime.status
+            )
+        } else {
+            runtime.status.clone()
+        };
+        let status = wide(&status);
+        let toggle = wide(if runtime.engine.enabled() {
+            "停用"
+        } else {
+            "啟用"
+        });
+        unsafe {
+            SetWindowTextW(runtime.status_label, status.as_ptr());
+            SetWindowTextW(runtime.toggle_button, toggle.as_ptr());
+        }
+        candidate::refresh(runtime);
+    });
+}
+
+unsafe fn create_control(
+    instance: windows_sys::Win32::Foundation::HINSTANCE,
+    parent: HWND,
+    class: &str,
+    text: &str,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    id: usize,
+) -> HWND {
+    let class = wide(class);
+    let text = wide(text);
+    unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            text.as_ptr(),
+            style,
+            x,
+            y,
+            width,
+            height,
+            parent,
+            id as _,
+            instance,
+            null(),
+        )
+    }
+}
+
+unsafe fn show_message(message: &str, title: &str) {
+    let message = wide(message);
+    let title = wide(title);
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            0,
+            message.as_ptr(),
+            title.as_ptr(),
+            0x0000_0010,
+        );
+    }
+}
+
+pub(super) fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_COMMAND => {
+            match (wparam & 0xffff) as usize {
+                ID_TOGGLE => toggle_enabled(),
+                ID_EXIT => unsafe {
+                    DestroyWindow(window);
+                },
+                _ => {}
+            }
+            0
+        }
+        WM_REFRESH => {
+            refresh_window();
+            0
+        }
+        WM_SUBMIT => {
+            submit_pending();
+            0
+        }
+        WM_CLOSE => {
+            unsafe { DestroyWindow(window) };
+            0
+        }
+        WM_DESTROY => {
+            RUNTIME.with(|state| {
+                if let Some(mut runtime) = state.borrow_mut().take() {
+                    runtime.pending_commit = None;
+                    hook::uninstall(runtime.hook);
+                }
+            });
+            unsafe { PostQuitMessage(0) };
+            0
+        }
+        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+fn submit_pending() {
+    let pending = RUNTIME.with(|state| {
+        state
+            .borrow_mut()
+            .as_mut()
+            .and_then(|runtime| runtime.pending_commit.take())
+    });
+    let Some((target, text)) = pending else {
+        return;
+    };
+
+    let result = super::send_text::send_text(target, &text);
+    RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(runtime) = state.as_mut() else {
+            return;
+        };
+        runtime.status = match result {
+            Ok(()) => "文字已送出。".to_owned(),
+            Err(super::send_text::SendError::Partial(count, expected)) => {
+                format!("送字結果不完整（{count}/{expected} 個輸入事件）；未自動重送。")
+            }
+            Err(super::send_text::SendError::StaleTarget) => {
+                "送字前焦點已變更，已取消且未重送。".to_owned()
+            }
+        };
+    });
+    refresh_window();
+}
+
+fn toggle_enabled() {
+    RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(runtime) = state.as_mut() else {
+            return;
+        };
+
+        if runtime.engine.enabled() {
+            runtime.engine.set_enabled(false);
+            runtime.target = None;
+            runtime.pending_commit = None;
+            runtime.status = "已停用。".to_owned();
+            hook::uninstall(runtime.hook);
+            runtime.hook = 0;
+        } else {
+            match hook::install() {
+                Ok(hook) => {
+                    runtime.hook = hook;
+                    runtime.modifier_keys_down = hook::current_modifier_keys();
+                    runtime.engine.set_enabled(true);
+                    runtime.target = None;
+                    runtime.status = "已啟用。請在可編輯文字欄位輸入英文字碼。".to_owned();
+                }
+                Err(error) => {
+                    runtime.status = format!("安裝鍵盤 hook 失敗，Windows 錯誤碼 {error}。");
+                }
+            }
+        }
+    });
+    refresh_window();
+}

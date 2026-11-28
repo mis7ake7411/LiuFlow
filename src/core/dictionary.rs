@@ -1,0 +1,82 @@
+use std::{collections::HashMap, fmt, fs, io, path::Path};
+
+/// The source dictionary is an external local file and is never copied into the binary.
+#[derive(Debug, Default)]
+pub struct Dictionary {
+    entries: HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug)]
+pub enum DictionaryError {
+    Io(io::Error),
+    InvalidJson,
+    InvalidSchema(&'static str),
+}
+
+impl fmt::Display for DictionaryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "無法讀取字庫檔案：{error}"),
+            Self::InvalidJson => formatter.write_str("字庫不是有效的 JSON"),
+            Self::InvalidSchema(message) => write!(formatter, "字庫格式錯誤：{message}"),
+        }
+    }
+}
+
+impl std::error::Error for DictionaryError {}
+
+impl Dictionary {
+    pub fn from_json_str(source: &str) -> Result<Self, DictionaryError> {
+        let root: serde_json::Value =
+            serde_json::from_str(source).map_err(|_| DictionaryError::InvalidJson)?;
+        let root = root
+            .as_object()
+            .ok_or(DictionaryError::InvalidSchema("頂層必須是物件"))?;
+        let definitions = root
+            .get("chardefs")
+            .and_then(serde_json::Value::as_object)
+            .ok_or(DictionaryError::InvalidSchema("缺少 chardefs 物件"))?;
+
+        let mut entries = HashMap::with_capacity(definitions.len());
+        for (code, raw_candidates) in definitions {
+            let candidates = raw_candidates
+                .as_array()
+                .ok_or(DictionaryError::InvalidSchema("每個字碼的候選值必須是陣列"))?;
+            let mut values = Vec::with_capacity(candidates.len());
+            for candidate in candidates {
+                values.push(
+                    candidate
+                        .as_str()
+                        .ok_or(DictionaryError::InvalidSchema("候選值必須是字串"))?
+                        .to_owned(),
+                );
+            }
+            entries.insert(code.to_ascii_lowercase(), values);
+        }
+
+        Ok(Self { entries })
+    }
+
+    pub fn from_path(path: impl AsRef<Path>) -> Result<Self, DictionaryError> {
+        let source = fs::read_to_string(path).map_err(DictionaryError::Io)?;
+        Self::from_json_str(&source)
+    }
+
+    /// Looks up a case-insensitive ASCII code of one to five characters.
+    pub fn lookup(&self, code: &str) -> Option<&[String]> {
+        if !(1..=5).contains(&code.len()) || !code.is_ascii() {
+            return None;
+        }
+        self.entries
+            .get(&code.to_ascii_lowercase())
+            .map(Vec::as_slice)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
