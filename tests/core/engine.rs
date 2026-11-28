@@ -13,6 +13,19 @@ fn engine() -> Engine {
     engine
 }
 
+fn engine_with_candidates(count: usize) -> Engine {
+    let candidates = (0..count)
+        .map(|index| format!("candidate-{index}"))
+        .collect::<Vec<_>>();
+    let dictionary = Dictionary::from_json_str(
+        &serde_json::json!({ "chardefs": { "a": candidates } }).to_string(),
+    )
+    .expect("test dictionary should load");
+    let mut engine = Engine::new(dictionary);
+    engine.set_enabled(true);
+    engine
+}
+
 #[test]
 fn disabled_engine_passes_keys_to_the_host() {
     let mut engine = engine();
@@ -90,6 +103,124 @@ fn space_with_no_candidate_cancels_without_a_commit() {
 
     assert_eq!(engine.process(Key::Space), Action::Cancelled);
     assert_eq!(engine.code(), None);
+}
+
+#[test]
+fn numeric_selection_is_zero_based_and_uses_the_visible_page() {
+    let mut engine = engine_with_candidates(13);
+    engine.process(Key::Character('a'));
+
+    assert_eq!(engine.candidates().map(|items| items.len()), Some(13));
+    assert_eq!(
+        engine.process(Key::Digit(0)),
+        Action::Commit("candidate-0".to_owned())
+    );
+    assert_eq!(engine.code(), None);
+
+    engine.process(Key::Character('a'));
+    assert_eq!(
+        engine.process(Key::Digit(5)),
+        Action::Commit("candidate-5".to_owned())
+    );
+
+    engine.process(Key::Character('a'));
+    assert_eq!(engine.process(Key::NextPage), Action::Updated);
+    assert_eq!(
+        engine.process(Key::Digit(0)),
+        Action::Commit("candidate-6".to_owned())
+    );
+}
+
+#[test]
+fn unavailable_numeric_selection_passes_through_without_clearing_composition() {
+    let mut engine = engine_with_candidates(13);
+    engine.process(Key::Character('a'));
+
+    assert_eq!(engine.process(Key::Digit(9)), Action::PassThrough);
+    assert_eq!(engine.code(), Some("a"));
+    assert_eq!(engine.visible_candidates().unwrap()[0], "candidate-0");
+}
+
+#[test]
+fn next_page_preserves_code_and_space_commits_the_first_visible_candidate() {
+    let mut engine = engine_with_candidates(13);
+    engine.process(Key::Character('a'));
+
+    assert_eq!(engine.visible_candidates().unwrap()[0], "candidate-0");
+    assert_eq!(engine.candidate_page_info(), (0, 3));
+    assert_eq!(engine.process(Key::NextPage), Action::Updated);
+    assert_eq!(engine.code(), Some("a"));
+    assert_eq!(engine.visible_candidates().unwrap()[0], "candidate-6");
+    assert_eq!(engine.candidate_page_info(), (1, 3));
+    assert_eq!(
+        engine.process(Key::Space),
+        Action::Commit("candidate-6".to_owned())
+    );
+    assert_eq!(engine.code(), None);
+    assert_eq!(engine.candidate_page_info(), (0, 0));
+}
+
+#[test]
+fn next_page_wraps_and_is_consumed_as_a_noop_for_short_lists() {
+    let mut paged_engine = engine_with_candidates(13);
+    paged_engine.process(Key::Character('a'));
+    assert_eq!(paged_engine.process(Key::NextPage), Action::Updated);
+    assert_eq!(paged_engine.process(Key::NextPage), Action::Updated);
+    assert_eq!(paged_engine.visible_candidates().unwrap(), ["candidate-12"]);
+    assert_eq!(paged_engine.process(Key::NextPage), Action::Updated);
+    assert_eq!(paged_engine.visible_candidates().unwrap()[0], "candidate-0");
+    assert_eq!(paged_engine.code(), Some("a"));
+
+    let mut short_engine = engine();
+    short_engine.process(Key::Character('a'));
+    assert_eq!(short_engine.process(Key::NextPage), Action::Updated);
+    assert_eq!(short_engine.code(), Some("a"));
+    assert_eq!(short_engine.visible_candidates().unwrap(), ["alpha"]);
+    assert_eq!(short_engine.candidate_page_info(), (0, 1));
+}
+
+#[test]
+fn character_backspace_clear_and_commit_reset_the_candidate_page() {
+    let candidates = (0..13)
+        .map(|index| format!("candidate-{index}"))
+        .collect::<Vec<_>>();
+    let dictionary = Dictionary::from_json_str(
+        &serde_json::json!({ "chardefs": { "a": candidates, "ab": ["ab-0", "ab-1", "ab-2", "ab-3", "ab-4", "ab-5", "ab-6"] } }).to_string(),
+    )
+    .expect("test dictionary should load");
+    let mut engine = Engine::new(dictionary);
+    engine.set_enabled(true);
+
+    engine.process(Key::Character('a'));
+    engine.process(Key::NextPage);
+    assert_eq!(engine.candidate_page_info(), (1, 3));
+    engine.process(Key::Character('b'));
+    assert_eq!(engine.candidate_page_info(), (0, 2));
+    assert_eq!(engine.visible_candidates().unwrap()[0], "ab-0");
+
+    engine.process(Key::NextPage);
+    assert_eq!(engine.candidate_page_info(), (1, 2));
+    engine.process(Key::Backspace);
+    assert_eq!(engine.candidate_page_info(), (0, 3));
+    assert_eq!(engine.visible_candidates().unwrap()[0], "candidate-0");
+
+    engine.process(Key::NextPage);
+    assert_eq!(engine.process(Key::Escape), Action::Cancelled);
+    assert_eq!(engine.code(), None);
+    assert_eq!(engine.candidate_page_info(), (0, 0));
+
+    engine.process(Key::Character('a'));
+    engine.process(Key::NextPage);
+    assert_eq!(
+        engine.process(Key::Digit(0)),
+        Action::Commit("candidate-6".to_owned())
+    );
+    assert_eq!(engine.candidate_page_info(), (0, 0));
+
+    engine.process(Key::Character('a'));
+    engine.process(Key::NextPage);
+    assert_eq!(engine.process(Key::Enter), Action::Commit("a".to_owned()));
+    assert_eq!(engine.candidate_page_info(), (0, 0));
 }
 
 #[test]

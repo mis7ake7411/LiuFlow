@@ -67,9 +67,26 @@ impl Dictionary {
         if !(1..=5).contains(&code.len()) || !code.is_ascii() {
             return None;
         }
+
+        let normalized = code.to_ascii_lowercase();
+        if let Some(candidates) = self.entries.get(&normalized) {
+            return Some(candidates);
+        }
+        if normalized.len() < 2 {
+            return None;
+        }
+
+        let (base, suffix) = normalized.split_at(normalized.len() - 1);
+        let index = match suffix {
+            "v" => 1,
+            "r" => 2,
+            "s" => 3,
+            "f" => 4,
+            _ => return None,
+        };
         self.entries
-            .get(&code.to_ascii_lowercase())
-            .map(Vec::as_slice)
+            .get(base)
+            .and_then(|candidates| candidates.get(index..=index))
     }
 
     pub fn len(&self) -> usize {

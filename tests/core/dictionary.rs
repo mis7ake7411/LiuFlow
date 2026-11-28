@@ -45,6 +45,48 @@ fn only_looks_up_one_to_five_ascii_characters() {
 }
 
 #[test]
+fn exact_codes_take_priority_over_suffix_candidate_selection() {
+    let dictionary = Dictionary::from_json_str(
+        r#"{"chardefs":{"a":["first","second","third","fourth","fifth"],"av":["exact-v"],"aw":["exact-w"]}}"#,
+    )
+    .expect("valid dictionary should load");
+
+    assert_eq!(dictionary.lookup("av").unwrap(), ["exact-v"]);
+    assert_eq!(dictionary.lookup("aw").unwrap(), ["exact-w"]);
+}
+
+#[test]
+fn suffixes_select_one_based_candidate_positions_from_the_base_code() {
+    let dictionary = Dictionary::from_json_str(
+        r#"{"chardefs":{"a":["first","second","third","fourth","fifth"],"abcd":["one","two","three"]}}"#,
+    )
+    .expect("valid dictionary should load");
+
+    assert_eq!(dictionary.lookup("av").unwrap(), ["second"]);
+    assert_eq!(dictionary.lookup("Ar").unwrap(), ["third"]);
+    assert_eq!(dictionary.lookup("as").unwrap(), ["fourth"]);
+    assert_eq!(dictionary.lookup("af").unwrap(), ["fifth"]);
+    assert_eq!(dictionary.lookup("abcdv").unwrap(), ["two"]);
+}
+
+#[test]
+fn suffix_fallback_requires_a_supported_suffix_and_an_existing_candidate() {
+    let dictionary = Dictionary::from_json_str(
+        r#"{"chardefs":{"":["empty-base"],"a":["first","second"],"ab":["only"],"abcd":["one","two","three","four","five"]}}"#,
+    )
+    .expect("valid dictionary should load");
+
+    assert!(dictionary.lookup("ar").is_none());
+    assert!(dictionary.lookup("as").is_none());
+    assert!(dictionary.lookup("af").is_none());
+    assert!(dictionary.lookup("av").is_some());
+    assert!(dictionary.lookup("abx").is_none());
+    assert!(dictionary.lookup("abcdev").is_none());
+    assert!(dictionary.lookup("abcdef").is_none());
+    assert!(dictionary.lookup("v").is_none());
+}
+
+#[test]
 fn loads_local_dictionary_and_keeps_real_candidate_order_when_available() {
     let path = Path::new("docs/liu.json");
     if !path.exists() {

@@ -102,6 +102,10 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         let was_swallowed = runtime.swallowed_keys[vk];
         let key = map_key(event.vkCode, event.flags, &runtime.modifier_keys_down);
         let composing = runtime.engine.code().is_some();
+        if !composing && should_consume_swallowed_repeat(key, was_swallowed, composing) {
+            result = 1;
+            return;
+        }
         if composing {
             let current = current_focus_target();
             if current != runtime.target {
@@ -121,7 +125,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             return;
         }
 
-        if was_swallowed && !matches!(key, Key::Character(_) | Key::Backspace) {
+        if should_consume_swallowed_repeat(key, was_swallowed, composing) {
             result = 1;
             return;
         }
@@ -303,6 +307,19 @@ fn map_key_with_modifiers(virtual_key: u32, modifiers: KeyModifiers) -> Key {
         return Key::Character(letter);
     }
 
+    if (0x30..=0x39).contains(&virtual_key) || (0x60..=0x69).contains(&virtual_key) {
+        return if control_shortcut || modifiers.shift {
+            Key::Other
+        } else {
+            let digit = if virtual_key <= 0x39 {
+                virtual_key - 0x30
+            } else {
+                virtual_key - 0x60
+            };
+            Key::Digit(digit as u8)
+        };
+    }
+
     if virtual_key as u16 == VK_OEM_PERIOD {
         return if control_shortcut || modifiers.shift {
             Key::Other
@@ -311,13 +328,33 @@ fn map_key_with_modifiers(virtual_key: u32, modifiers: KeyModifiers) -> Key {
         };
     }
 
+    if virtual_key as u16 == VK_SPACE {
+        return if control_shortcut {
+            Key::Other
+        } else if modifiers.shift {
+            Key::NextPage
+        } else {
+            Key::Space
+        };
+    }
+
     let modified_control_key = control_shortcut || modifiers.shift;
     match virtual_key as u16 {
         VK_BACK if !modified_control_key => Key::Backspace,
-        VK_SPACE if !modified_control_key => Key::Space,
         VK_RETURN if !modified_control_key => Key::Enter,
         VK_ESCAPE if !modified_control_key => Key::Escape,
         _ => Key::Other,
+    }
+}
+
+fn should_consume_swallowed_repeat(key: Key, was_swallowed: bool, composing: bool) -> bool {
+    if !was_swallowed {
+        return false;
+    }
+    match key {
+        Key::Character(_) => false,
+        Key::Backspace => !composing,
+        _ => true,
     }
 }
 
@@ -403,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_or_shift_modified_space_is_not_a_commit_key() {
+    fn shift_space_pages_but_other_modified_space_passes_through() {
         assert_eq!(
             map_key_with_modifiers(
                 VK_SPACE as u32,
@@ -414,6 +451,28 @@ mod tests {
             ),
             Key::Other
         );
+        for modifiers in [
+            KeyModifiers {
+                control: true,
+                shift: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers {
+                alt: true,
+                shift: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers {
+                windows: true,
+                shift: true,
+                ..KeyModifiers::default()
+            },
+        ] {
+            assert_eq!(
+                map_key_with_modifiers(VK_SPACE as u32, modifiers),
+                Key::Other
+            );
+        }
         assert_eq!(
             map_key_with_modifiers(
                 VK_SPACE as u32,
@@ -422,7 +481,7 @@ mod tests {
                     ..KeyModifiers::default()
                 }
             ),
-            Key::Other
+            Key::NextPage
         );
     }
 
@@ -460,6 +519,69 @@ mod tests {
             ),
             Key::Character('A')
         );
+    }
+
+    #[test]
+    fn maps_unmodified_top_row_and_numpad_digits_to_zero_based_indices() {
+        for digit in 0..=9u8 {
+            assert_eq!(
+                map_key_with_modifiers(0x30 + digit as u32, KeyModifiers::default()),
+                Key::Digit(digit)
+            );
+            assert_eq!(
+                map_key_with_modifiers(0x60 + digit as u32, KeyModifiers::default()),
+                Key::Digit(digit)
+            );
+        }
+    }
+
+    #[test]
+    fn modified_top_row_and_numpad_digits_are_not_selection_keys() {
+        let modifiers = [
+            KeyModifiers {
+                control: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers {
+                alt: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers {
+                shift: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers {
+                windows: true,
+                ..KeyModifiers::default()
+            },
+        ];
+        for digit in 0..=9u32 {
+            for virtual_key in [0x30 + digit, 0x60 + digit] {
+                for modifier in modifiers {
+                    assert_eq!(map_key_with_modifiers(virtual_key, modifier), Key::Other);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn consumes_swallowed_selection_and_commit_repeats_after_composition_clears() {
+        for key in [Key::Digit(2), Key::Space, Key::NextPage, Key::Enter] {
+            assert!(should_consume_swallowed_repeat(key, true, false));
+            assert!(should_consume_swallowed_repeat(key, true, true));
+            assert!(!should_consume_swallowed_repeat(key, false, false));
+        }
+    }
+
+    #[test]
+    fn backspace_repeats_delete_while_composing_but_stop_after_clear() {
+        assert!(!should_consume_swallowed_repeat(Key::Backspace, true, true));
+        assert!(should_consume_swallowed_repeat(Key::Backspace, true, false));
+        assert!(!should_consume_swallowed_repeat(
+            Key::Character('a'),
+            true,
+            false
+        ));
     }
 
     #[test]

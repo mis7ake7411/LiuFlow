@@ -68,9 +68,17 @@ pub(super) fn refresh(runtime: &Runtime) {
     };
 
     let mut lines = vec![format!("字碼：{code}")];
-    if let Some(candidates) = runtime.engine.candidates() {
-        for (index, candidate) in candidates.iter().take(10).enumerate() {
-            lines.push(format!("{}. {candidate}", index + 1));
+    let (page, page_count) = runtime.engine.candidate_page_info();
+    if page_count > 1 {
+        lines.push(format!(
+            "第 {} / {} 頁（Shift+Space 翻頁）",
+            page + 1,
+            page_count
+        ));
+    }
+    if let Some(candidates) = runtime.engine.visible_candidates() {
+        for (index, candidate) in candidates.iter().take(6).enumerate() {
+            lines.push(format!("{index}. {candidate}"));
         }
         if candidates.is_empty() {
             lines.push("無候選；Enter 提交原碼，Esc 取消。".to_owned());
