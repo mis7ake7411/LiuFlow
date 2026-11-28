@@ -1,4 +1,9 @@
-use std::{cell::RefCell, mem::zeroed, path::PathBuf, ptr::null};
+use std::{
+    cell::RefCell,
+    mem::zeroed,
+    path::{Path, PathBuf},
+    ptr::null,
+};
 
 use windows_sys::Win32::{
     Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM},
@@ -70,24 +75,31 @@ thread_local! {
     pub(super) static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
 }
 
+fn dictionary_path_from(executable: &Path, supplied_path: Option<PathBuf>) -> PathBuf {
+    supplied_path.unwrap_or_else(|| executable.with_file_name("liu.json"))
+}
+
 pub fn run() {
-    let dictionary_path = match std::env::args_os().nth(1) {
-        Some(path) => PathBuf::from(path),
-        None => {
-            unsafe {
-                show_message(
-                    "請將字庫檔案路徑作為第一個參數，例如：liuflow.exe docs\\liu.json",
-                    "LiuFlow：需要指定字庫",
-                )
-            };
+    let executable_path = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            let message = format!("無法取得 LiuFlow 執行檔位置。\n{error}");
+            unsafe { show_message(&message, "LiuFlow：啟動失敗") };
             return;
         }
     };
+    let dictionary_path = dictionary_path_from(
+        &executable_path,
+        std::env::args_os().nth(1).map(PathBuf::from),
+    );
 
     let dictionary = match Dictionary::from_path(&dictionary_path) {
         Ok(dictionary) => dictionary,
         Err(error) => {
-            let message = format!("無法載入指定字庫。\n{error}");
+            let message = format!(
+                "無法載入字庫：{}\n{error}\n請將有權使用的 liu.json 放在 liuflow.exe 旁，或在啟動時指定字庫路徑。",
+                dictionary_path.display()
+            );
             unsafe { show_message(&message, "LiuFlow：字庫載入失敗") };
             return;
         }
@@ -673,6 +685,27 @@ fn is_button_click(wparam: WPARAM, lparam: LPARAM, button: HWND) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dictionary_defaults_to_file_beside_executable() {
+        let executable = PathBuf::from(r"C:\Portable App\liuflow.exe");
+
+        assert_eq!(
+            dictionary_path_from(&executable, None),
+            PathBuf::from(r"C:\Portable App\liu.json")
+        );
+    }
+
+    #[test]
+    fn explicit_dictionary_path_overrides_adjacent_file() {
+        let executable = PathBuf::from(r"C:\Portable App\liuflow.exe");
+        let dictionary = PathBuf::from(r"D:\字庫\custom.json");
+
+        assert_eq!(
+            dictionary_path_from(&executable, Some(dictionary.clone())),
+            dictionary
+        );
+    }
 
     #[test]
     fn button_command_requires_click_notification_and_matching_window() {
