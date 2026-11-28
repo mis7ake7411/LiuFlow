@@ -2,6 +2,7 @@ mod browser_focus;
 mod candidate;
 mod commit_queue;
 mod hook;
+mod input;
 mod runtime;
 mod send_text;
 mod tray;

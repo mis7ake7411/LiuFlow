@@ -26,6 +26,7 @@ use super::{
     browser_focus, candidate,
     commit_queue::{EnqueueError, MAX_PENDING_COMMITS, PendingCommit, PendingCommitQueue},
     hook,
+    input::game_mode::GameModeCommandRecognizer,
     tray::{self, TrayCommand},
 };
 
@@ -188,7 +189,7 @@ impl FocusTarget {
 pub(super) struct Runtime {
     pub(super) engine: Engine,
     pub(super) game_mode: bool,
-    pub(super) game_mode_commands: hook::GameModeCommandRecognizer,
+    pub(super) game_mode_commands: GameModeCommandRecognizer,
     pub(super) main_window: HWND,
     pub(super) status_label: HWND,
     pub(super) toggle_button: HWND,
@@ -385,7 +386,7 @@ pub fn run() {
         let runtime = Runtime {
             engine: Engine::new(dictionary),
             game_mode: false,
-            game_mode_commands: hook::GameModeCommandRecognizer::default(),
+            game_mode_commands: GameModeCommandRecognizer::default(),
             main_window,
             status_label,
             toggle_button,
@@ -1074,7 +1075,7 @@ mod tests {
         Runtime {
             engine: Engine::new(dictionary),
             game_mode: false,
-            game_mode_commands: hook::GameModeCommandRecognizer::default(),
+            game_mode_commands: GameModeCommandRecognizer::default(),
             main_window: 0,
             status_label: 0,
             toggle_button: 0,
