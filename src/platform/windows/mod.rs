@@ -9,6 +9,7 @@ mod input;
 mod pinyin_files;
 mod runtime;
 mod send_text;
+mod settings_files;
 mod tray;
 
 pub use runtime::run;
