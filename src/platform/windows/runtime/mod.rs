@@ -17,14 +17,12 @@ use windows_sys::Win32::{
     },
 };
 
-use liuflow::core::{
-    dictionary::Dictionary,
-    engine::{Command, Engine, Mode, OutputScript},
-};
+use liuflow::core::engine::{Command, Engine, Mode, OutputScript};
 
 use super::{
     browser_focus, candidate,
     commit_queue::{EnqueueError, MAX_PENDING_COMMITS, PendingCommit, PendingCommitQueue},
+    dictionary_files::{self, CustomJsonLoad},
     hook,
     input::{
         focus::{FocusPassThroughGuard, FocusTarget, set_uia_ready},
@@ -187,6 +185,17 @@ fn dictionary_path_from(executable: &Path, supplied_path: Option<PathBuf>) -> Pa
     supplied_path.unwrap_or_else(|| executable.with_file_name("liu.json"))
 }
 
+fn custom_dictionary_warning(load: &CustomJsonLoad) -> Option<String> {
+    match load {
+        CustomJsonLoad::Ignored { path, reason } => Some(format!(
+            "自訂字庫載入失敗：{}\n{}\n基本字庫仍可使用，程式將繼續啟動。",
+            path.display(),
+            reason
+        )),
+        CustomJsonLoad::Absent { .. } | CustomJsonLoad::Loaded { .. } => None,
+    }
+}
+
 pub fn run() {
     let executable_path = match std::env::current_exe() {
         Ok(path) => path,
@@ -201,8 +210,11 @@ pub fn run() {
         std::env::args_os().nth(1).map(PathBuf::from),
     );
 
-    let dictionary = match Dictionary::from_path(&dictionary_path) {
-        Ok(dictionary) => dictionary,
+    let loaded_dictionary = match dictionary_files::load_with_custom_json(
+        &dictionary_path,
+        &executable_path,
+    ) {
+        Ok(loaded_dictionary) => loaded_dictionary,
         Err(error) => {
             let message = format!(
                 "無法載入字庫：{}\n{error}\n請將有權使用的 liu.json 放在 liuflow.exe 旁，或在啟動時指定字庫路徑。",
@@ -212,6 +224,10 @@ pub fn run() {
             return;
         }
     };
+    if let Some(warning) = custom_dictionary_warning(&loaded_dictionary.custom_json) {
+        unsafe { show_message(&warning, "LiuFlow：自訂字庫警告") };
+    }
+    let dictionary = loaded_dictionary.dictionary;
 
     unsafe {
         let instance = GetModuleHandleW(null());

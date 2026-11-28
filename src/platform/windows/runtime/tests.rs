@@ -340,6 +340,28 @@ fn explicit_dictionary_path_overrides_adjacent_file() {
 }
 
 #[test]
+fn custom_dictionary_warning_includes_the_path_and_reason_only_when_ignored() {
+    let path = PathBuf::from(r"C:\Portable App\custom.json");
+    let warning = custom_dictionary_warning(&dictionary_files::CustomJsonLoad::Ignored {
+        path: path.clone(),
+        reason: "invalid schema".to_owned(),
+    })
+    .expect("ignored custom dictionaries should produce a startup warning");
+
+    assert!(warning.contains(&path.display().to_string()));
+    assert!(warning.contains("invalid schema"));
+    assert!(warning.contains("程式將繼續啟動"));
+    assert_eq!(
+        custom_dictionary_warning(&dictionary_files::CustomJsonLoad::Absent { path: path.clone() }),
+        None
+    );
+    assert_eq!(
+        custom_dictionary_warning(&dictionary_files::CustomJsonLoad::Loaded { path }),
+        None
+    );
+}
+
+#[test]
 fn button_command_requires_click_notification_and_matching_window() {
     let button = 123 as HWND;
     let click_command = ((BN_CLICKED as WPARAM) << 16) | ID_MODE as WPARAM;
