@@ -6,6 +6,8 @@ mod custom_dictionary;
 mod dictionary;
 #[path = "core/engine.rs"]
 mod engine;
+#[path = "core/exclusions.rs"]
+mod exclusions;
 #[path = "../src/core/phonetic/mod.rs"]
 mod phonetic;
 #[path = "core/phonetic.rs"]

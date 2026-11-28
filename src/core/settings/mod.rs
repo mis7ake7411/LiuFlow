@@ -26,6 +26,7 @@ pub struct Settings {
     pub candidate_opacity_percent: i32,
     pub typing_sound_enabled: bool,
     pub typing_sound_volume_percent: i32,
+    pub excluded_process_patterns: Vec<String>,
 }
 
 impl Default for Settings {
@@ -43,6 +44,7 @@ impl Default for Settings {
             candidate_opacity_percent: 100,
             typing_sound_enabled: false,
             typing_sound_volume_percent: 30,
+            excluded_process_patterns: Vec::new(),
         }
     }
 }
@@ -144,6 +146,7 @@ impl Settings {
                 "typing_sound_volume_percent",
                 defaults.typing_sound_volume_percent,
             )?,
+            excluded_process_patterns: optional_string_array(object, "excluded_process_patterns")?,
         };
         settings.validate()?;
         Ok(settings)
@@ -196,9 +199,16 @@ impl Settings {
             ModeSwitchKey::ShiftTap => "shift",
             ModeSwitchKey::CtrlSpace => "ctrl_space",
         };
+        let excluded_process_patterns = serde_json::to_string(&self.excluded_process_patterns)
+            .map_err(|error| {
+                SettingsError::new(
+                    "excluded_process_patterns",
+                    format!("could not serialize string array: {error}"),
+                )
+            })?;
 
         Ok(format!(
-            "{{\n  \"version\": {SETTINGS_VERSION},\n  \"startup_mode\": \"{startup_mode}\",\n  \"output_script\": \"{output_script}\",\n  \"mixed_input\": {},\n  \"mode_switch\": \"{mode_switch}\",\n  \"candidate_width\": {},\n  \"candidate_zoom_steps\": {},\n  \"show_short_code\": {},\n  \"show_pronunciation\": {},\n  \"allow_width_switch\": {},\n  \"candidate_opacity_percent\": {},\n  \"typing_sound_enabled\": {},\n  \"typing_sound_volume_percent\": {}\n}}",
+            "{{\n  \"version\": {SETTINGS_VERSION},\n  \"startup_mode\": \"{startup_mode}\",\n  \"output_script\": \"{output_script}\",\n  \"mixed_input\": {},\n  \"mode_switch\": \"{mode_switch}\",\n  \"candidate_width\": {},\n  \"candidate_zoom_steps\": {},\n  \"show_short_code\": {},\n  \"show_pronunciation\": {},\n  \"allow_width_switch\": {},\n  \"candidate_opacity_percent\": {},\n  \"typing_sound_enabled\": {},\n  \"typing_sound_volume_percent\": {},\n  \"excluded_process_patterns\": {excluded_process_patterns}\n}}",
             self.mixed_input,
             self.candidate_width,
             self.candidate_zoom_steps,
@@ -213,7 +223,7 @@ impl Settings {
 }
 
 fn reject_unknown_fields(object: &Map<String, Value>) -> Result<(), SettingsError> {
-    const KNOWN_FIELDS: [&str; 13] = [
+    const KNOWN_FIELDS: [&str; 14] = [
         "version",
         "startup_mode",
         "output_script",
@@ -227,6 +237,7 @@ fn reject_unknown_fields(object: &Map<String, Value>) -> Result<(), SettingsErro
         "candidate_opacity_percent",
         "typing_sound_enabled",
         "typing_sound_volume_percent",
+        "excluded_process_patterns",
     ];
 
     if let Some(field) = object
@@ -236,6 +247,27 @@ fn reject_unknown_fields(object: &Map<String, Value>) -> Result<(), SettingsErro
         return Err(SettingsError::new(field, "unknown field"));
     }
     Ok(())
+}
+
+fn optional_string_array(
+    object: &Map<String, Value>,
+    field: &'static str,
+) -> Result<Vec<String>, SettingsError> {
+    let Some(value) = object.get(field) else {
+        return Ok(Vec::new());
+    };
+    let values = value
+        .as_array()
+        .ok_or_else(|| SettingsError::new(field, "must be an array of strings"))?;
+    values
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| SettingsError::new(field, "must be an array of strings"))
+        })
+        .collect()
 }
 
 fn parse_startup_mode(object: &Map<String, Value>, default: Mode) -> Result<Mode, SettingsError> {

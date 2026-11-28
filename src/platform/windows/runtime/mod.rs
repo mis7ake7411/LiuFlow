@@ -172,6 +172,7 @@ pub(super) struct Runtime {
     pub(super) candidate_opacity_warning: Option<String>,
     pub(super) typing_sound_enabled: bool,
     pub(super) typing_sound_volume_percent: i32,
+    pub(super) excluded_process_patterns: Vec<String>,
     pub(super) typing_sound_queue: KeySoundQueue,
     pub(super) typing_sound_warning: Option<String>,
     pub(super) character_width: CharacterWidth,
@@ -437,6 +438,7 @@ pub fn run() {
             candidate_opacity_warning: None,
             typing_sound_enabled: false,
             typing_sound_volume_percent: 30,
+            excluded_process_patterns: Vec::new(),
             typing_sound_queue: KeySoundQueue::default(),
             typing_sound_warning: None,
             character_width: CharacterWidth::Half,
@@ -801,6 +803,9 @@ fn apply_startup_settings(runtime: &mut Runtime, settings: &Settings) -> i32 {
     runtime.candidate_opacity_percent = settings.candidate_opacity_percent;
     runtime.typing_sound_enabled = settings.typing_sound_enabled;
     runtime.typing_sound_volume_percent = settings.typing_sound_volume_percent;
+    runtime
+        .excluded_process_patterns
+        .clone_from(&settings.excluded_process_patterns);
     settings.candidate_zoom_steps
 }
 
@@ -821,6 +826,7 @@ fn capture_preferences(runtime: &Runtime) -> Settings {
         candidate_opacity_percent: runtime.candidate_opacity_percent,
         typing_sound_enabled: runtime.typing_sound_enabled,
         typing_sound_volume_percent: runtime.typing_sound_volume_percent,
+        excluded_process_patterns: runtime.excluded_process_patterns.clone(),
     }
 }
 

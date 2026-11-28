@@ -21,6 +21,7 @@ fn missing_optional_fields_use_the_documented_defaults() {
     assert_eq!(settings.candidate_opacity_percent, 100);
     assert!(!settings.typing_sound_enabled);
     assert_eq!(settings.typing_sound_volume_percent, 30);
+    assert!(settings.excluded_process_patterns.is_empty());
 }
 
 #[test]
@@ -38,6 +39,7 @@ fn all_nondefault_values_round_trip_as_stable_pretty_json() {
         candidate_opacity_percent: 30,
         typing_sound_enabled: true,
         typing_sound_volume_percent: 70,
+        excluded_process_patterns: vec![r#"  C:\測試\"我的程式"\client.exe  "#.to_owned()],
     };
 
     let json = settings
@@ -60,11 +62,38 @@ fn all_nondefault_values_round_trip_as_stable_pretty_json() {
             "  \"allow_width_switch\": false,\n",
             "  \"candidate_opacity_percent\": 30,\n",
             "  \"typing_sound_enabled\": true,\n",
-            "  \"typing_sound_volume_percent\": 70\n",
+            "  \"typing_sound_volume_percent\": 70,\n",
+            "  \"excluded_process_patterns\": [\"  C:\\\\測試\\\\\\\"我的程式\\\"\\\\client.exe  \"]\n",
             "}"
         )
     );
     assert_eq!(Settings::from_json_str(&json).unwrap(), settings);
+}
+
+#[test]
+fn excluded_process_patterns_require_an_array_of_strings() {
+    for json in [
+        r#"{"version":1,"excluded_process_patterns":null}"#,
+        r#"{"version":1,"excluded_process_patterns":{}}"#,
+        r#"{"version":1,"excluded_process_patterns":["app.exe",1]}"#,
+    ] {
+        let error = Settings::from_json_str(json).unwrap_err();
+        assert_eq!(error.field(), "excluded_process_patterns", "input: {json}");
+        assert!(!error.reason().is_empty(), "input: {json}");
+    }
+}
+
+#[test]
+fn excluded_process_patterns_round_trip_without_normalizing_original_values() {
+    let json = r#"{"version":1,"excluded_process_patterns":["  \u6e2c\u8a66\\\"App\"\\client.exe  ","", "  "]}"#;
+    let settings = Settings::from_json_str(json).unwrap();
+
+    assert_eq!(
+        settings.excluded_process_patterns,
+        [r#"  測試\"App"\client.exe  "#, "", "  "]
+    );
+    let serialized = settings.to_json_string().unwrap();
+    assert_eq!(Settings::from_json_str(&serialized).unwrap(), settings);
 }
 
 #[test]

@@ -26,6 +26,7 @@ fn test_runtime() -> Runtime {
         candidate_opacity_warning: None,
         typing_sound_enabled: false,
         typing_sound_volume_percent: 30,
+        excluded_process_patterns: Vec::new(),
         typing_sound_queue: super::super::typing_sound::KeySoundQueue::default(),
         typing_sound_warning: None,
         character_width: CharacterWidth::Half,
@@ -380,7 +381,7 @@ fn startup_settings_apply_preferences_without_enabling_or_restoring_session_stat
     let executable = directory.path().join("liuflow.exe");
     fs::write(
         directory.path().join("liuflow.json"),
-        r#"{"version":1,"startup_mode":"english","output_script":"simplified","mixed_input":true,"mode_switch":"ctrl_space","candidate_width":500,"candidate_zoom_steps":12,"show_short_code":false,"show_pronunciation":true,"allow_width_switch":false,"candidate_opacity_percent":30,"typing_sound_enabled":true,"typing_sound_volume_percent":70}"#,
+        r#"{"version":1,"startup_mode":"english","output_script":"simplified","mixed_input":true,"mode_switch":"ctrl_space","candidate_width":500,"candidate_zoom_steps":12,"show_short_code":false,"show_pronunciation":true,"allow_width_switch":false,"candidate_opacity_percent":30,"typing_sound_enabled":true,"typing_sound_volume_percent":70,"excluded_process_patterns":["  C:\\測試\\\"我的程式\"\\client.exe  "]}"#,
     )
     .unwrap();
     let loaded = super::super::settings_files::load(&executable);
@@ -401,6 +402,10 @@ fn startup_settings_apply_preferences_without_enabling_or_restoring_session_stat
     assert_eq!(runtime.candidate_opacity_percent, 30);
     assert!(runtime.typing_sound_enabled);
     assert_eq!(runtime.typing_sound_volume_percent, 70);
+    assert_eq!(
+        runtime.excluded_process_patterns,
+        [r#"  C:\測試\"我的程式"\client.exe  "#]
+    );
     assert!(!runtime.typing_sound_queue.take_requested());
     assert_eq!(runtime.mode_switch, ModeSwitchShortcut::CtrlSpace);
     assert_eq!(runtime.candidate_width, 500);
@@ -670,6 +675,7 @@ fn changed_preferences_save_and_reload_without_persisting_current_input_mode() {
     runtime.candidate_opacity_percent = 30;
     runtime.typing_sound_enabled = true;
     runtime.typing_sound_volume_percent = 70;
+    runtime.excluded_process_patterns = vec![r#"  C:\測試\"我的程式"\client.exe  "#.to_owned()];
     persist_preferences(&mut runtime);
 
     let reloaded = super::super::settings_files::load(&executable);
@@ -688,6 +694,7 @@ fn changed_preferences_save_and_reload_without_persisting_current_input_mode() {
             candidate_opacity_percent: 30,
             typing_sound_enabled: true,
             typing_sound_volume_percent: 70,
+            excluded_process_patterns: vec![r#"  C:\測試\"我的程式"\client.exe  "#.to_owned()],
         }
     );
     assert_eq!(runtime.engine.mode(), Mode::Chinese);
