@@ -26,6 +26,7 @@ use liuflow::core::custom_dictionary::{
 };
 
 use super::file_storage::FileSnapshot;
+use super::input::own_edit::{self, EditorRegistration};
 
 const CLASS_NAME: &[u16] = &[
     76, 105, 117, 70, 108, 111, 119, 67, 117, 115, 116, 111, 109, 68, 105, 99, 116, 105, 111, 110,
@@ -71,6 +72,7 @@ struct EditorState {
     list: HWND,
     code_edit: HWND,
     candidate_edit: HWND,
+    own_edit_registration: Option<EditorRegistration>,
     snapshot: FileSnapshot,
     dictionary: CustomDictionary,
     saved_dictionary: CustomDictionary,
@@ -136,6 +138,7 @@ pub(super) fn open(
         list: 0,
         code_edit: 0,
         candidate_edit: 0,
+        own_edit_registration: None,
         snapshot,
         dictionary,
         saved_dictionary,
@@ -356,6 +359,8 @@ unsafe extern "system" fn editor_window_proc(
                 SetWindowLongPtrW(window, GWLP_USERDATA, 0);
                 (*state_ptr).window = 0;
             };
+            let registration = unsafe { (*state_ptr).own_edit_registration.take() };
+            drop(registration);
             EDITOR_WINDOW.with(|active| {
                 if active.get() == window {
                     active.set(0);
@@ -538,6 +543,13 @@ fn create_controls(state: &mut EditorState) -> Result<(), ()> {
     state.list = list;
     state.code_edit = code_edit;
     state.candidate_edit = candidate_edit;
+    state.own_edit_registration = match own_edit::register_editor(parent, candidate_edit) {
+        Ok(registration) => Some(registration),
+        Err(_) => {
+            state.create_error = Some("候選欄位無法啟用 LiuFlow 中文輸入。".to_owned());
+            return Err(());
+        }
+    };
     Ok(())
 }
 

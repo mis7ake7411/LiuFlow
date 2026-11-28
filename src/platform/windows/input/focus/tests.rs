@@ -85,6 +85,173 @@ fn focus_process_route_preserves_same_process_and_only_probes_hosted_child_proce
 }
 
 #[test]
+fn registered_candidate_is_editable_only_for_its_own_editor_focus() {
+    let owner = 10 as HWND;
+    let candidate = 11 as HWND;
+    let process_id = 7;
+    let expected = FocusObservation::Editable(FocusTarget::win32(owner, candidate, process_id));
+
+    assert_eq!(
+        classify_registered_editor_focus(
+            owner,
+            candidate,
+            process_id,
+            process_id,
+            Some((owner, candidate)),
+            true,
+            Some("Edit"),
+            Some(0x4000_0000),
+            Some(true),
+        ),
+        Some(expected)
+    );
+}
+
+#[test]
+fn registered_editor_keeps_every_non_candidate_control_ineligible() {
+    let owner = 10 as HWND;
+    let candidate = 11 as HWND;
+    let sibling_edit = 12 as HWND;
+    let code_edit = 13 as HWND;
+    let list = 14 as HWND;
+    let button = 15 as HWND;
+    let outside = 16 as HWND;
+    let process_id = 7;
+    let pair = Some((owner, candidate));
+
+    for focused in [owner, sibling_edit, code_edit, list, button] {
+        assert_eq!(
+            classify_registered_editor_focus(
+                owner, focused, process_id, process_id, pair, true, None, None, None,
+            ),
+            Some(FocusObservation::Ineligible(FocusTarget::win32(
+                owner, focused, process_id
+            )))
+        );
+    }
+
+    assert_eq!(
+        classify_registered_editor_focus(
+            owner, outside, process_id, process_id, pair, false, None, None, None,
+        ),
+        Some(FocusObservation::NoTarget {
+            foreground: Some(owner)
+        })
+    );
+    assert_eq!(
+        classify_registered_editor_focus(
+            owner,
+            candidate,
+            process_id,
+            process_id + 1,
+            pair,
+            true,
+            Some("Edit"),
+            Some(0x4000_0000),
+            Some(true),
+        ),
+        Some(FocusObservation::NoTarget {
+            foreground: Some(owner)
+        })
+    );
+    assert_eq!(
+        classify_registered_editor_focus(
+            owner,
+            candidate,
+            process_id,
+            process_id,
+            None,
+            true,
+            Some("Edit"),
+            Some(1),
+            Some(true),
+        ),
+        None
+    );
+    assert_eq!(
+        classify_registered_editor_focus(
+            owner + 1,
+            candidate,
+            process_id,
+            process_id,
+            pair,
+            true,
+            Some("Edit"),
+            Some(0x4000_0000),
+            Some(true),
+        ),
+        None
+    );
+}
+
+#[test]
+fn registered_candidate_rejects_password_read_only_disabled_and_unknown_state() {
+    let owner = 10 as HWND;
+    let candidate = 11 as HWND;
+    let process_id = 7;
+    let pair = Some((owner, candidate));
+
+    for (style, enabled) in [
+        (Some(0x20), Some(true)),
+        (Some(0x0800), Some(true)),
+        (Some(0x4000_0000), Some(false)),
+    ] {
+        assert_eq!(
+            classify_registered_editor_focus(
+                owner,
+                candidate,
+                process_id,
+                process_id,
+                pair,
+                true,
+                Some("Edit"),
+                style,
+                enabled,
+            ),
+            Some(FocusObservation::Ineligible(FocusTarget::win32(
+                owner, candidate, process_id
+            )))
+        );
+    }
+
+    assert_eq!(
+        classify_registered_editor_focus(
+            owner, candidate, process_id, process_id, pair, true, None, None, None,
+        ),
+        Some(FocusObservation::Unavailable { foreground: owner })
+    );
+}
+
+#[test]
+fn own_editor_focus_guard_unblocks_only_for_the_registered_candidate() {
+    let owner = 10 as HWND;
+    let candidate = 11 as HWND;
+    let code_edit = 12 as HWND;
+    let process_id = 7;
+    let pair = Some((owner, candidate));
+    let observe = |focused, class_name, style, enabled| {
+        classify_registered_editor_focus(
+            owner, focused, process_id, process_id, pair, true, class_name, style, enabled,
+        )
+        .expect("current registered editor focus")
+    };
+    let code = observe(code_edit, None, None, None);
+    let candidate_edit = observe(candidate, Some("Edit"), Some(0x4000_0000), Some(true));
+    let read_only_candidate = observe(candidate, Some("Edit"), Some(0x0800), Some(true));
+    let mut guard = FocusPassThroughGuard::default();
+
+    assert!(matches!(code, FocusObservation::Ineligible(_)));
+    guard.block_after_passthrough(code, 100);
+    assert!(guard.must_pass_through(code));
+    assert!(!guard.must_pass_through(candidate_edit));
+
+    guard.block_after_passthrough(code, 101);
+    assert!(guard.must_pass_through(code));
+    guard.block_after_passthrough(read_only_candidate, 102);
+    assert!(guard.must_pass_through(read_only_candidate));
+}
+
+#[test]
 fn browser_focus_identity_uses_uia_token_instead_of_shared_hwnd() {
     let first = FocusTarget {
         foreground: 1,

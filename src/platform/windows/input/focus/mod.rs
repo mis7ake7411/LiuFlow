@@ -6,6 +6,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::HWND,
     System::Threading::GetCurrentProcessId,
+    UI::Input::KeyboardAndMouse::IsWindowEnabled,
     UI::WindowsAndMessaging::{
         GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
         GetWindowLongW, GetWindowThreadProcessId, IsChild, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
@@ -13,6 +14,7 @@ use windows_sys::Win32::{
 };
 
 use super::super::browser_focus::{self, ProbeResult};
+use super::own_edit;
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::platform::windows) struct FocusTarget {
@@ -271,6 +273,66 @@ fn classify_scintilla_read_only(read_only: Option<usize>) -> Win32EditRoute {
     }
 }
 
+pub(super) fn classify_registered_editor_focus(
+    foreground: HWND,
+    focused: HWND,
+    process_id: u32,
+    focused_process_id: u32,
+    registered_pair: Option<(HWND, HWND)>,
+    focused_is_child: bool,
+    class_name: Option<&str>,
+    style: Option<u32>,
+    enabled: Option<bool>,
+) -> Option<FocusObservation> {
+    let (owner, candidate) = registered_pair?;
+    if owner == 0 || candidate == 0 || foreground != owner {
+        return None;
+    }
+    if focused == 0 || process_id == 0 || focused_process_id == 0 {
+        return Some(FocusObservation::Unavailable { foreground });
+    }
+    if focused_process_id != process_id {
+        return Some(FocusObservation::NoTarget {
+            foreground: Some(foreground),
+        });
+    }
+
+    if focused == candidate {
+        let route = match class_name {
+            Some("Edit") => match (style, enabled) {
+                (Some(style), Some(true)) if is_supported_edit_style(style) => {
+                    Win32EditRoute::Editable
+                }
+                (Some(_), Some(_)) => Win32EditRoute::Ineligible,
+                _ => Win32EditRoute::Unavailable,
+            },
+            Some(_) => Win32EditRoute::Ineligible,
+            None => Win32EditRoute::Unavailable,
+        };
+        return Some(match route {
+            Win32EditRoute::Editable => {
+                FocusObservation::Editable(FocusTarget::win32(foreground, focused, process_id))
+            }
+            Win32EditRoute::Ineligible => {
+                FocusObservation::Ineligible(FocusTarget::win32(foreground, focused, process_id))
+            }
+            Win32EditRoute::Unavailable | Win32EditRoute::Scintilla | Win32EditRoute::UseUia => {
+                FocusObservation::Unavailable { foreground }
+            }
+        });
+    }
+
+    if focused == owner || focused_is_child {
+        Some(FocusObservation::Ineligible(FocusTarget::win32(
+            foreground, focused, process_id,
+        )))
+    } else {
+        Some(FocusObservation::NoTarget {
+            foreground: Some(foreground),
+        })
+    }
+}
+
 const SCI_GETREADONLY: u32 = 2140;
 const SCINTILLA_PROBE_TIMEOUT_MS: u32 = 10;
 
@@ -296,9 +358,75 @@ pub(in crate::platform::windows) fn current_focus_observation() -> FocusObservat
             return FocusObservation::Unavailable { foreground };
         }
         if process_id == GetCurrentProcessId() {
-            return FocusObservation::NoTarget {
-                foreground: Some(foreground),
+            let Some(permit) = own_edit::current_editor_for_owner(foreground) else {
+                return FocusObservation::NoTarget {
+                    foreground: Some(foreground),
+                };
             };
+            if thread_id != permit.thread_id
+                || !own_edit::is_current_permit(permit)
+                || !own_edit::editor_windows_are_current(permit)
+            {
+                return FocusObservation::Unavailable { foreground };
+            }
+
+            let mut information: GUITHREADINFO = zeroed();
+            information.cbSize = size_of::<GUITHREADINFO>() as u32;
+            if GetGUIThreadInfo(thread_id, &mut information) == 0 || information.hwndFocus == 0 {
+                return FocusObservation::Unavailable { foreground };
+            }
+
+            let focused = information.hwndFocus;
+            let mut focused_process_id = 0u32;
+            GetWindowThreadProcessId(focused, &mut focused_process_id);
+            let focused_is_child = focused == foreground || IsChild(foreground, focused) != 0;
+            let (class_name, style, enabled) = if focused == permit.candidate {
+                let mut class_name_buffer = [0u16; 64];
+                let count = GetClassNameW(
+                    focused,
+                    class_name_buffer.as_mut_ptr(),
+                    class_name_buffer.len() as i32,
+                );
+                if count <= 0 {
+                    (None, None, None)
+                } else {
+                    (
+                        Some(String::from_utf16_lossy(
+                            &class_name_buffer[..count as usize],
+                        )),
+                        Some(GetWindowLongW(focused, GWL_STYLE) as u32),
+                        Some(IsWindowEnabled(focused) != 0),
+                    )
+                }
+            } else {
+                (None, None, None)
+            };
+            let observation = classify_registered_editor_focus(
+                foreground,
+                focused,
+                process_id,
+                focused_process_id,
+                Some((permit.owner, permit.candidate)),
+                focused_is_child,
+                class_name.as_deref(),
+                style,
+                enabled,
+            )
+            .unwrap_or(FocusObservation::NoTarget {
+                foreground: Some(foreground),
+            });
+
+            if !own_edit::is_current_permit(permit) || !own_edit::editor_windows_are_current(permit)
+            {
+                return FocusObservation::Unavailable { foreground };
+            }
+            let current_foreground = GetForegroundWindow();
+            if current_foreground != foreground {
+                return FocusObservation::NoTarget {
+                    foreground: (current_foreground != 0).then_some(current_foreground),
+                };
+            }
+            return observation;
         }
 
         let mut information: GUITHREADINFO = zeroed();

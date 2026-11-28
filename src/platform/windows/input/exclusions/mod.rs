@@ -10,6 +10,8 @@ use windows_sys::Win32::{
     },
 };
 
+use super::own_edit;
+
 const MAX_METADATA_BUFFER: usize = 32_768;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,14 +91,16 @@ fn decode_utf16_buffer(buffer: &[u16], used: usize) -> Option<String> {
     String::from_utf16(buffer.get(..used)?).ok()
 }
 
-fn classify_foreground<I, M>(
+fn classify_foreground<I, T, M>(
     rules: &ExclusionRules,
     current_process_id: u32,
     mut identity: I,
+    mut trusted_own_focus: T,
     mut metadata: M,
 ) -> ExclusionDecision
 where
     I: FnMut() -> Option<ForegroundIdentity>,
+    T: FnMut(ForegroundIdentity) -> bool,
     M: FnMut(ForegroundIdentity) -> Option<ForegroundMetadata>,
 {
     if rules.is_empty() {
@@ -109,15 +113,20 @@ where
     if initial_identity.window == 0
         || initial_identity.thread_id == 0
         || initial_identity.process_id == 0
-        || initial_identity.process_id == current_process_id
     {
+        return ExclusionDecision::Unavailable;
+    }
+    let is_own_process = initial_identity.process_id == current_process_id;
+    if is_own_process && !trusted_own_focus(initial_identity) {
         return ExclusionDecision::Unavailable;
     }
 
     let Some(metadata) = metadata(initial_identity) else {
         return ExclusionDecision::Unavailable;
     };
-    if identity() != Some(initial_identity) {
+    if identity() != Some(initial_identity)
+        || (is_own_process && !trusted_own_focus(initial_identity))
+    {
         return ExclusionDecision::Unavailable;
     }
 
@@ -138,6 +147,13 @@ pub(in crate::platform::windows) fn current_exclusion_decision(
         rules,
         unsafe { GetCurrentProcessId() },
         current_foreground_identity,
+        |identity| {
+            own_edit::has_trusted_editor_focus(
+                identity.window,
+                identity.thread_id,
+                identity.process_id,
+            )
+        },
         |identity| {
             Some(ForegroundMetadata {
                 process_path: query_process_image_path(identity.process_id)?,

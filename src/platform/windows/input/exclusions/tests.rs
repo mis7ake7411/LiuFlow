@@ -1,4 +1,7 @@
 use super::*;
+use crate::platform::windows::input::focus::{
+    FocusObservation, FocusPassThroughGuard, FocusTarget, classify_registered_editor_focus,
+};
 use std::cell::Cell;
 use windows_sys::Win32::{
     Foundation::HWND,
@@ -96,6 +99,7 @@ fn classifies_process_and_remote_desktop_title_exclusions_after_metadata_read() 
         &process_rules,
         99,
         || Some(current),
+        |_| panic!("external foreground must not use the own-editor predicate"),
         |_| {
             Some(ForegroundMetadata {
                 process_path: r"C:\apps\custom-app.exe".to_owned(),
@@ -107,6 +111,7 @@ fn classifies_process_and_remote_desktop_title_exclusions_after_metadata_read() 
         &title_rules,
         99,
         || Some(current),
+        |_| panic!("external foreground must not use the own-editor predicate"),
         |_| {
             Some(ForegroundMetadata {
                 process_path: r"C:\apps\browser.exe".to_owned(),
@@ -134,6 +139,7 @@ fn allows_non_excluded_metadata_and_marks_query_failures_unavailable() {
         &rules,
         99,
         || Some(current),
+        |_| panic!("external foreground must not use the own-editor predicate"),
         |_| {
             Some(ForegroundMetadata {
                 process_path: r"C:\apps\editor.exe".to_owned(),
@@ -141,10 +147,156 @@ fn allows_non_excluded_metadata_and_marks_query_failures_unavailable() {
             })
         },
     );
-    let unavailable = classify_foreground(&rules, 99, || Some(current), |_| None);
+    let unavailable = classify_foreground(&rules, 99, || Some(current), |_| false, |_| None);
 
     assert_eq!(allowed, ExclusionDecision::Allowed);
     assert_eq!(unavailable, ExclusionDecision::Unavailable);
+}
+
+#[test]
+fn approved_own_editor_focus_reads_metadata_and_still_applies_process_and_title_rules() {
+    let process_rules = ExclusionRules::new(&["liuflow.exe".to_owned()], &[]);
+    let title_rules = ExclusionRules::new(&[], &["自訂字庫".to_owned()]);
+    let current = identity(1, 2, 42);
+
+    let process = classify_foreground(
+        &process_rules,
+        42,
+        || Some(current),
+        |observed| observed == current,
+        |_| {
+            Some(ForegroundMetadata {
+                process_path: r"C:\apps\liuflow.exe".to_owned(),
+                title: "編輯器".to_owned(),
+            })
+        },
+    );
+    let title = classify_foreground(
+        &title_rules,
+        42,
+        || Some(current),
+        |observed| observed == current,
+        |_| {
+            Some(ForegroundMetadata {
+                process_path: r"C:\apps\liuflow.exe".to_owned(),
+                title: "LiuFlow - 自訂字庫編輯器".to_owned(),
+            })
+        },
+    );
+
+    assert_eq!(
+        process,
+        ExclusionDecision::Excluded(ExclusionReason::Process)
+    );
+    assert_eq!(
+        title,
+        ExclusionDecision::Excluded(ExclusionReason::WindowTitle)
+    );
+}
+
+#[test]
+fn revoked_or_moved_own_editor_focus_is_unavailable_after_metadata_read() {
+    let rules = ExclusionRules::new(&["unmatched.exe".to_owned()], &[]);
+    let current = identity(1, 2, 42);
+    let trusted_checks = Cell::new(0);
+    let metadata_reads = Cell::new(0);
+
+    let decision = classify_foreground(
+        &rules,
+        42,
+        || Some(current),
+        |_| {
+            let check = trusted_checks.get() + 1;
+            trusted_checks.set(check);
+            check == 1
+        },
+        |_| {
+            metadata_reads.set(metadata_reads.get() + 1);
+            Some(ForegroundMetadata {
+                process_path: r"C:\apps\editor.exe".to_owned(),
+                title: "notes".to_owned(),
+            })
+        },
+    );
+
+    assert_eq!(metadata_reads.get(), 1);
+    assert_eq!(trusted_checks.get(), 2);
+    assert_eq!(decision, ExclusionDecision::Unavailable);
+}
+
+#[test]
+fn nonmatching_own_editor_rules_preserve_code_to_candidate_guard_recovery() {
+    let rules = ExclusionRules::new(&["unmatched.exe".to_owned()], &[]);
+    let owner = 10 as HWND;
+    let candidate = 11 as HWND;
+    let code_edit = 12 as HWND;
+    let process_id = 42;
+    let thread_id = 7;
+    let foreground = identity(owner, thread_id, process_id);
+    let metadata = || {
+        Some(ForegroundMetadata {
+            process_path: r"C:\apps\liuflow.exe".to_owned(),
+            title: "LiuFlow - 自訂字庫編輯器".to_owned(),
+        })
+    };
+    let decision = classify_foreground(
+        &rules,
+        process_id,
+        || Some(foreground),
+        |observed| observed == foreground,
+        |_| metadata(),
+    );
+    let code_focus = classify_registered_editor_focus(
+        owner,
+        code_edit,
+        process_id,
+        process_id,
+        Some((owner, candidate)),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("registered editor code field focus");
+    let candidate_focus = classify_registered_editor_focus(
+        owner,
+        candidate,
+        process_id,
+        process_id,
+        Some((owner, candidate)),
+        true,
+        Some("Edit"),
+        Some(0x4000_0000),
+        Some(true),
+    )
+    .expect("registered candidate focus");
+
+    assert_eq!(decision, ExclusionDecision::Allowed);
+    assert_eq!(
+        code_focus,
+        FocusObservation::Ineligible(FocusTarget::win32(owner, code_edit, process_id))
+    );
+    assert!(matches!(candidate_focus, FocusObservation::Editable(_)));
+
+    let mut guard = FocusPassThroughGuard::default();
+    guard.block_after_passthrough(code_focus, 100);
+    assert!(guard.must_pass_through(code_focus));
+    assert!(!guard.must_pass_through(candidate_focus));
+
+    let read_only_candidate = classify_registered_editor_focus(
+        owner,
+        candidate,
+        process_id,
+        process_id,
+        Some((owner, candidate)),
+        true,
+        Some("Edit"),
+        Some(0x0800),
+        Some(true),
+    )
+    .expect("read-only candidate focus");
+    guard.block_after_passthrough(read_only_candidate, 101);
+    assert!(guard.must_pass_through(read_only_candidate));
 }
 
 #[test]
@@ -160,6 +312,7 @@ fn treats_changed_foreground_identity_as_unavailable_even_if_old_metadata_would_
         &rules,
         99,
         || identities.next().flatten(),
+        |_| panic!("external foreground must not use the own-editor predicate"),
         |_| {
             metadata_reads.set(metadata_reads.get() + 1);
             Some(ForegroundMetadata {
@@ -182,6 +335,7 @@ fn unavailable_or_self_foreground_never_calls_the_metadata_getter() {
         &rules,
         99,
         || None,
+        |_| false,
         |_| {
             metadata_reads.set(metadata_reads.get() + 1);
             None
@@ -191,6 +345,7 @@ fn unavailable_or_self_foreground_never_calls_the_metadata_getter() {
         &rules,
         42,
         || Some(self_identity),
+        |_| false,
         |_| {
             metadata_reads.set(metadata_reads.get() + 1);
             None
@@ -200,6 +355,7 @@ fn unavailable_or_self_foreground_never_calls_the_metadata_getter() {
         &rules,
         99,
         || Some(identity(1, 0, 3)),
+        |_| false,
         |_| {
             metadata_reads.set(metadata_reads.get() + 1);
             None
@@ -209,6 +365,7 @@ fn unavailable_or_self_foreground_never_calls_the_metadata_getter() {
         &rules,
         99,
         || Some(identity(1, 2, 0)),
+        |_| false,
         |_| {
             metadata_reads.set(metadata_reads.get() + 1);
             None
@@ -229,6 +386,7 @@ fn empty_rules_allow_without_querying_foreground_or_metadata() {
         &rules,
         99,
         || panic!("empty rules must not query foreground identity"),
+        |_| panic!("empty rules must not query own-editor focus"),
         |_| panic!("empty rules must not query process path or title"),
     );
 
