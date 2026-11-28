@@ -1,0 +1,123 @@
+use super::*;
+
+#[test]
+fn tray_menu_ids_map_to_distinct_tray_actions() {
+    assert_eq!(
+        command_from_menu_id(ID_SHOW_MAIN_WINDOW),
+        Some(TrayCommand::ShowMainWindow)
+    );
+    assert_eq!(
+        command_from_menu_id(ID_TOGGLE_ENABLED),
+        Some(TrayCommand::ToggleEnabled)
+    );
+    assert_eq!(
+        command_from_menu_id(ID_TOGGLE_GAME_MODE),
+        Some(TrayCommand::ToggleGameMode)
+    );
+    assert_eq!(
+        command_from_menu_id(ID_SELECT_CHINESE),
+        Some(TrayCommand::SelectChinese)
+    );
+    assert_eq!(
+        command_from_menu_id(ID_SELECT_ENGLISH),
+        Some(TrayCommand::SelectEnglish)
+    );
+    assert_eq!(
+        command_from_menu_id(ID_TOGGLE_MIXED_INPUT),
+        Some(TrayCommand::ToggleMixedInput)
+    );
+    assert_eq!(command_from_menu_id(ID_EXIT), Some(TrayCommand::Exit));
+    assert_eq!(command_from_menu_id(0), None);
+    for button_id in 1001..=1005 {
+        assert_eq!(command_from_menu_id(button_id), None);
+    }
+}
+
+#[test]
+fn mode_menu_items_are_present_and_only_the_current_mode_is_checked() {
+    for (mode, chinese_checked, english_checked) in
+        [(Mode::Chinese, true, false), (Mode::English, false, true)]
+    {
+        let [chinese, english] = mode_menu_entries(mode);
+
+        assert_eq!(
+            (
+                chinese.id,
+                chinese.label,
+                chinese.separator,
+                chinese.checked
+            ),
+            (ID_SELECT_CHINESE, "中文模式", false, chinese_checked)
+        );
+        assert_eq!(
+            (
+                english.id,
+                english.label,
+                english.separator,
+                english.checked
+            ),
+            (ID_SELECT_ENGLISH, "英文模式", false, english_checked)
+        );
+    }
+}
+
+#[test]
+fn game_mode_menu_item_reflects_lock_state_and_requires_enabled_input() {
+    for (enabled, game_mode, item_enabled) in [
+        (true, false, true),
+        (true, true, true),
+        (false, false, false),
+    ] {
+        let entries = menu_entries(enabled, Mode::English, false, game_mode);
+        let item = entries
+            .iter()
+            .find(|entry| entry.id == ID_TOGGLE_GAME_MODE)
+            .expect("game mode menu item should be present");
+
+        assert_eq!(item.label, "遊戲模式");
+        assert_eq!(item.checked, game_mode);
+        assert_eq!(item.enabled, item_enabled);
+    }
+    assert_eq!(
+        command_from_menu_id(ID_TOGGLE_GAME_MODE),
+        Some(TrayCommand::ToggleGameMode)
+    );
+}
+
+#[test]
+fn tooltip_includes_enabled_mode_and_mixed_input_state() {
+    assert_eq!(
+        tooltip(true, Mode::Chinese, false),
+        "LiuFlow｜已啟用｜中文模式｜混合輸入：關閉"
+    );
+    assert_eq!(
+        tooltip(false, Mode::English, true),
+        "LiuFlow｜已停用｜英文模式｜混合輸入：開啟"
+    );
+}
+
+#[test]
+fn context_menu_notification_requires_this_icon_and_a_menu_event() {
+    assert!(is_context_menu_notification(
+        ((ICON_ID << 16) | WM_CONTEXTMENU) as isize
+    ));
+    assert!(is_context_menu_notification(
+        ((ICON_ID << 16) | WM_RBUTTONUP) as isize
+    ));
+    assert!(!is_context_menu_notification(
+        ((2 << 16) | WM_CONTEXTMENU) as isize
+    ));
+    assert!(!is_context_menu_notification(
+        ((ICON_ID << 16) | 0x0201) as isize
+    ));
+}
+
+#[test]
+fn tooltip_buffer_is_null_terminated_and_truncated_to_fit() {
+    let mut target = [0; 128];
+    write_tooltip(&mut target, &"界".repeat(140));
+
+    assert_eq!(target[0], '界' as u16);
+    assert_eq!(target[126], '界' as u16);
+    assert_eq!(target[127], 0);
+}
