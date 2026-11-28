@@ -5,19 +5,25 @@ use windows_sys::Win32::{
     Graphics::Gdi::{COLOR_WINDOW, UpdateWindow},
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HHOOK,
-        LoadCursorW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SetWindowTextW, ShowWindow,
-        WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW,
-        WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem, GetMessageW,
+        HHOOK, LoadCursorW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SetWindowTextW,
+        ShowWindow, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WNDCLASSW, WS_CHILD,
+        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     },
 };
 
-use liuflow::core::{dictionary::Dictionary, engine::Engine};
+use liuflow::core::{
+    dictionary::Dictionary,
+    engine::{Engine, Mode},
+};
 
 use super::{candidate, hook};
 
 const ID_TOGGLE: usize = 1001;
 const ID_EXIT: usize = 1002;
+const ID_MODE: usize = 1003;
+const ID_MIXED_INPUT: usize = 1004;
+const BN_CLICKED: usize = 0;
 pub(super) const WM_REFRESH: u32 = WM_APP + 1;
 pub(super) const WM_SUBMIT: u32 = WM_APP + 2;
 
@@ -38,6 +44,8 @@ pub(super) struct Runtime {
     pub(super) main_window: HWND,
     pub(super) status_label: HWND,
     pub(super) toggle_button: HWND,
+    pub(super) mode_button: HWND,
+    pub(super) mixed_input_button: HWND,
     pub(super) candidate_window: HWND,
     pub(super) candidate_label: HWND,
     pub(super) hook: HHOOK,
@@ -107,7 +115,7 @@ pub fn run() {
             200,
             200,
             460,
-            190,
+            270,
             0,
             0,
             instance,
@@ -127,7 +135,7 @@ pub fn run() {
             18,
             18,
             410,
-            54,
+            70,
             0,
         );
         let toggle_button = create_control(
@@ -137,10 +145,34 @@ pub fn run() {
             "啟用",
             WS_CHILD | WS_VISIBLE,
             18,
-            88,
+            100,
             120,
             34,
             ID_TOGGLE,
+        );
+        let mode_button = create_control(
+            instance,
+            main_window,
+            "BUTTON",
+            "切換至英文",
+            WS_CHILD | WS_VISIBLE,
+            154,
+            100,
+            130,
+            34,
+            ID_MODE,
+        );
+        let mixed_input_button = create_control(
+            instance,
+            main_window,
+            "BUTTON",
+            "混合輸入：關閉",
+            WS_CHILD | WS_VISIBLE,
+            18,
+            146,
+            180,
+            34,
+            ID_MIXED_INPUT,
         );
         let exit_button = create_control(
             instance,
@@ -148,8 +180,8 @@ pub fn run() {
             "BUTTON",
             "退出",
             WS_CHILD | WS_VISIBLE,
-            154,
-            88,
+            218,
+            146,
             120,
             34,
             ID_EXIT,
@@ -157,6 +189,8 @@ pub fn run() {
         let (candidate_window, candidate_label) = candidate::create(instance, main_window);
         if status_label == 0
             || toggle_button == 0
+            || mode_button == 0
+            || mixed_input_button == 0
             || exit_button == 0
             || candidate_window == 0
             || candidate_label == 0
@@ -171,6 +205,8 @@ pub fn run() {
             main_window,
             status_label,
             toggle_button,
+            mode_button,
+            mixed_input_button,
             candidate_window,
             candidate_label,
             hook: 0,
@@ -205,13 +241,23 @@ pub(super) fn refresh_window() {
         let Some(runtime) = binding.as_ref() else {
             return;
         };
+        let mode = match runtime.engine.mode() {
+            Mode::Chinese => "中文",
+            Mode::English => "英文",
+        };
+        let mixed_input = if runtime.engine.mixed_input() {
+            "開啟"
+        } else {
+            "關閉"
+        };
+        let input_state = format!("模式：{mode}；混合輸入：{mixed_input}");
         let status = if runtime.engine.enabled() {
             format!(
-                "{}\n空白提交首候選；Enter 提交原碼；Esc 取消。",
-                runtime.status
+                "{}\n{}\n空白提交首候選；Enter 提交原碼；Esc 取消。",
+                runtime.status, input_state
             )
         } else {
-            runtime.status.clone()
+            format!("{}\n{}", runtime.status, input_state)
         };
         let status = wide(&status);
         let toggle = wide(if runtime.engine.enabled() {
@@ -219,9 +265,20 @@ pub(super) fn refresh_window() {
         } else {
             "啟用"
         });
+        let mode_button = wide(match runtime.engine.mode() {
+            Mode::Chinese => "切換至英文",
+            Mode::English => "切換至中文",
+        });
+        let mixed_input_button = wide(if runtime.engine.mixed_input() {
+            "混合輸入：開啟"
+        } else {
+            "混合輸入：關閉"
+        });
         unsafe {
             SetWindowTextW(runtime.status_label, status.as_ptr());
             SetWindowTextW(runtime.toggle_button, toggle.as_ptr());
+            SetWindowTextW(runtime.mode_button, mode_button.as_ptr());
+            SetWindowTextW(runtime.mixed_input_button, mixed_input_button.as_ptr());
         }
         candidate::refresh(runtime);
     });
@@ -284,12 +341,18 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match message {
         WM_COMMAND => {
-            match (wparam & 0xffff) as usize {
-                ID_TOGGLE => toggle_enabled(),
-                ID_EXIT => unsafe {
-                    DestroyWindow(window);
-                },
-                _ => {}
+            let command_id = (wparam & 0xffff) as usize;
+            let button = unsafe { GetDlgItem(window, command_id as i32) };
+            if is_button_click(wparam, lparam, button) {
+                match command_id {
+                    ID_TOGGLE => toggle_enabled(),
+                    ID_MODE => toggle_input_mode(),
+                    ID_MIXED_INPUT => toggle_mixed_input(),
+                    ID_EXIT => unsafe {
+                        DestroyWindow(window);
+                    },
+                    _ => {}
+                }
             }
             0
         }
@@ -379,4 +442,73 @@ fn toggle_enabled() {
         }
     });
     refresh_window();
+}
+
+fn toggle_input_mode() {
+    RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(runtime) = state.as_mut() else {
+            return;
+        };
+
+        let _discarded_raw_code = runtime.engine.toggle_mode();
+        runtime.target = None;
+        runtime.pending_commit = None;
+        runtime.status = match runtime.engine.mode() {
+            Mode::Chinese => "已切換至中文模式。".to_owned(),
+            Mode::English => "已切換至英文模式。".to_owned(),
+        };
+    });
+    refresh_window();
+}
+
+fn toggle_mixed_input() {
+    RUNTIME.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(runtime) = state.as_mut() else {
+            return;
+        };
+
+        let mixed_input = !runtime.engine.mixed_input();
+        runtime.engine.set_mixed_input(mixed_input);
+        runtime.target = None;
+        runtime.pending_commit = None;
+        runtime.status = if mixed_input {
+            "混合輸入已開啟。".to_owned()
+        } else {
+            "混合輸入已關閉。".to_owned()
+        };
+    });
+    refresh_window();
+}
+
+fn is_button_click(wparam: WPARAM, lparam: LPARAM, button: HWND) -> bool {
+    let notification = (wparam >> 16) & 0xffff;
+    button != 0 && lparam != 0 && lparam as HWND == button && notification == BN_CLICKED
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn button_command_requires_click_notification_and_matching_window() {
+        let button = 123 as HWND;
+        let click_command = ((BN_CLICKED as WPARAM) << 16) | ID_MODE as WPARAM;
+
+        assert!(is_button_click(click_command, button as LPARAM, button));
+        assert!(!is_button_click(click_command, 0, button));
+        assert!(!is_button_click(
+            click_command,
+            (button + 1) as LPARAM,
+            button
+        ));
+        assert!(!is_button_click(
+            click_command | (1 << 16),
+            button as LPARAM,
+            button
+        ));
+        assert!(!is_button_click(ID_MODE as WPARAM, 0, button));
+        assert!(!is_button_click(click_command, button as LPARAM, 0));
+    }
 }

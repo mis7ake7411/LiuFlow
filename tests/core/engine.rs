@@ -1,6 +1,6 @@
 use liuflow::core::{
     dictionary::Dictionary,
-    engine::{Action, Engine, Key},
+    engine::{Action, Engine, Key, Mode},
 };
 
 fn engine() -> Engine {
@@ -69,6 +69,7 @@ fn period_is_part_of_the_code_and_space_commits_its_first_candidate() {
 #[test]
 fn enter_commits_the_full_original_case_code_beyond_the_lookup_limit() {
     let mut engine = engine();
+    engine.set_mixed_input(true);
     for character in "SpringBoot".chars() {
         assert_eq!(engine.process(Key::Character(character)), Action::Updated);
     }
@@ -232,4 +233,100 @@ fn non_composition_key_clears_code_and_passes_through() {
         Action::CancelledPassThrough
     );
     assert_eq!(engine.code(), None);
+}
+
+#[test]
+fn new_engine_defaults_to_chinese_mode_with_mixed_input_off() {
+    let engine = Engine::new(
+        Dictionary::from_json_str(r#"{"chardefs":{}}"#).expect("test dictionary should load"),
+    );
+
+    assert_eq!(engine.mode(), Mode::Chinese);
+    assert!(!engine.mixed_input());
+}
+
+#[test]
+fn chinese_mode_caps_raw_code_at_five_characters_when_mixed_input_is_off() {
+    let mut engine = engine();
+
+    for character in "abcdef".chars() {
+        assert_eq!(engine.process(Key::Character(character)), Action::Updated);
+    }
+
+    assert_eq!(engine.code(), Some("abcde"));
+}
+
+#[test]
+fn mixed_input_keeps_long_raw_code_and_original_case() {
+    let mut engine = engine();
+    engine.set_mixed_input(true);
+
+    for character in "SpringBoot".chars() {
+        assert_eq!(engine.process(Key::Character(character)), Action::Updated);
+    }
+
+    assert_eq!(engine.code(), Some("SpringBoot"));
+}
+
+#[test]
+fn toggling_from_chinese_returns_raw_code_once_and_clears_it() {
+    let mut engine = engine();
+    engine.set_mixed_input(true);
+    for character in "Spring".chars() {
+        engine.process(Key::Character(character));
+    }
+
+    assert_eq!(engine.toggle_mode(), Some("Spring".to_owned()));
+    assert_eq!(engine.mode(), Mode::English);
+    assert_eq!(engine.code(), None);
+    assert_eq!(engine.toggle_mode(), None);
+    assert_eq!(engine.mode(), Mode::Chinese);
+}
+
+#[test]
+fn english_mode_passes_keys_through_without_starting_composition() {
+    let mut engine = engine();
+    engine.toggle_mode();
+
+    for key in [
+        Key::Character('a'),
+        Key::Digit(1),
+        Key::Backspace,
+        Key::Space,
+        Key::NextPage,
+        Key::Enter,
+        Key::Escape,
+        Key::Other,
+    ] {
+        assert_eq!(engine.process(key), Action::PassThrough);
+    }
+
+    assert_eq!(engine.code(), None);
+}
+
+#[test]
+fn changing_mixed_input_clears_composition_and_candidate_page() {
+    let mut engine = engine_with_candidates(13);
+    engine.process(Key::Character('a'));
+    engine.process(Key::NextPage);
+    assert_eq!(engine.candidate_page_info(), (1, 3));
+
+    engine.set_mixed_input(true);
+
+    assert!(engine.mixed_input());
+    assert_eq!(engine.code(), None);
+    assert_eq!(engine.candidate_page_info(), (0, 0));
+}
+
+#[test]
+fn toggling_mode_clears_composition_and_candidate_page() {
+    let mut engine = engine_with_candidates(13);
+    engine.process(Key::Character('a'));
+    engine.process(Key::NextPage);
+    assert_eq!(engine.candidate_page_info(), (1, 3));
+
+    engine.toggle_mode();
+
+    assert_eq!(engine.code(), None);
+    assert_eq!(engine.candidate_page_info(), (0, 0));
 }

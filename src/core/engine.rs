@@ -14,6 +14,12 @@ pub enum Key {
     Other,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    Chinese,
+    English,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Action {
     PassThrough,
@@ -26,6 +32,8 @@ pub enum Action {
 pub struct Engine {
     dictionary: Dictionary,
     enabled: bool,
+    mode: Mode,
+    mixed_input: bool,
     code: Option<String>,
     candidate_page: usize,
 }
@@ -35,6 +43,8 @@ impl Engine {
         Self {
             dictionary,
             enabled: false,
+            mode: Mode::Chinese,
+            mixed_input: false,
             code: None,
             candidate_page: 0,
         }
@@ -44,10 +54,39 @@ impl Engine {
         self.enabled
     }
 
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn mixed_input(&self) -> bool {
+        self.mixed_input
+    }
+
+    pub fn set_mixed_input(&mut self, mixed_input: bool) {
+        if self.mixed_input != mixed_input {
+            self.mixed_input = mixed_input;
+            self.clear_composition();
+        }
+    }
+
+    /// Switches input mode and returns any Chinese raw code that was composing.
+    pub fn toggle_mode(&mut self) -> Option<String> {
+        let previous_code = if self.mode == Mode::Chinese {
+            self.code.clone()
+        } else {
+            None
+        };
+        self.mode = match self.mode {
+            Mode::Chinese => Mode::English,
+            Mode::English => Mode::Chinese,
+        };
+        self.clear_composition();
+        previous_code
+    }
+
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
-        self.code = None;
-        self.candidate_page = 0;
+        self.clear_composition();
     }
 
     pub fn code(&self) -> Option<&str> {
@@ -87,7 +126,7 @@ impl Engine {
     }
 
     pub fn process(&mut self, key: Key) -> Action {
-        if !self.enabled {
+        if !self.enabled || self.mode == Mode::English {
             return Action::PassThrough;
         }
 
@@ -95,6 +134,9 @@ impl Engine {
             Key::Character(character) if character.is_ascii_alphabetic() || character == '.' => {
                 self.candidate_page = 0;
                 let code = self.code.get_or_insert_with(String::new);
+                if !self.mixed_input && code.len() >= 5 {
+                    return Action::Updated;
+                }
                 code.push(character);
                 Action::Updated
             }
