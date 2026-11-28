@@ -26,7 +26,10 @@ use super::{
     browser_focus, candidate,
     commit_queue::{EnqueueError, MAX_PENDING_COMMITS, PendingCommit, PendingCommitQueue},
     hook,
-    input::game_mode::GameModeCommandRecognizer,
+    input::{
+        game_mode::GameModeCommandRecognizer,
+        keyboard::{CtrlSpaceKeyTracker, ShiftTapTracker, current_modifier_keys},
+    },
     tray::{self, TrayCommand},
 };
 
@@ -210,8 +213,8 @@ pub(super) struct Runtime {
     pub(super) candidate_zoom_steps: i32,
     pub(super) candidate_zoom_font: HFONT,
     pub(super) modifier_keys_down: [bool; 256],
-    pub(super) shift_taps: hook::ShiftTapTracker,
-    pub(super) ctrl_space_keys: hook::CtrlSpaceKeyTracker,
+    pub(super) shift_taps: ShiftTapTracker,
+    pub(super) ctrl_space_keys: CtrlSpaceKeyTracker,
     pub(super) mode_switch: ModeSwitchShortcut,
     pub(super) status: String,
     pub(super) tray: tray::TrayIcon,
@@ -407,8 +410,8 @@ pub fn run() {
             candidate_zoom_steps: candidate::DEFAULT_ZOOM_STEPS,
             candidate_zoom_font: 0,
             modifier_keys_down: [false; 256],
-            shift_taps: hook::ShiftTapTracker::default(),
-            ctrl_space_keys: hook::CtrlSpaceKeyTracker::default(),
+            shift_taps: ShiftTapTracker::default(),
+            ctrl_space_keys: CtrlSpaceKeyTracker::default(),
             mode_switch: ModeSwitchShortcut::default(),
             status: format!(
                 "已載入字庫：{} 筆字碼。按「啟用」開始。",
@@ -965,7 +968,7 @@ fn toggle_enabled() {
             match hook::install() {
                 Ok(hook) => {
                     runtime.hook = hook;
-                    runtime.modifier_keys_down = hook::current_modifier_keys();
+                    runtime.modifier_keys_down = current_modifier_keys();
                     runtime.engine.set_enabled(true);
                     runtime.target = None;
                     runtime.focus_passthrough.reset();
@@ -1096,8 +1099,8 @@ mod tests {
             candidate_zoom_steps: candidate::DEFAULT_ZOOM_STEPS,
             candidate_zoom_font: 0,
             modifier_keys_down: [false; 256],
-            shift_taps: hook::ShiftTapTracker::default(),
-            ctrl_space_keys: hook::CtrlSpaceKeyTracker::default(),
+            shift_taps: ShiftTapTracker::default(),
+            ctrl_space_keys: CtrlSpaceKeyTracker::default(),
             mode_switch: ModeSwitchShortcut::default(),
             status: String::new(),
             tray: tray::TrayIcon::new(0),
