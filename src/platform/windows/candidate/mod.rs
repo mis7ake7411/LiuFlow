@@ -324,5 +324,4 @@ pub(super) fn refresh(runtime: &Runtime) {
 }
 
 #[cfg(test)]
-#[path = "candidate/tests.rs"]
 mod tests;

@@ -67,5 +67,4 @@ impl<T> PendingCommitQueue<T> {
 }
 
 #[cfg(test)]
-#[path = "commit_queue/tests.rs"]
 mod tests;

@@ -300,5 +300,4 @@ fn write_tooltip(target: &mut [u16; 128], tooltip: &str) {
 }
 
 #[cfg(test)]
-#[path = "tray/tests.rs"]
 mod tests;

@@ -337,5 +337,4 @@ fn focused_is_descendant_of(
 }
 
 #[cfg(test)]
-#[path = "browser_focus/tests.rs"]
 mod tests;
