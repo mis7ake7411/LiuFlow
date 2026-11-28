@@ -8,6 +8,7 @@ mod hook;
 mod input;
 mod pinyin_files;
 mod runtime;
+mod selection;
 mod send_text;
 mod settings_files;
 mod tray;
