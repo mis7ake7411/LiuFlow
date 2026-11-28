@@ -87,6 +87,40 @@ fn suffix_fallback_requires_a_supported_suffix_and_an_existing_candidate() {
 }
 
 #[test]
+fn shortest_code_prefers_a_shorter_later_code_and_keeps_the_first_tie() {
+    let dictionary =
+        Dictionary::from_json_str(r#"{"chardefs":{"aa":["tie","later"],"b":["later","tie"]}}"#)
+            .expect("valid dictionary should load");
+
+    assert_eq!(dictionary.shortest_code_for("tie"), Some("aa"));
+    assert_eq!(dictionary.shortest_code_for("later"), Some("b"));
+}
+
+#[test]
+fn shortest_code_appends_the_decimal_candidate_index() {
+    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"ab":["first","second","third"]}}"#)
+        .expect("valid dictionary should load");
+
+    assert_eq!(dictionary.shortest_code_for("third"), Some("ab2"));
+}
+
+#[test]
+fn shortest_code_normalizes_the_dictionary_code_to_lowercase() {
+    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"A":["x"]}}"#)
+        .expect("valid dictionary should load");
+
+    assert_eq!(dictionary.shortest_code_for("x"), Some("a"));
+}
+
+#[test]
+fn shortest_code_returns_none_for_unknown_text() {
+    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["known"]}}"#)
+        .expect("valid dictionary should load");
+
+    assert_eq!(dictionary.shortest_code_for("unknown"), None);
+}
+
+#[test]
 fn loads_local_dictionary_and_keeps_real_candidate_order_when_available() {
     let path = Path::new("docs/liu.json");
     if !path.exists() {
@@ -114,4 +148,10 @@ fn loads_local_dictionary_and_keeps_real_candidate_order_when_available() {
     );
     assert!(dictionary.lookup("s.").is_some());
     assert!(dictionary.lookup("v.").is_some());
+
+    let candidate = original_entries["a"][0]
+        .as_str()
+        .expect("code a should have a string candidate");
+    assert_eq!(candidate, "對");
+    assert_eq!(dictionary.shortest_code_for(candidate), Some("a"));
 }

@@ -4,6 +4,7 @@ use std::{collections::HashMap, fmt, fs, io, path::Path};
 #[derive(Debug, Default)]
 pub struct Dictionary {
     entries: HashMap<String, Vec<String>>,
+    reverse_index: HashMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -38,7 +39,9 @@ impl Dictionary {
             .ok_or(DictionaryError::InvalidSchema("缺少 chardefs 物件"))?;
 
         let mut entries = HashMap::with_capacity(definitions.len());
+        let mut reverse_index: HashMap<String, String> = HashMap::with_capacity(definitions.len());
         for (code, raw_candidates) in definitions {
+            let normalized_code = code.to_ascii_lowercase();
             let candidates = raw_candidates
                 .as_array()
                 .ok_or(DictionaryError::InvalidSchema("每個字碼的候選值必須是陣列"))?;
@@ -51,10 +54,29 @@ impl Dictionary {
                         .to_owned(),
                 );
             }
-            entries.insert(code.to_ascii_lowercase(), values);
+
+            for (index, candidate) in values.iter().enumerate() {
+                let representation = if index == 0 {
+                    normalized_code.clone()
+                } else {
+                    format!("{normalized_code}{index}")
+                };
+                if let Some(current) = reverse_index.get_mut(candidate) {
+                    if representation.len() < current.len() {
+                        *current = representation;
+                    }
+                } else {
+                    reverse_index.insert(candidate.clone(), representation);
+                }
+            }
+
+            entries.insert(normalized_code, values);
         }
 
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            reverse_index,
+        })
     }
 
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, DictionaryError> {
@@ -87,6 +109,15 @@ impl Dictionary {
         self.entries
             .get(base)
             .and_then(|candidates| candidates.get(index..=index))
+    }
+
+    /// Returns the shortest code representation for an exact candidate string.
+    ///
+    /// Candidate position zero uses the raw code; later positions append their
+    /// decimal, zero-based index. Equal-length representations keep the first
+    /// form encountered while loading the JSON.
+    pub fn shortest_code_for(&self, candidate: &str) -> Option<&str> {
+        self.reverse_index.get(candidate).map(String::as_str)
     }
 
     pub fn len(&self) -> usize {
