@@ -36,6 +36,7 @@ fn test_runtime() -> Runtime {
         candidate_default_font: 0,
         candidate_zoom_steps: candidate::DEFAULT_ZOOM_STEPS,
         candidate_zoom_font: 0,
+        focus_event_hook: 0,
         modifier_keys_down: [false; 256],
         shift_taps: ShiftTapTracker::default(),
         ctrl_space_keys: CtrlSpaceKeyTracker::default(),
@@ -253,6 +254,7 @@ fn changing_output_script_clears_stale_input_state_and_preserves_queued_text() {
     runtime.target = Some(focus);
     runtime.focus_passthrough.block_after_passthrough(
         super::super::input::focus::FocusObservation::Editable(focus),
+        0,
     );
     assert!(runtime.game_mode_commands.begin_lock_suffix(
         1,
@@ -300,6 +302,7 @@ fn selecting_the_current_output_script_preserves_composition_and_target() {
     runtime.target = Some(focus);
     runtime.focus_passthrough.block_after_passthrough(
         super::super::input::focus::FocusObservation::Editable(focus),
+        0,
     );
     assert!(runtime.game_mode_commands.begin_lock_suffix(
         1,
@@ -328,6 +331,7 @@ fn game_mode_transition_clears_input_state_and_unlocks_in_english() {
     runtime.target = Some(focus);
     runtime.focus_passthrough.block_after_passthrough(
         super::super::input::focus::FocusObservation::Editable(focus),
+        0,
     );
     runtime
         .pending_commits
@@ -506,4 +510,48 @@ fn tray_failure_is_first_and_status_stays_within_three_lines() {
     assert_eq!(lines[1], "模式：中文；混合輸入：關閉");
     assert_eq!(lines[2], "已啟用。");
     assert!(!status.contains("空白提交首候選"));
+}
+
+#[test]
+fn focus_event_recovery_checks_current_foreground_and_preserves_input_state() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    let target = FocusTarget::win32(1, 2, 3);
+    let queued = PendingCommit {
+        target,
+        text: "already queued".to_owned(),
+    };
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target: queued.target,
+                text: queued.text.clone(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+    runtime.status = "焦點探測逾時或不可用；字元已交由前景程式。".to_owned();
+    runtime.focus_passthrough.block_after_passthrough(
+        super::super::input::focus::FocusObservation::Timeout { foreground: 1 },
+        100,
+    );
+
+    assert!(!recover_focus_after_event(&mut runtime, 1, 2, 101));
+    assert_eq!(runtime.status, "焦點探測逾時或不可用；字元已交由前景程式。");
+    assert!(runtime.focus_passthrough.must_pass_through(
+        super::super::input::focus::FocusObservation::Editable(target)
+    ));
+
+    assert!(recover_focus_after_event(&mut runtime, 1, 1, 101));
+    assert_eq!(
+        runtime.status,
+        "焦點探測已恢復；下一個字元會重新檢查目前欄位。"
+    );
+    assert_eq!(runtime.engine.code(), Some("a"));
+    assert_eq!(runtime.pending_commits.pop_front(), Some(queued));
+    assert!(!runtime.focus_passthrough.must_pass_through(
+        super::super::input::focus::FocusObservation::Editable(target)
+    ));
 }

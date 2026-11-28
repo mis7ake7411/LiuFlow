@@ -271,7 +271,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     runtime.status = "組字已取消：前景視窗或焦點已變更。".to_owned();
                     runtime.game_mode_commands.reset();
                     if matches!(key, Key::Character(_)) && !was_swallowed {
-                        remember_focus_passthrough(runtime, observation);
+                        remember_focus_passthrough(runtime, observation, event.time);
                     }
                     unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
                     result = if was_swallowed { 1 } else { 0 };
@@ -281,7 +281,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         } else if matches!(key, Key::Character(_)) {
             let observation = focus_observation.expect("character needs focus state");
             let Some(target) = observation.editable_target() else {
-                remember_focus_passthrough(runtime, observation);
+                remember_focus_passthrough(runtime, observation, event.time);
                 runtime.game_mode_commands.reset();
                 return;
             };
@@ -413,10 +413,11 @@ fn post_game_mode_change(runtime: &mut super::runtime::Runtime, locked: bool) {
 fn remember_focus_passthrough(
     runtime: &mut super::runtime::Runtime,
     observation: FocusObservation,
+    event_time: u32,
 ) {
     let changed = runtime
         .focus_passthrough
-        .block_after_passthrough(observation);
+        .block_after_passthrough(observation, event_time);
     if changed
         && matches!(
             observation,

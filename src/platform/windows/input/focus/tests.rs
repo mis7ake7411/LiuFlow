@@ -112,7 +112,7 @@ fn ineligible_first_key_blocks_following_key_in_same_uia_element() {
     };
     let mut guard = FocusPassThroughGuard::default();
 
-    guard.block_after_passthrough(FocusObservation::Ineligible(target));
+    guard.block_after_passthrough(FocusObservation::Ineligible(target), 0);
 
     assert!(guard.must_pass_through(FocusObservation::Editable(target)));
 }
@@ -130,7 +130,7 @@ fn a_different_uia_token_can_retry_with_the_current_first_key() {
         ..old
     };
     let mut guard = FocusPassThroughGuard::default();
-    guard.block_after_passthrough(FocusObservation::Ineligible(old));
+    guard.block_after_passthrough(FocusObservation::Ineligible(old), 0);
 
     assert!(!guard.must_pass_through(FocusObservation::Editable(new)));
 }
@@ -144,7 +144,7 @@ fn unknown_uia_focus_stays_blocked_for_the_same_foreground_window() {
         uia_token: Some(super::super::super::browser_focus::test_element_token(10)),
     };
     let mut guard = FocusPassThroughGuard::default();
-    guard.block_after_passthrough(FocusObservation::Timeout { foreground: 1 });
+    guard.block_after_passthrough(FocusObservation::Timeout { foreground: 1 }, 0);
 
     assert!(guard.must_pass_through(FocusObservation::Editable(target)));
     assert!(
@@ -156,13 +156,60 @@ fn unknown_uia_focus_stays_blocked_for_the_same_foreground_window() {
 }
 
 #[test]
+fn unknown_focus_timeout_recovers_only_after_a_newer_event_for_same_foreground() {
+    let target = FocusTarget::win32(1, 2, 3);
+    let mut guard = FocusPassThroughGuard::default();
+    guard.block_after_passthrough(FocusObservation::Timeout { foreground: 1 }, 100);
+
+    assert!(guard.must_pass_through(FocusObservation::Editable(target)));
+    assert!(!guard.recover_after_focus_event(4, 101));
+    assert!(guard.must_pass_through(FocusObservation::Editable(target)));
+    assert!(guard.recover_after_focus_event(1, 101));
+    assert!(!guard.must_pass_through(FocusObservation::Editable(target)));
+}
+
+#[test]
+fn older_equal_and_ambiguous_focus_events_do_not_recover_unknown_focus() {
+    let target = FocusTarget::win32(1, 2, 3);
+    let mut guard = FocusPassThroughGuard::default();
+    guard.block_after_passthrough(FocusObservation::Unavailable { foreground: 1 }, 100);
+
+    for event_time in [99, 100, 100u32.wrapping_add(1 << 31)] {
+        assert!(!guard.recover_after_focus_event(1, event_time));
+        assert!(guard.must_pass_through(FocusObservation::Editable(target)));
+    }
+}
+
+#[test]
+fn focus_event_after_keyboard_timeout_is_ordered_across_u32_wrap() {
+    let target = FocusTarget::win32(1, 2, 3);
+    let mut guard = FocusPassThroughGuard::default();
+    guard.block_after_passthrough(FocusObservation::Timeout { foreground: 1 }, u32::MAX - 5);
+
+    assert!(guard.recover_after_focus_event(1, 2));
+    assert!(!guard.must_pass_through(FocusObservation::Editable(target)));
+}
+
+#[test]
+fn repeated_unknown_focus_timeout_updates_boundary_without_repeating_warning() {
+    let target = FocusTarget::win32(1, 2, 3);
+    let mut guard = FocusPassThroughGuard::default();
+
+    assert!(guard.block_after_passthrough(FocusObservation::Timeout { foreground: 1 }, 100,));
+    assert!(!guard.block_after_passthrough(FocusObservation::Timeout { foreground: 1 }, 110,));
+    assert!(!guard.recover_after_focus_event(1, 105));
+    assert!(guard.must_pass_through(FocusObservation::Editable(target)));
+    assert!(guard.recover_after_focus_event(1, 111));
+}
+
+#[test]
 fn focus_switch_without_an_editable_target_blocks_until_foreground_changes() {
     let same_foreground = FocusObservation::NoTarget {
         foreground: Some(4),
     };
     let mut guard = FocusPassThroughGuard::default();
 
-    guard.block_after_passthrough(same_foreground);
+    guard.block_after_passthrough(same_foreground, 0);
 
     assert!(guard.must_pass_through(same_foreground));
     assert!(guard.must_pass_through(FocusObservation::Timeout { foreground: 4 }));

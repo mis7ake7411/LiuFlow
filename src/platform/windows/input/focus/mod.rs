@@ -99,7 +99,7 @@ impl FocusObservation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BlockedFocus {
     Target(FocusTarget),
-    Foreground(HWND),
+    Foreground { hwnd: HWND, event_time: u32 },
 }
 
 #[derive(Default)]
@@ -126,28 +126,63 @@ impl FocusPassThroughGuard {
     pub(in crate::platform::windows) fn block_after_passthrough(
         &mut self,
         observation: FocusObservation,
+        event_time: u32,
     ) -> bool {
         let blocked = match observation {
             FocusObservation::Editable(target) | FocusObservation::Ineligible(target) => {
                 Some(BlockedFocus::Target(target))
             }
             FocusObservation::Unavailable { foreground }
-            | FocusObservation::Timeout { foreground } => {
-                Some(BlockedFocus::Foreground(foreground))
-            }
+            | FocusObservation::Timeout { foreground } => Some(BlockedFocus::Foreground {
+                hwnd: foreground,
+                event_time,
+            }),
             FocusObservation::NoTarget {
                 foreground: Some(foreground),
-            } => Some(BlockedFocus::Foreground(foreground)),
+            } => Some(BlockedFocus::Foreground {
+                hwnd: foreground,
+                event_time,
+            }),
             FocusObservation::NoTarget { foreground: None } => None,
         };
-        let changed = self.blocked != blocked;
+        let changed = match (self.blocked, blocked) {
+            (
+                Some(BlockedFocus::Foreground { hwnd: previous, .. }),
+                Some(BlockedFocus::Foreground { hwnd: next, .. }),
+            ) => previous != next,
+            (previous, next) => previous != next,
+        };
         self.blocked = blocked;
         changed
+    }
+
+    pub(in crate::platform::windows) fn recover_after_focus_event(
+        &mut self,
+        source_foreground: HWND,
+        event_time: u32,
+    ) -> bool {
+        let Some(BlockedFocus::Foreground {
+            hwnd,
+            event_time: blocked_event_time,
+        }) = self.blocked
+        else {
+            return false;
+        };
+        if hwnd != source_foreground || !event_time_is_after(event_time, blocked_event_time) {
+            return false;
+        }
+        self.blocked = None;
+        true
     }
 
     pub(in crate::platform::windows) fn reset(&mut self) {
         self.blocked = None;
     }
+}
+
+fn event_time_is_after(candidate: u32, previous: u32) -> bool {
+    let elapsed = candidate.wrapping_sub(previous);
+    elapsed != 0 && elapsed < (1 << 31)
 }
 
 fn blocked_focus_matches(blocked: BlockedFocus, current: FocusObservation) -> bool {
@@ -162,7 +197,7 @@ fn blocked_focus_matches(blocked: BlockedFocus, current: FocusObservation) -> bo
                 .foreground()
                 .map_or(true, |foreground| foreground == previous.foreground),
         },
-        BlockedFocus::Foreground(previous) => current
+        BlockedFocus::Foreground { hwnd: previous, .. } => current
             .foreground()
             .map_or(true, |foreground| foreground == previous),
     }

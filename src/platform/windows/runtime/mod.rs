@@ -10,10 +10,10 @@ use windows_sys::Win32::{
     Graphics::Gdi::{COLOR_WINDOW, HFONT, UpdateWindow},
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem, GetMessageW,
-        HHOOK, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL,
-        SetForegroundWindow, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-        WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem,
+        GetForegroundWindow, GetMessageW, HHOOK, LoadCursorW, PostMessageW, PostQuitMessage,
+        RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow, SetWindowTextW, ShowWindow, WM_APP,
+        WM_CLOSE, WM_COMMAND, WM_DESTROY, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     },
 };
 
@@ -27,6 +27,7 @@ use super::{
     hook,
     input::{
         focus::{FocusPassThroughGuard, FocusTarget, set_uia_ready},
+        focus_events::{self, FocusEventHook},
         game_mode::GameModeCommandRecognizer,
         keyboard::{CtrlSpaceKeyTracker, ShiftTapTracker, current_modifier_keys},
     },
@@ -44,6 +45,7 @@ pub(super) const WM_SUBMIT: u32 = WM_APP + 2;
 pub(super) const WM_TRAY_CALLBACK: u32 = WM_APP + 3;
 pub(super) const WM_RUN_COMMAND: u32 = WM_APP + 4;
 pub(super) const WM_SET_GAME_MODE: u32 = WM_APP + 5;
+pub(super) const WM_FOCUS_CHANGED: u32 = WM_APP + 6;
 
 const COMMAND_ID_ABOUT: usize = 1;
 const COMMAND_ID_SHORT_WINDOW: usize = 2;
@@ -174,6 +176,7 @@ pub(super) struct Runtime {
     pub(super) candidate_default_font: HFONT,
     pub(super) candidate_zoom_steps: i32,
     pub(super) candidate_zoom_font: HFONT,
+    pub(super) focus_event_hook: FocusEventHook,
     pub(super) modifier_keys_down: [bool; 256],
     pub(super) shift_taps: ShiftTapTracker,
     pub(super) ctrl_space_keys: CtrlSpaceKeyTracker,
@@ -391,6 +394,7 @@ pub fn run() {
             candidate_default_font: candidate::initial_font(candidate_label),
             candidate_zoom_steps: candidate::DEFAULT_ZOOM_STEPS,
             candidate_zoom_font: 0,
+            focus_event_hook: 0,
             modifier_keys_down: [false; 256],
             shift_taps: ShiftTapTracker::default(),
             ctrl_space_keys: CtrlSpaceKeyTracker::default(),
@@ -403,6 +407,24 @@ pub fn run() {
             tray_status: None,
         };
         RUNTIME.with(|state| *state.borrow_mut() = Some(runtime));
+        match focus_events::install(main_window) {
+            Ok(focus_event_hook) => {
+                RUNTIME.with(|state| {
+                    if let Some(runtime) = state.borrow_mut().as_mut() {
+                        runtime.focus_event_hook = focus_event_hook;
+                    }
+                });
+            }
+            Err(error) => {
+                RUNTIME.with(|state| {
+                    if let Some(runtime) = state.borrow_mut().as_mut() {
+                        runtime.status = format!(
+                            "焦點變更通知無法安裝（Windows 錯誤碼 {error}）；焦點探測逾時後需切換視窗才能恢復。"
+                        );
+                    }
+                });
+            }
+        }
         add_tray_icon();
         refresh_window();
         ShowWindow(main_window, SW_SHOWNORMAL);
@@ -668,6 +690,26 @@ unsafe extern "system" fn window_proc(
             refresh_window();
             0
         }
+        WM_FOCUS_CHANGED => {
+            let source_foreground = lparam as HWND;
+            let current_foreground = unsafe { GetForegroundWindow() };
+            let recovered = RUNTIME.with(|state| {
+                let mut state = state.borrow_mut();
+                let Some(runtime) = state.as_mut() else {
+                    return false;
+                };
+                recover_focus_after_event(
+                    runtime,
+                    source_foreground,
+                    current_foreground,
+                    wparam as u32,
+                )
+            });
+            if recovered {
+                refresh_window();
+            }
+            0
+        }
         WM_CLOSE => {
             if custom_dictionary_editor::close() {
                 unsafe { DestroyWindow(window) };
@@ -680,6 +722,7 @@ unsafe extern "system" fn window_proc(
                     clear_pending_commits(&mut runtime);
                     runtime.tray.remove();
                     hook::uninstall(runtime.hook);
+                    focus_events::uninstall(runtime.focus_event_hook);
                     candidate::destroy_zoom_font(
                         runtime.candidate_label,
                         runtime.candidate_default_font,
@@ -692,6 +735,24 @@ unsafe extern "system" fn window_proc(
         }
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
+}
+
+fn recover_focus_after_event(
+    runtime: &mut Runtime,
+    source_foreground: HWND,
+    current_foreground: HWND,
+    event_time: u32,
+) -> bool {
+    if source_foreground != current_foreground
+        || !runtime
+            .focus_passthrough
+            .recover_after_focus_event(source_foreground, event_time)
+    {
+        return false;
+    }
+
+    runtime.status = "焦點探測已恢復；下一個字元會重新檢查目前欄位。".to_owned();
+    true
 }
 
 fn execute_command(command: Command) {
