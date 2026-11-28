@@ -6,6 +6,7 @@ mod custom_dictionary_storage;
 mod dictionary_files;
 mod hook;
 mod input;
+mod pinyin_files;
 mod runtime;
 mod send_text;
 mod tray;
