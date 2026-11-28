@@ -364,6 +364,30 @@ fn mixed_input_keeps_long_raw_code_and_original_case() {
 }
 
 #[test]
+fn shortest_code_lookup_uses_dictionary_and_does_not_mutate_composition() {
+    let mut candidates = vec!["詞".to_owned()];
+    candidates.extend((1..13).map(|index| format!("candidate-{index}")));
+    let dictionary = Dictionary::from_json_str(
+        &serde_json::json!({ "chardefs": { "a": candidates, "aa": ["詞"] } }).to_string(),
+    )
+    .expect("test dictionary should load");
+    let mut engine = Engine::new(dictionary);
+    engine.set_enabled(true);
+    engine.process(Key::Character('a'));
+    assert_eq!(engine.process(Key::NextPage), Action::Updated);
+    let visible_before = engine.visible_candidates().unwrap().to_vec();
+    let page_before = engine.candidate_page_info();
+    assert_eq!(page_before, (1, 3));
+    assert_eq!(visible_before[0], "candidate-6");
+
+    assert_eq!(engine.shortest_code_for("詞"), Some("a"));
+    assert_eq!(engine.shortest_code_for("未知"), None);
+    assert_eq!(engine.code(), Some("a"));
+    assert_eq!(engine.visible_candidates().unwrap(), visible_before);
+    assert_eq!(engine.candidate_page_info(), page_before);
+}
+
+#[test]
 fn toggling_from_chinese_returns_raw_code_once_and_clears_it() {
     let mut engine = engine();
     engine.set_mixed_input(true);

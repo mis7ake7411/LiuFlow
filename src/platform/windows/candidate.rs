@@ -14,6 +14,13 @@ use super::runtime::{Runtime, wide};
 const POPUP_WIDTH: i32 = 380;
 const POPUP_HEIGHT: i32 = 250;
 
+fn format_candidate_row(index: usize, candidate: &str, short_code: Option<&str>) -> String {
+    match short_code {
+        Some(short_code) => format!("{index}. {candidate}  簡:{short_code}"),
+        None => format!("{index}. {candidate}"),
+    }
+}
+
 pub(super) unsafe fn create(instance: HINSTANCE, owner: HWND) -> (HWND, HWND) {
     let class = wide("STATIC");
     let title = wide("");
@@ -78,7 +85,11 @@ pub(super) fn refresh(runtime: &Runtime) {
     }
     if let Some(candidates) = runtime.engine.visible_candidates() {
         for (index, candidate) in candidates.iter().take(6).enumerate() {
-            lines.push(format!("{index}. {candidate}"));
+            lines.push(format_candidate_row(
+                index,
+                candidate,
+                runtime.engine.shortest_code_for(candidate),
+            ));
         }
         if candidates.is_empty() {
             lines.push("無候選；Enter 提交原碼，Esc 取消。".to_owned());
@@ -104,5 +115,23 @@ pub(super) fn refresh(runtime: &Runtime) {
         } else {
             ShowWindow(runtime.candidate_window, SW_SHOWNOACTIVATE);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_candidate_row;
+
+    #[test]
+    fn candidate_row_keeps_index_and_unicode_text_with_short_code() {
+        assert_eq!(
+            format_candidate_row(5, "女", Some("abcd")),
+            "5. 女  簡:abcd"
+        );
+    }
+
+    #[test]
+    fn candidate_row_keeps_index_and_unicode_text_without_short_code() {
+        assert_eq!(format_candidate_row(2, "中文候選", None), "2. 中文候選");
     }
 }

@@ -117,6 +117,10 @@ impl Engine {
         Some(&candidates[start..end])
     }
 
+    pub fn shortest_code_for(&self, text: &str) -> Option<&str> {
+        self.dictionary.shortest_code_for(text)
+    }
+
     /// Returns the zero-based current page and total page count.
     pub fn candidate_page_info(&self) -> (usize, usize) {
         let page_count = self
