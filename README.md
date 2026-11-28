@@ -2,6 +2,12 @@
 
 LiuFlow 目前是以 Rust 撰寫的可攜式輸入原型。第一階段先驗證本機字庫查詢、基本組字狀態與 Windows 宿主送字流程；它不是已完成的 Windows 輸入法，也沒有 COM／TSF 註冊或行內組字功能。
 
+## 程式分層
+
+- `src/core/` 處理字庫、組字狀態、注音資料解析及繁簡轉換，不依賴 Windows API；對應測試放在 `tests/core/`。
+- `src/platform/windows/input/` 處理鍵盤按鍵與快捷鍵、焦點判定及遊戲模式辨識。這些模組只向 Windows 接合層提供判定結果。
+- `src/platform/windows/` 的 `hook.rs` 與 `runtime.rs` 協調鍵盤事件、控制視窗及輸入狀態；`browser_focus.rs`、`send_text.rs`、`commit_queue.rs`、`candidate.rs`、`tray.rs` 分別處理瀏覽器焦點探測、送字、待送文字、候選視窗及系統匣。Windows 私有單元測試放在各模組旁的 `tests.rs` 子檔。
+
 ## Windows 原型
 
 程式不內含字庫。打包時須明確提供你有權使用的 `liu.json`；程式啟動時預設讀取 `liuflow.exe` 旁的 `liu.json`，也可用第一個命令列參數指定其他字庫路徑。
