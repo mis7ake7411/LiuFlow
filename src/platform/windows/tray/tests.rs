@@ -1,7 +1,7 @@
 use super::*;
 use liuflow::core::width::CharacterWidth;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetMenuItemCount, GetMenuState, GetSubMenu, IsMenu, MF_BYCOMMAND,
+    GetMenuItemCount, GetMenuState, GetMenuStringW, GetSubMenu, IsMenu, MF_BYCOMMAND, MF_CHECKED,
 };
 
 fn menu_state() -> MenuState {
@@ -116,6 +116,48 @@ fn tray_menu_ids_map_to_distinct_tray_actions() {
     );
     for button_id in 1001..=1005 {
         assert_eq!(command_from_menu_id(button_id), None);
+    }
+}
+
+#[test]
+fn mixed_input_menu_item_shows_current_state_and_routes_to_toggle() {
+    for (mixed_input, expected_label) in [(false, "混合輸入：關閉"), (true, "混合輸入：開啟")]
+    {
+        let state = MenuState {
+            mixed_input,
+            ..menu_state()
+        };
+        let entry = menu_entries(state)
+            .into_iter()
+            .find(|entry| entry.id == ID_TOGGLE_MIXED_INPUT)
+            .expect("mixed input item should be present");
+        assert_eq!(entry.label, expected_label);
+        assert_eq!(entry.checked, mixed_input);
+        assert_eq!(
+            command_from_menu_id(entry.id),
+            Some(TrayCommand::ToggleMixedInput)
+        );
+
+        let menu = build_context_menu(state).expect("native menu should be created");
+        let native_state =
+            unsafe { GetMenuState(menu.handle(), ID_TOGGLE_MIXED_INPUT, MF_BYCOMMAND) };
+        assert_eq!(native_state & MF_CHECKED != 0, mixed_input);
+
+        let mut native_label = [0u16; 64];
+        let label_length = unsafe {
+            GetMenuStringW(
+                menu.handle(),
+                ID_TOGGLE_MIXED_INPUT,
+                native_label.as_mut_ptr(),
+                native_label.len() as i32,
+                MF_BYCOMMAND,
+            )
+        };
+        assert_eq!(
+            String::from_utf16(&native_label[..label_length as usize])
+                .expect("native menu label should be valid UTF-16"),
+            expected_label
+        );
     }
 }
 

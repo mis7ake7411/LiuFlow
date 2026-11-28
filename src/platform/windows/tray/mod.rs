@@ -412,9 +412,9 @@ fn menu_entries(state: MenuState) -> [MenuEntry; 20] {
         "啟用 LiuFlow"
     };
     let mixed_input_label = if state.mixed_input {
-        "混合輸入：關閉"
-    } else {
         "混合輸入：開啟"
+    } else {
+        "混合輸入：關閉"
     };
     let [chinese_mode, english_mode] = mode_menu_entries(state.mode);
     let [traditional_output, simplified_output] = output_script_menu_entries(state.output_script);
@@ -430,7 +430,7 @@ fn menu_entries(state: MenuState) -> [MenuEntry; 20] {
         game_mode_item,
         chinese_mode,
         english_mode,
-        MenuEntry::item(mixed_input_label, ID_TOGGLE_MIXED_INPUT, false),
+        MenuEntry::item(mixed_input_label, ID_TOGGLE_MIXED_INPUT, state.mixed_input),
         MenuEntry::item(
             "相容輸入",
             ID_TOGGLE_COMPATIBILITY_INPUT,
