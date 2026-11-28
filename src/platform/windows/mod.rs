@@ -5,6 +5,7 @@ mod custom_dictionary_editor;
 mod dictionary_files;
 mod file_storage;
 mod hook;
+mod icon;
 mod input;
 mod pinyin_files;
 mod runtime;

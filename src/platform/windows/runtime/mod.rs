@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    mem::zeroed,
+    mem::{size_of, zeroed},
     path::{Path, PathBuf},
     ptr::null,
 };
@@ -12,9 +12,9 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem,
         GetForegroundWindow, GetMessageW, HHOOK, IsWindowVisible, KillTimer, LoadCursorW,
-        PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow,
+        PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNORMAL, SetForegroundWindow,
         SetTimer, SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
-        WM_DESTROY, WM_TIMER, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        WM_DESTROY, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     },
 };
 
@@ -31,7 +31,7 @@ use super::{
     commit_queue::{EnqueueError, MAX_PENDING_COMMITS, PendingCommit, PendingCommitQueue},
     custom_dictionary_editor,
     dictionary_files::{self, CustomJsonLoad},
-    hook,
+    hook, icon,
     input::{
         exclusions::{ExclusionDecision, current_exclusion_decision},
         focus::{FocusPassThroughGuard, FocusTarget, current_focus_target, set_uia_ready},
@@ -334,19 +334,24 @@ pub fn run() {
         }
         let _ = tray::taskbar_created_message();
 
-        let window_class = WNDCLASSW {
+        let class_big_icon = icon::load(instance, icon::IconSize::Big).ok();
+        let class_small_icon = icon::load(instance, icon::IconSize::Small).ok();
+
+        let window_class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: 0,
             lpfnWndProc: Some(window_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: instance,
-            hIcon: 0,
+            hIcon: class_big_icon.as_ref().map_or(0, icon::OwnedIcon::handle),
             hCursor: LoadCursorW(0, windows_sys::Win32::UI::WindowsAndMessaging::IDC_ARROW),
             hbrBackground: (COLOR_WINDOW + 1) as _,
             lpszMenuName: null(),
             lpszClassName: MAIN_CLASS.as_ptr(),
+            hIconSm: class_small_icon.as_ref().map_or(0, icon::OwnedIcon::handle),
         };
-        if RegisterClassW(&window_class) == 0 {
+        if RegisterClassExW(&window_class) == 0 {
             show_message("無法建立 LiuFlow 主視窗。", "LiuFlow：啟動失敗");
             return;
         }
@@ -525,7 +530,7 @@ pub fn run() {
                 "已載入字庫：{}。按「啟用」開始。",
                 dictionary_path.display()
             ),
-            tray: tray::TrayIcon::new(main_window),
+            tray: tray::TrayIcon::new(main_window, instance),
             tray_status: None,
             initialization_warning: None,
             settings_file: loaded_settings.file,

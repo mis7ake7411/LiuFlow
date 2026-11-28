@@ -1,17 +1,16 @@
 use std::{mem::zeroed, ptr::null, sync::OnceLock};
 
 use windows_sys::Win32::{
-    Foundation::{GetLastError, HWND, POINT},
+    Foundation::{GetLastError, HINSTANCE, HWND, POINT},
     UI::{
         Shell::{
             NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
             NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
-            AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, IDI_APPLICATION,
-            LoadIconW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW,
-            SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_CONTEXTMENU,
-            WM_NULL, WM_RBUTTONUP,
+            AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, MF_CHECKED, MF_GRAYED,
+            MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, SetForegroundWindow, TPM_RETURNCMD,
+            TPM_RIGHTBUTTON, TrackPopupMenu, WM_CONTEXTMENU, WM_NULL, WM_RBUTTONUP,
         },
     },
 };
@@ -19,6 +18,7 @@ use windows_sys::Win32::{
 use liuflow::core::engine::{Mode, OutputScript};
 use liuflow::core::width::CharacterWidth;
 
+use super::icon;
 use super::runtime::WM_TRAY_CALLBACK;
 
 const ICON_ID: u32 = 1;
@@ -89,6 +89,7 @@ pub(super) struct MenuState {
 
 pub(super) struct TrayIcon {
     window: HWND,
+    instance: HINSTANCE,
     added: bool,
 }
 
@@ -180,24 +181,23 @@ impl Drop for OwnedMenu {
 }
 
 impl TrayIcon {
-    pub(super) fn new(window: HWND) -> Self {
+    pub(super) fn new(window: HWND, instance: HINSTANCE) -> Self {
         Self {
             window,
+            instance,
             added: false,
         }
     }
 
     pub(super) fn add(&mut self, tooltip: &str) -> Result<(), u32> {
+        let icon = icon::load(self.instance, icon::IconSize::Small)?;
         let mut data = unsafe { zeroed::<NOTIFYICONDATAW>() };
         data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         data.hWnd = self.window;
         data.uID = ICON_ID;
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_SHOWTIP | NIF_TIP;
         data.uCallbackMessage = WM_TRAY_CALLBACK;
-        data.hIcon = unsafe { LoadIconW(0, IDI_APPLICATION) };
-        if data.hIcon == 0 {
-            return Err(unsafe { GetLastError() });
-        }
+        data.hIcon = icon.handle();
         write_tooltip(&mut data.szTip, tooltip);
 
         if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {

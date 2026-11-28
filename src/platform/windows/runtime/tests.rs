@@ -70,7 +70,7 @@ fn test_runtime() -> Runtime {
         ctrl_space_keys: CtrlSpaceKeyTracker::default(),
         mode_switch: ModeSwitchShortcut::default(),
         status: String::new(),
-        tray: tray::TrayIcon::new(0),
+        tray: tray::TrayIcon::new(0, 0),
         tray_status: None,
         initialization_warning: None,
         settings_file: super::super::settings_files::SettingsFile::blocked(
