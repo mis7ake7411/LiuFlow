@@ -294,5 +294,4 @@ fn is_supported_edit_style(style: u32) -> bool {
 }
 
 #[cfg(test)]
-#[path = "focus/tests.rs"]
 mod tests;

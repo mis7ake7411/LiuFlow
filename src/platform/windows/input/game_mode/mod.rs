@@ -191,5 +191,4 @@ pub(in crate::platform::windows) fn mode_switch_allowed(
 }
 
 #[cfg(test)]
-#[path = "game_mode/tests.rs"]
 mod tests;

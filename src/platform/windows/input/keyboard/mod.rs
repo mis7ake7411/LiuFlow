@@ -474,5 +474,4 @@ fn is_alt_key(key: u16) -> bool {
 }
 
 #[cfg(test)]
-#[path = "keyboard/tests.rs"]
 mod tests;
