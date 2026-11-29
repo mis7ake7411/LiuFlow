@@ -728,6 +728,29 @@ fn hidden_popup_uses_the_monitor_work_area_without_becoming_visible() {
 }
 
 #[test]
+fn default_candidate_font_changes_measured_height_with_zoom() {
+    let hidden = HiddenCandidateLabel::new();
+    let system_font = unsafe { GetStockObject(SYSTEM_FONT) as HFONT };
+    hidden.set_font(system_font);
+    let normal = selected_font_height(hidden.label);
+
+    let measured_zoom_height = |steps| {
+        let font = create_zoom_font(0, steps).expect("zoom font should be created");
+        hidden.set_font(font);
+        let height = selected_font_height(hidden.label);
+        hidden.set_font(system_font);
+        assert_ne!(unsafe { DeleteObject(font as HGDIOBJ) }, 0);
+        height
+    };
+    let small = measured_zoom_height(MIN_ZOOM_STEPS);
+    let large = measured_zoom_height(MAX_ZOOM_STEPS);
+    assert!(
+        small < normal && normal < large,
+        "expected increasing line heights, got {small}, {normal}, {large}"
+    );
+}
+
+#[test]
 fn hidden_static_measurement_fits_rows_wraps_at_width_cap_and_uses_label_font() {
     let hidden = HiddenCandidateLabel::new();
     let maximum = popup_geometry(SHORT_POPUP_WIDTH, 15);

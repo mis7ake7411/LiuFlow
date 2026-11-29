@@ -276,6 +276,8 @@ fn create_zoom_font(default_font: HFONT, zoom_steps: i32) -> Result<HFONT, ()> {
     (log_font.lfHeight, log_font.lfWidth) =
         scaled_font_dimensions(log_font.lfHeight, log_font.lfWidth, zoom_steps);
 
+    // A raster system font can keep its original height even when lfHeight changes.
+    log_font.lfOutPrecision = windows_sys::Win32::Graphics::Gdi::OUT_TT_ONLY_PRECIS;
     let font = unsafe { CreateFontIndirectW(&log_font) };
     if font == 0 { Err(()) } else { Ok(font) }
 }
