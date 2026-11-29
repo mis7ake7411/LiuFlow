@@ -122,6 +122,8 @@ LiuFlow 目前是以 Rust 撰寫的可攜式輸入原型。第一階段先驗證
 
 封裝腳本會使用專案本機工具鏈，以 `--locked --release` 建置，並將執行檔、你明確指定的字庫，以及 `licenses/` 下的第三方聲明與 Apache 2.0 授權全文複製到 `target\release\portable\`。`docs\liu.json` 只是命令範例中的本機路徑；腳本不會自動讀取或封裝它。請將該參數換成你有權使用的字庫路徑。來源授權檔缺失時會停止封裝；舊封裝若含未知檔案或不完整的 `licenses/` 內容，也會保留原資料夾並停止覆蓋。
 
+重新打包時，請先退出正從 `target\release\portable\` 執行的 LiuFlow。若舊包仍在使用中，腳本會中止更新並保留舊字庫與授權檔。
+
 要提供同音／注音查詢，可明確加上 `-PinyinPath`，例如 `.\scripts\package-windows.ps1 -DictionaryPath .\docs\liu.json -PinyinPath .\docs\pinyi.txt`。這會多附一份 `pinyi.txt`，不會將字庫內嵌進執行檔。已有 `pinyi.txt` 的封裝需再次明確指定來源；資料夾若含 `custom.json` 等使用者檔案，腳本會保留資料夾並停止覆蓋，請將新版本放入另一個資料夾。
 
 Windows 建置與測試使用專案本機 `.tools` 工具鏈。在專案根目錄 PowerShell 中，可執行：

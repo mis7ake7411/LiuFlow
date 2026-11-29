@@ -163,7 +163,12 @@ $targetDirectory = Join-Path $projectRoot 'target'
 $releaseDirectory = Join-Path $targetDirectory 'release'
 $portableDirectory = Join-Path $releaseDirectory 'portable'
 $stagingDirectory = $null
-$replacementStarted = $false
+$backupDirectory = $null
+$oldPackageParked = $false
+$packagePublished = $false
+$packageMutex = $null
+$packageMutexAcquired = $false
+$packageExecutableGate = $null
 $locationPushed = $false
 $pinyinFullPath = $null
 
@@ -246,33 +251,123 @@ try {
     }
     Assert-PortableContents -Path $stagingDirectory -RequireComplete $true -IncludePinyin ([bool]$pinyinFullPath)
 
+    $mutexHashProvider = [Security.Cryptography.SHA256]::Create()
+    try {
+        $mutexPath = (Get-NormalizedFullPath $releaseDirectory).ToUpperInvariant()
+        $mutexHash = [BitConverter]::ToString($mutexHashProvider.ComputeHash([Text.Encoding]::UTF8.GetBytes($mutexPath))).Replace('-', '')
+    }
+    finally {
+        $mutexHashProvider.Dispose()
+    }
+    $packageMutex = [Threading.Mutex]::new($false, "Local\LiuFlowPackage-$mutexHash")
+    try {
+        $packageMutexAcquired = $packageMutex.WaitOne(0)
+    }
+    catch [Threading.AbandonedMutexException] {
+        $packageMutexAcquired = $true
+    }
+    if (-not $packageMutexAcquired) {
+        throw 'Another Windows package operation is already in progress for this release directory.'
+    }
+
     Assert-SafeDirectChildPath -Path $portableDirectory -Parent $releaseDirectory -Description 'Portable package directory' -ExpectedKind Directory
     if (Test-Path -LiteralPath $portableDirectory) {
         Assert-PortableContents -Path $portableDirectory -RequireComplete $true -IncludePinyin ([bool]$pinyinFullPath)
+
+        $backupDirectory = Join-Path $releaseDirectory ('portable.backup-' + [guid]::NewGuid().ToString('N'))
+        Assert-SafeDirectChildPath -Path $backupDirectory -Parent $releaseDirectory -Description 'Portable backup directory' -ExpectedKind Directory
+        if (Test-Path -LiteralPath $backupDirectory) {
+            throw "The unique portable backup path already exists: $backupDirectory"
+        }
+
+        [IO.Directory]::Move($portableDirectory, $backupDirectory)
+        $oldPackageParked = $true
+        Assert-PortableContents -Path $backupDirectory -RequireComplete $true -IncludePinyin ([bool]$pinyinFullPath)
+
+        $packageExecutablePath = Join-Path $backupDirectory 'liuflow.exe'
+        try {
+            $packageExecutableGate = [IO.File]::Open(
+                $packageExecutablePath,
+                [IO.FileMode]::Open,
+                [IO.FileAccess]::Write,
+                ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+        }
+        catch {
+            throw "Cannot safely replace the existing portable package because liuflow.exe is running or is not writable. Close LiuFlow or make the package writable, then retry. The original package will be restored if the destination remains available. Details: $($_.Exception.Message)"
+        }
     }
 
-    $replacementStarted = $true
     if (Test-Path -LiteralPath $portableDirectory) {
-        Assert-PortableContents -Path $portableDirectory -RequireComplete $true -IncludePinyin ([bool]$pinyinFullPath)
-        Remove-Item -LiteralPath $portableDirectory -Recurse -Force -ErrorAction Stop
+        throw "The portable destination appeared during replacement and was left untouched: $portableDirectory"
     }
 
     Assert-SafeDirectChildPath -Path $stagingDirectory -Parent $releaseDirectory -Description 'Staging directory' -ExpectedKind Directory
     Assert-SafeDirectChildPath -Path $portableDirectory -Parent $releaseDirectory -Description 'Portable package directory' -ExpectedKind Directory
-    Move-Item -LiteralPath $stagingDirectory -Destination $portableDirectory -ErrorAction Stop
+    [IO.Directory]::Move($stagingDirectory, $portableDirectory)
     $stagingDirectory = $null
+    $packagePublished = $true
+
+    if ($oldPackageParked) {
+        try {
+            Assert-SafeDirectChildPath -Path $backupDirectory -Parent $releaseDirectory -Description 'Portable backup directory' -ExpectedKind Directory
+            Assert-PortableContents -Path $backupDirectory -RequireComplete $true -IncludePinyin ([bool]$pinyinFullPath)
+            Remove-Item -LiteralPath (Join-Path $backupDirectory 'liuflow.exe') -Force -ErrorAction Stop
+            if ($null -ne $packageExecutableGate) {
+                $packageExecutableGate.Dispose()
+                $packageExecutableGate = $null
+            }
+            Remove-Item -LiteralPath $backupDirectory -Recurse -Force -ErrorAction Stop
+            $backupDirectory = $null
+            $oldPackageParked = $false
+        }
+        catch {
+            [Console]::Error.WriteLine("The new package was published, but the previous package backup could not be removed and was retained at '$backupDirectory': $($_.Exception.Message)")
+        }
+    }
 
     Write-Output "Portable package created: $portableDirectory"
 }
 catch {
+    $failureMessage = $_.Exception.Message
     if ($locationPushed) {
         Pop-Location
         $locationPushed = $false
     }
 
+    if ($oldPackageParked -and -not $packagePublished) {
+        if ($null -ne $packageExecutableGate) {
+            $packageExecutableGate.Dispose()
+            $packageExecutableGate = $null
+        }
+
+        if (-not (Test-Path -LiteralPath $backupDirectory)) {
+            [Console]::Error.WriteLine("The previous package could not be restored because its backup path is missing: $backupDirectory")
+        }
+        elseif (Test-Path -LiteralPath $portableDirectory) {
+            [Console]::Error.WriteLine("The previous package was preserved at '$backupDirectory' because the portable destination now exists; the destination was left untouched.")
+        }
+        else {
+            try {
+                Assert-SafeDirectChildPath -Path $backupDirectory -Parent $releaseDirectory -Description 'Portable backup directory' -ExpectedKind Directory
+                Assert-SafeDirectChildPath -Path $portableDirectory -Parent $releaseDirectory -Description 'Portable package directory' -ExpectedKind Directory
+                if (Test-Path -LiteralPath $portableDirectory) {
+                    throw "The portable destination appeared during rollback: $portableDirectory"
+                }
+
+                [IO.Directory]::Move($backupDirectory, $portableDirectory)
+                $backupDirectory = $null
+                $oldPackageParked = $false
+            }
+            catch {
+                [Console]::Error.WriteLine("Could not restore the previous package; its backup was preserved at '$backupDirectory': $($_.Exception.Message)")
+            }
+        }
+    }
+
     if ($stagingDirectory -and (Test-Path -LiteralPath $stagingDirectory)) {
         try {
             Assert-SafeDirectChildPath -Path $stagingDirectory -Parent $releaseDirectory -Description 'Staging directory' -ExpectedKind Directory
+            Assert-PortableContents -Path $stagingDirectory -RequireComplete $false -IncludePinyin ([bool]$pinyinFullPath)
             Remove-Item -LiteralPath $stagingDirectory -Recurse -Force -ErrorAction Stop
         }
         catch {
@@ -280,16 +375,11 @@ catch {
         }
     }
 
-    if ($replacementStarted -and (Test-Path -LiteralPath $portableDirectory)) {
-        try {
-            Assert-PortableContents -Path $portableDirectory -RequireComplete $false -IncludePinyin ([bool]$pinyinFullPath)
-            Remove-Item -LiteralPath $portableDirectory -Recurse -Force -ErrorAction Stop
-        }
-        catch {
-            [Console]::Error.WriteLine("Could not safely remove the incomplete portable package: $($_.Exception.Message)")
-        }
-    }
-
-    [Console]::Error.WriteLine("Windows package creation failed: $($_.Exception.Message)")
+    [Console]::Error.WriteLine("Windows package creation failed: $failureMessage")
     exit 1
+}
+finally {
+    if ($null -ne $packageExecutableGate) { $packageExecutableGate.Dispose() }
+    if ($packageMutexAcquired) { $packageMutex.ReleaseMutex() }
+    if ($null -ne $packageMutex) { $packageMutex.Dispose() }
 }
