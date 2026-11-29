@@ -179,6 +179,24 @@ try {
     if (@(Get-ChildItem -LiteralPath (Join-Path $fixtureRoot 'target/release') -Directory -Filter 'portable.backup-*').Count -ne 0) {
         throw 'Clean replacement left an unnecessary backup directory.'
     }
+    # An older default artifact must never replace the binary from this build.
+    $alternateTarget = Join-Path $fixtureRoot 'other cargo target'
+    $alternateSetup = '$env:CARGO_TARGET_DIR = Join-Path $PSScriptRoot ''../other cargo target'''
+    Add-Content -LiteralPath (Join-Path $fixtureRoot 'scripts/use-rust.ps1') -Value $alternateSetup -Encoding ASCII
+    $staleBinary = Join-Path $fixtureRoot 'target/release/liuflow.exe'
+    [IO.File]::WriteAllText($staleBinary, 'stale default artifact')
+    $alternateResult = Invoke-FixturePackager
+    if ($alternateResult.ExitCode -ne 0) {
+        throw ("Packaging from a different Cargo target directory failed." + [Environment]::NewLine + $alternateResult.Output)
+    }
+    $cargoBinary = Join-Path $alternateTarget 'release/liuflow.exe'
+    $packedBinary = Join-Path $portablePath 'liuflow.exe'
+    $expectedBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($cargoBinary))
+    $actualBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($packedBinary))
+    if ($expectedBytes -cne $actualBytes) {
+        throw 'The published executable differs from the current Cargo artifact.'
+    }
+
     [IO.File]::WriteAllText((Join-Path $portablePath 'custom.json'), '{"preserve":true}', [Text.Encoding]::UTF8)
     $beforeCustomRefusal = Get-PackageSnapshot -Path $portablePath
     $customResult = Invoke-FixturePackager
@@ -188,7 +206,7 @@ try {
     if ((Get-PackageSnapshot -Path $portablePath) -cne $beforeCustomRefusal) {
         throw ("A custom-file refusal changed the existing package." + [Environment]::NewLine + $customResult.Output)
     }
-    Write-Output 'PASS: mutex contention, a no-delete-sharing handle and a live old executable preserve the package; cleanup after exit publishes a complete package; custom-file refusal preserves all old content.'
+    Write-Output 'PASS: mutex contention, a no-delete-sharing handle and a live old executable preserve the package; closing the app allows publication; the package contains the current Cargo artifact; custom files are preserved.'
 }
 finally {
     if ($null -ne $runningProcess) {

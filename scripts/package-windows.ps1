@@ -61,6 +61,51 @@ function Assert-SafeDirectChildPath {
     }
 }
 
+function Get-ReleaseExecutable {
+    param([string]$CargoPath, [string]$ProjectRoot)
+
+    # Cargo reports artifact paths as UTF-8, including on Windows PowerShell 5.1.
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $CargoPath
+    $startInfo.Arguments = 'build --locked --release --bin liuflow --message-format=json-render-diagnostics'
+    $startInfo.WorkingDirectory = $ProjectRoot
+    $startInfo.UseShellExecute = $false
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $startInfo.CreateNoWindow = $true
+
+    $manifestPath = Join-Path $ProjectRoot 'Cargo.toml'
+    $executable = $null
+    $build = [Diagnostics.Process]::Start($startInfo)
+    try {
+        while ($null -ne ($line = $build.StandardOutput.ReadLine())) {
+            if (-not $line.StartsWith('{')) { continue }
+            $record = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+            if ($record.reason -ceq 'compiler-artifact' -and
+                $record.manifest_path -eq $manifestPath -and
+                $record.target.kind -contains 'bin' -and $record.target.name -ceq 'liuflow' -and
+                [IO.Path]::GetFileName($record.executable) -ieq 'liuflow.exe') {
+                if ($null -ne $executable -and $executable -ne $record.executable) {
+                    throw 'Cargo reported multiple LiuFlow executables. Package one Windows target at a time.'
+                }
+                $executable = $record.executable
+            }
+        }
+        $build.WaitForExit()
+        if ($build.ExitCode -ne 0) {
+            throw "Rust release build failed with exit code $($build.ExitCode)."
+        }
+    }
+    finally {
+        $build.Dispose()
+    }
+
+    if (-not $executable -or -not [IO.File]::Exists($executable)) {
+        throw 'Cargo did not report a Windows liuflow.exe for this package.'
+    }
+    return $executable
+}
+
 function Get-ValidatedLicenseSources {
     param([Parameter(Mandatory = $true)][string]$SourceRoot)
 
@@ -207,11 +252,7 @@ try {
             throw "Project-local Cargo was not found: $cargoPath. Run .\scripts\setup-rust.ps1 first."
         }
 
-        & $cargoPath build --locked --release
-        $buildExitCode = $LASTEXITCODE
-        if ($buildExitCode -ne 0) {
-            throw "Rust release build failed with exit code $buildExitCode."
-        }
+        $executablePath = Get-ReleaseExecutable -CargoPath $cargoPath -ProjectRoot $projectRoot
     }
     finally {
         if ($locationPushed) {
@@ -222,11 +263,6 @@ try {
 
     Assert-SafeDirectChildPath -Path $targetDirectory -Parent $projectRoot -Description 'Target directory' -ExpectedKind Directory
     Assert-SafeDirectChildPath -Path $releaseDirectory -Parent $targetDirectory -Description 'Release directory' -ExpectedKind Directory
-
-    $executablePath = Join-Path $releaseDirectory 'liuflow.exe'
-    if (-not (Test-Path -LiteralPath $executablePath -PathType Leaf)) {
-        throw "Release build succeeded but the executable is missing: $executablePath"
-    }
 
     $stagingDirectory = Join-Path $releaseDirectory ('portable.staging-' + [guid]::NewGuid().ToString('N'))
     Assert-SafeDirectChildPath -Path $stagingDirectory -Parent $releaseDirectory -Description 'Staging directory' -ExpectedKind Directory
