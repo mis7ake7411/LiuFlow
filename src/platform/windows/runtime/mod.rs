@@ -1260,12 +1260,19 @@ unsafe extern "system" fn window_proc(
             let Some(rules) = rules else {
                 return 0;
             };
-            let decision = current_exclusion_decision(&rules);
-            let editable_target = if matches!(decision, ExclusionDecision::Allowed) {
-                current_focus_target()
-            } else {
-                None
-            };
+            let (decision, editable_target) = focus_target_for_focus_event(
+                || current_exclusion_decision(&rules),
+                || {
+                    RUNTIME.with(|state| {
+                        state
+                            .borrow()
+                            .as_ref()
+                            .map(runtime_needs_focus_target_validation)
+                            .unwrap_or(false)
+                    })
+                },
+                current_focus_target,
+            );
             let verified_foreground = unsafe { GetForegroundWindow() };
             if verified_foreground != source_foreground || verified_foreground != current_foreground
             {
@@ -1371,6 +1378,27 @@ fn cancel_stale_foreground_input(
         runtime.status = "焦點已切換；舊欄位組字與待送內容已取消。".to_owned();
     }
     changed
+}
+
+fn runtime_needs_focus_target_validation(runtime: &Runtime) -> bool {
+    runtime.target.is_some()
+        || runtime.engine.code().is_some()
+        || !runtime.pending_commits.is_empty()
+}
+
+fn focus_target_for_focus_event(
+    decision: impl FnOnce() -> ExclusionDecision,
+    needs_focus_validation: impl FnOnce() -> bool,
+    probe: impl FnOnce() -> Option<FocusTarget>,
+) -> (ExclusionDecision, Option<FocusTarget>) {
+    let decision = decision();
+    let target = match decision {
+        ExclusionDecision::Allowed if needs_focus_validation() => probe(),
+        ExclusionDecision::Allowed
+        | ExclusionDecision::Excluded(_)
+        | ExclusionDecision::Unavailable => None,
+    };
+    (decision, target)
 }
 
 fn handle_focus_changed(

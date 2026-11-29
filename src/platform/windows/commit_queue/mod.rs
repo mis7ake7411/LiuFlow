@@ -66,6 +66,10 @@ impl<T> PendingCommitQueue<T> {
         previous_len - self.items.len()
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.items.len()

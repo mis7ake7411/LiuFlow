@@ -1867,6 +1867,162 @@ fn focus_event_recovery_checks_current_foreground_and_preserves_input_state() {
 }
 
 #[test]
+fn idle_allowed_focus_event_skips_probe_and_recovers_blocked_foreground() {
+    let mut runtime = test_runtime();
+    let target = FocusTarget::win32(1, 2, 3);
+    runtime.status = "waiting for a newer focus event".to_owned();
+    runtime.focus_passthrough.block_after_passthrough(
+        super::super::input::focus::FocusObservation::Timeout { foreground: 1 },
+        100,
+    );
+    let mut probe_calls = 0;
+
+    let (decision, current_target) = focus_target_for_focus_event(
+        || super::super::input::exclusions::ExclusionDecision::Allowed,
+        || runtime_needs_focus_target_validation(&runtime),
+        || {
+            probe_calls += 1;
+            Some(target)
+        },
+    );
+
+    assert_eq!(probe_calls, 0);
+    assert_eq!(current_target, None);
+    assert!(handle_focus_changed(
+        &mut runtime,
+        1,
+        1,
+        101,
+        decision,
+        current_target
+    ));
+    assert_ne!(runtime.status, "waiting for a newer focus event");
+    assert!(!runtime.focus_passthrough.must_pass_through(
+        super::super::input::focus::FocusObservation::Editable(target)
+    ));
+}
+
+#[test]
+fn allowed_focus_event_probes_for_composition_target_or_queued_commit() {
+    let target = FocusTarget::win32(1, 2, 3);
+
+    let mut composition_runtime = test_runtime();
+    composition_runtime.engine.set_enabled(true);
+    assert_eq!(
+        composition_runtime.engine.process(Key::Character('a')),
+        Action::Updated
+    );
+
+    let mut target_runtime = test_runtime();
+    target_runtime.target = Some(target);
+
+    let mut queued_runtime = test_runtime();
+    queued_runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target,
+                text: "queued".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+
+    for runtime in [&composition_runtime, &target_runtime, &queued_runtime] {
+        let mut probe_calls = 0;
+        let (decision, current_target) = focus_target_for_focus_event(
+            || super::super::input::exclusions::ExclusionDecision::Allowed,
+            || runtime_needs_focus_target_validation(runtime),
+            || {
+                probe_calls += 1;
+                Some(target)
+            },
+        );
+
+        assert_eq!(
+            decision,
+            super::super::input::exclusions::ExclusionDecision::Allowed
+        );
+        assert_eq!(current_target, Some(target));
+        assert_eq!(probe_calls, 1);
+    }
+}
+
+#[test]
+fn excluded_or_unavailable_focus_event_skips_probe_even_with_active_input() {
+    let mut runtime = test_runtime();
+    runtime.target = Some(FocusTarget::win32(1, 2, 3));
+    let decisions = [
+        super::super::input::exclusions::ExclusionDecision::Excluded(
+            liuflow::core::exclusions::ExclusionReason::WindowTitle,
+        ),
+        super::super::input::exclusions::ExclusionDecision::Unavailable,
+    ];
+
+    for decision in decisions {
+        let mut state_checks = 0;
+        let mut probe_calls = 0;
+        let (actual_decision, current_target) = focus_target_for_focus_event(
+            || decision,
+            || {
+                state_checks += 1;
+                runtime_needs_focus_target_validation(&runtime)
+            },
+            || {
+                probe_calls += 1;
+                runtime.target
+            },
+        );
+
+        assert_eq!(actual_decision, decision);
+        assert_eq!(current_target, None);
+        assert_eq!(state_checks, 0);
+        assert_eq!(probe_calls, 0);
+    }
+}
+
+#[test]
+fn focus_state_created_during_exclusion_check_still_triggers_probe() {
+    let runtime = std::cell::RefCell::new(test_runtime());
+    let target = FocusTarget::win32(1, 2, 3);
+    let mut probe_calls = 0;
+
+    let (decision, current_target) = focus_target_for_focus_event(
+        || {
+            runtime
+                .borrow_mut()
+                .pending_commits
+                .enqueue(
+                    PendingCommit {
+                        target,
+                        text: "created during exclusion check".to_owned(),
+                    },
+                    || Ok(()),
+                )
+                .expect("test commit should be queued");
+            super::super::input::exclusions::ExclusionDecision::Allowed
+        },
+        || {
+            let runtime = runtime.borrow();
+            runtime_needs_focus_target_validation(&runtime)
+        },
+        || {
+            runtime.borrow_mut().target = Some(target);
+            probe_calls += 1;
+            Some(target)
+        },
+    );
+
+    assert_eq!(
+        decision,
+        super::super::input::exclusions::ExclusionDecision::Allowed
+    );
+    assert_eq!(current_target, Some(target));
+    assert_eq!(runtime.borrow().target, Some(target));
+    assert_eq!(probe_calls, 1);
+}
+
+#[test]
 fn exclusion_cancels_composition_and_pending_text_without_changing_preferences() {
     let mut runtime = test_runtime();
     runtime.engine.set_enabled(true);
