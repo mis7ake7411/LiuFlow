@@ -50,7 +50,7 @@ LiuFlow 目前是以 Rust 撰寫的可攜式輸入原型。第一階段先驗證
 
 若目標程式只收到英文、沒有候選，可從系統匣開啟「相容輸入」。它使用一般鍵盤與 Unicode 送字路徑，不要求目標程式提供 UI Automation 編輯欄位；實際候選與送字仍須在使用的程式確認。
 
-請用一般權限開啟要輸入文字的程式。若程式以系統管理員身分執行，即使已開啟相容輸入，Windows 也會阻擋一般權限的 LiuFlow 向該視窗送字。儲存工作並退出該程式後，可從「開始」選單以一般權限重新開啟。[Microsoft 的 SendInput 權限說明](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-sendinput)
+請用一般權限開啟要輸入文字的程式。若程式以系統管理員身分執行，即使已開啟相容輸入，Windows 也會阻擋一般權限的 LiuFlow 向該視窗送字。平常從「開始」選單以一般權限啟動目標程式，即可在切換視窗後繼續輸入。已經提權的程式若必須保持執行，可在一般視窗用 LiuFlow 打字，複製後回到允許貼上的目標欄位手動貼上。[Microsoft 的 SendInput 權限說明](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-sendinput)
 
 相容輸入第一次預設關閉，選擇會自動保存在執行檔旁的 `liuflow.json`。下次啟動時會自動啟用輸入並套用保存的選擇。系統匣保留勾選偏好，控制視窗會顯示是否已生效；必要的監測無法啟用時保留設定並提示原因，按鍵暫時直接交給目前使用中的程式。更新到另一個資料夾時，請保留自己的 `liuflow.json` 與 `custom.json`。
 
