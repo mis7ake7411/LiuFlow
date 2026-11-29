@@ -183,6 +183,7 @@ fn mixed_raw_text_keeps_punctuation_case_and_can_be_edited_before_one_commit() {
 fn comma_commands_dispatch_on_the_final_character_and_clear_composition() {
     for (input, expected_command) in [
         (",,,VERSION", Command::About),
+        (",,,DeBuG", Command::ToggleDiagnostics),
         (",,,s", Command::ShortWindow),
         (",,,S", Command::ShortWindow),
         (",,,l", Command::LongWindow),

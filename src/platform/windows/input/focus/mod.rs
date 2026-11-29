@@ -96,6 +96,17 @@ impl FocusTarget {
     pub(in crate::platform::windows) fn compatibility_epoch(&self) -> Option<u64> {
         self.compatibility_epoch
     }
+
+    pub(in crate::platform::windows) fn diagnostic_process_ids(
+        &self,
+    ) -> (Option<u32>, Option<u32>) {
+        let focus_pid = if unsafe { GetForegroundWindow() } == self.foreground {
+            process_id_for_window(self.focus)
+        } else {
+            None
+        };
+        ((self.process_id != 0).then_some(self.process_id), focus_pid)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,6 +135,73 @@ impl FocusObservation {
             | Self::Timeout { .. }
             | Self::NoTarget { .. } => None,
         }
+    }
+
+    pub(in crate::platform::windows) fn diagnostic_process_ids(self) -> (Option<u32>, Option<u32>) {
+        diagnostic_process_ids_with(
+            self,
+            process_id_for_window,
+            diagnostic_process_ids_for_foreground,
+        )
+    }
+}
+
+fn process_id_for_window(window: HWND) -> Option<u32> {
+    if window == 0 {
+        return None;
+    }
+    let mut process_id = 0;
+    unsafe { GetWindowThreadProcessId(window, &mut process_id) };
+    (process_id != 0).then_some(process_id)
+}
+
+pub(in crate::platform::windows) fn diagnostic_process_ids_for_foreground(
+    foreground: HWND,
+) -> (Option<u32>, Option<u32>) {
+    if foreground == 0 {
+        return (None, None);
+    }
+
+    let mut foreground_process_id = 0;
+    let foreground_thread_id =
+        unsafe { GetWindowThreadProcessId(foreground, &mut foreground_process_id) };
+    let foreground_pid = (foreground_process_id != 0).then_some(foreground_process_id);
+    if foreground_thread_id == 0 || foreground_pid.is_none() {
+        return (foreground_pid, None);
+    }
+    if unsafe { GetForegroundWindow() } != foreground {
+        return (foreground_pid, None);
+    }
+
+    let mut information: GUITHREADINFO = unsafe { zeroed() };
+    information.cbSize = size_of::<GUITHREADINFO>() as u32;
+    if unsafe { GetGUIThreadInfo(foreground_thread_id, &mut information) } == 0
+        || information.hwndFocus == 0
+        || unsafe { GetForegroundWindow() } != foreground
+    {
+        return (foreground_pid, None);
+    }
+
+    (foreground_pid, process_id_for_window(information.hwndFocus))
+}
+
+fn diagnostic_process_ids_with(
+    observation: FocusObservation,
+    mut process_id_for_window: impl FnMut(HWND) -> Option<u32>,
+    mut focus_pids_for_foreground: impl FnMut(HWND) -> (Option<u32>, Option<u32>),
+) -> (Option<u32>, Option<u32>) {
+    match observation {
+        FocusObservation::Editable(target) | FocusObservation::Ineligible(target) => (
+            (target.process_id != 0).then_some(target.process_id),
+            process_id_for_window(target.focus),
+        ),
+        FocusObservation::Unavailable { foreground } | FocusObservation::Timeout { foreground } => {
+            focus_pids_for_foreground(foreground)
+        }
+        FocusObservation::NoTarget {
+            foreground: Some(foreground),
+        } => focus_pids_for_foreground(foreground),
+        FocusObservation::NoTarget { foreground: None } => (None, None),
     }
 }
 

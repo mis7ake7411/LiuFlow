@@ -5,6 +5,65 @@ use liuflow::core::pinyin::PinyinDictionary;
 use liuflow::core::width::{CharacterWidth, ShiftSpaceAction};
 
 #[test]
+fn diagnostic_focus_state_keeps_strict_and_compatibility_results_distinct() {
+    let strict = FocusObservation::Editable(FocusTarget::win32(0x1100, 0x2200, 37));
+    let compatible = FocusObservation::Editable(FocusTarget::compatibility(0x1100, 0x2200, 37, 2));
+    let compatible_ineligible =
+        FocusObservation::Ineligible(FocusTarget::compatibility(0x1100, 0x2200, 37, 2));
+    let strict_unknown = FocusObservation::Timeout { foreground: 0x1100 };
+
+    assert_eq!(
+        super::super::diagnostics::instrumentation::focus_state(strict, false),
+        super::super::diagnostics::FocusState::StrictEditable
+    );
+    assert_eq!(
+        super::super::diagnostics::instrumentation::focus_state(compatible, false),
+        super::super::diagnostics::FocusState::CompatibilityEditable
+    );
+    assert_eq!(
+        super::super::diagnostics::instrumentation::focus_state(compatible_ineligible, false),
+        super::super::diagnostics::FocusState::CompatibilityIneligible
+    );
+    assert_eq!(
+        super::super::diagnostics::instrumentation::focus_state(strict_unknown, true),
+        super::super::diagnostics::FocusState::CompatibilityTimeout
+    );
+}
+
+#[test]
+fn diagnostic_focus_routing_distinguishes_held_guard_and_fresh_pass_through() {
+    let observation = FocusObservation::Timeout { foreground: 1 };
+    let mut guard = super::super::input::focus::FocusPassThroughGuard::default();
+    guard.block_after_passthrough(observation, 10);
+    assert!(guard.must_pass_through(observation));
+    let fresh = input_focus_decision(false, None, observation);
+    assert_eq!(fresh, InputFocusDecision::PassThrough);
+    assert_ne!(
+        super::super::diagnostics::FocusState::FreshPassThrough,
+        super::super::diagnostics::FocusState::GuardHeld
+    );
+    assert_eq!(
+        super::super::diagnostics::instrumentation::input_focus_state(fresh),
+        Some(super::super::diagnostics::FocusState::FreshPassThrough)
+    );
+    assert_eq!(
+        super::super::diagnostics::instrumentation::input_focus_state(input_focus_decision(
+            true,
+            Some(FocusTarget::win32(1, 2, 3)),
+            observation
+        )),
+        Some(super::super::diagnostics::FocusState::Blocked)
+    );
+    let editable = FocusObservation::Editable(FocusTarget::win32(1, 2, 3));
+    assert_eq!(
+        super::super::diagnostics::instrumentation::input_focus_state(input_focus_decision(
+            false, None, editable
+        )),
+        None
+    );
+}
+
+#[test]
 fn selected_operation_cancels_on_nonself_keydowns_except_physical_finishing_repeat() {
     assert!(!should_cancel_selected_operation(
         KeyboardEventOrigin::Physical,

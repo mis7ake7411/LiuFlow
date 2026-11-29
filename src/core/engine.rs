@@ -42,6 +42,7 @@ pub enum QueryKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
     About,
+    ToggleDiagnostics,
     ShortWindow,
     LongWindow,
     IncreaseZoom,
@@ -587,6 +588,8 @@ fn comma_command(code: &str) -> Option<Command> {
         Some(Command::SelectedTextToCodes)
     } else if code.eq_ignore_ascii_case(",,,version") {
         Some(Command::About)
+    } else if code.eq_ignore_ascii_case(",,,debug") {
+        Some(Command::ToggleDiagnostics)
     } else if code.eq_ignore_ascii_case(",,,box") {
         Some(Command::OpenCustomDictionary)
     } else if code.eq_ignore_ascii_case(",,,c") {

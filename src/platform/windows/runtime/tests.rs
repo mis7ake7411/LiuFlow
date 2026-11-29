@@ -15,10 +15,75 @@ use std::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LSHIFT;
 
-fn test_runtime() -> Runtime {
+#[test]
+fn foreground_diagnostics_classify_only_the_observed_policy_decision() {
+    use super::super::diagnostics::ForegroundState;
+    use super::super::input::exclusions::ExclusionDecision;
+    use liuflow::core::exclusions::ExclusionReason;
+
+    assert_eq!(
+        super::super::diagnostics::instrumentation::foreground_state(ExclusionDecision::Allowed),
+        ForegroundState::Eligible
+    );
+    assert_eq!(
+        super::super::diagnostics::instrumentation::foreground_state(ExclusionDecision::Excluded(
+            ExclusionReason::WindowTitle
+        )),
+        ForegroundState::Excluded
+    );
+    assert_eq!(
+        super::super::diagnostics::instrumentation::foreground_state(
+            ExclusionDecision::Unavailable
+        ),
+        ForegroundState::Unavailable
+    );
+}
+
+#[test]
+fn send_diagnostics_record_typed_results_without_text_or_partial_counts() {
+    use super::super::diagnostics::SendState;
+    use super::super::send_text::{PreparationError, SendError};
+
+    let results = [
+        (Ok(()), SendState::Sent),
+        (
+            Err(SendError::Preparation(PreparationError::TooLarge)),
+            SendState::TooLarge,
+        ),
+        (
+            Err(SendError::Preparation(PreparationError::AllocationFailed)),
+            SendState::AllocationFailed,
+        ),
+        (Err(SendError::Cancelled), SendState::Cancelled),
+        (Err(SendError::StaleTarget), SendState::Stale),
+        (Err(SendError::Partial(0, 5)), SendState::NoEventsAccepted),
+        (Err(SendError::Partial(2, 5)), SendState::Partial),
+        (
+            Err(SendError::Excluded(
+                liuflow::core::exclusions::ExclusionReason::Process,
+            )),
+            SendState::Excluded,
+        ),
+        (
+            Err(SendError::ExclusionUnavailable),
+            SendState::ExclusionUnavailable,
+        ),
+    ];
+
+    for (result, expected) in results {
+        assert_eq!(
+            super::super::diagnostics::instrumentation::send_state(&result),
+            expected
+        );
+    }
+}
+
+pub(super) fn test_runtime() -> Runtime {
     let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
         .expect("test dictionary should be valid");
     Runtime {
+        diagnostics: None,
+        last_diagnostic_modes: None,
         engine: Engine::new(dictionary),
         selected_text: selected_text::State::default(),
         executable_path: PathBuf::new(),
@@ -678,6 +743,7 @@ fn window_title_is_liu_flow_wu_xia_mi_input_method() {
 fn app_command_message_ids_round_trip_without_accepting_unknown_ids() {
     for (command, id) in [
         (Command::About, 1),
+        (Command::ToggleDiagnostics, 12),
         (Command::ShortWindow, 2),
         (Command::LongWindow, 3),
         (Command::IncreaseZoom, 4),
@@ -692,7 +758,7 @@ fn app_command_message_ids_round_trip_without_accepting_unknown_ids() {
         assert_eq!(command_message_id(command), id);
         assert_eq!(command_from_message_id(id), Some(command));
     }
-    for unknown_id in [0, 12] {
+    for unknown_id in [0, 13, usize::MAX] {
         assert_eq!(command_from_message_id(unknown_id), None);
     }
 }

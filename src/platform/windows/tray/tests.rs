@@ -7,6 +7,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 fn menu_state() -> MenuState {
     MenuState {
+        recording: RecordingState::Off,
         enabled: true,
         mode: Mode::Chinese,
         mixed_input: false,
@@ -21,6 +22,43 @@ fn menu_state() -> MenuState {
         typing_sound_enabled: false,
         typing_sound_volume_percent: 30,
     }
+}
+
+#[test]
+fn diagnostics_menu_can_start_or_stop_even_when_input_is_disabled() {
+    for (recording, label) in [
+        (RecordingState::Off, "開始診斷記錄"),
+        (RecordingState::Recording, "停止診斷記錄"),
+        (RecordingState::Interrupted, "結束診斷記錄（記錄已中斷）"),
+    ] {
+        let menu = build_context_menu(MenuState {
+            enabled: false,
+            recording,
+            ..menu_state()
+        })
+        .unwrap();
+        let mut buffer = [0u16; 32];
+        let length = unsafe {
+            GetMenuStringW(
+                menu.handle(),
+                ID_TOGGLE_DIAGNOSTICS,
+                buffer.as_mut_ptr(),
+                32,
+                MF_BYCOMMAND,
+            )
+        };
+        assert_eq!(
+            String::from_utf16(&buffer[..length as usize]).unwrap(),
+            label
+        );
+        let flags = unsafe { GetMenuState(menu.handle(), ID_TOGGLE_DIAGNOSTICS, MF_BYCOMMAND) };
+        assert_eq!(flags & (MF_DISABLED | MF_GRAYED), 0);
+        assert_eq!(flags & MF_CHECKED != 0, recording != RecordingState::Off);
+    }
+    assert_eq!(
+        command_from_menu_id(ID_TOGGLE_DIAGNOSTICS),
+        Some(TrayCommand::ToggleDiagnostics)
+    );
 }
 
 #[test]

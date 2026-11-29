@@ -12,7 +12,7 @@ use windows_sys::Win32::{
 };
 
 use crate::platform::windows::input::compatibility;
-use crate::platform::windows::runtime::WM_FOCUS_CHANGED;
+use crate::platform::windows::runtime::{WM_FOCUS_CHANGED, WM_FOREGROUND_CHANGED};
 
 static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
 
@@ -95,7 +95,7 @@ fn uninstall_with(hook: FocusEventHook, mut unhook: impl FnMut(HWINEVENTHOOK) ->
 
 unsafe extern "system" fn focus_event_callback(
     _hook: HWINEVENTHOOK,
-    _event: u32,
+    event: u32,
     source_window: HWND,
     _object_id: i32,
     _child_id: i32,
@@ -118,10 +118,18 @@ unsafe extern "system" fn focus_event_callback(
     unsafe {
         PostMessageW(
             main_window,
-            WM_FOCUS_CHANGED,
+            focus_event_message(event),
             event_time as usize,
             foreground,
         );
+    }
+}
+
+fn focus_event_message(event: u32) -> u32 {
+    if event == EVENT_SYSTEM_FOREGROUND {
+        WM_FOREGROUND_CHANGED
+    } else {
+        WM_FOCUS_CHANGED
     }
 }
 

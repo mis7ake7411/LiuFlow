@@ -15,6 +15,13 @@ use liuflow::core::{
     pinyin::PinyinDictionary,
 };
 
+#[test]
+fn candidate_shown_diagnostic_tracks_only_a_hidden_to_visible_transition() {
+    assert!(super::super::diagnostics::instrumentation::candidate_shown_transition(false, true));
+    assert!(!super::super::diagnostics::instrumentation::candidate_shown_transition(true, true));
+    assert!(!super::super::diagnostics::instrumentation::candidate_shown_transition(false, false));
+}
+
 const PINYIN_SOURCE: &str = "VERSION_0.01\n\
 a b z 6 3\n\
 ㄅ ㄆ ㄗ ˊ ˇ\n\

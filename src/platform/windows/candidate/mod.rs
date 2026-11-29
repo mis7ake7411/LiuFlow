@@ -9,10 +9,10 @@ use windows_sys::Win32::{
         SelectObject,
     },
     UI::WindowsAndMessaging::{
-        CreateWindowExW, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow,
-        WM_GETFONT, WM_SETFONT, WS_BORDER, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        CreateWindowExW, HWND_TOPMOST, IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetWindowPos, SetWindowTextW,
+        ShowWindow, WM_GETFONT, WM_SETFONT, WS_BORDER, WS_CHILD, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     },
 };
 
@@ -206,6 +206,7 @@ pub(super) fn zoom_steps_after_command(current: i32, command: Command) -> Option
 pub(super) fn candidate_width_for_command(command: Command) -> Option<i32> {
     match command {
         Command::About
+        | Command::ToggleDiagnostics
         | Command::IncreaseZoom
         | Command::DecreaseZoom
         | Command::OpenCustomDictionary
@@ -482,6 +483,10 @@ pub(super) fn refresh(runtime: &Runtime) {
         return;
     };
 
+    let previous_visibility = runtime
+        .active_diagnostics()
+        .map(|_| unsafe { IsWindowVisible(runtime.candidate_window) != 0 });
+
     let mut maximum = popup_geometry(runtime.candidate_width, runtime.candidate_zoom_steps);
     let lines = composition_lines(&runtime.engine, runtime.display_options);
     let text = lines.join("\r\n");
@@ -531,6 +536,23 @@ pub(super) fn refresh(runtime: &Runtime) {
                 SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
             );
             ShowWindow(runtime.candidate_window, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    if let (Some(was_visible), Some(session)) = (previous_visibility, runtime.active_diagnostics())
+    {
+        let is_visible = unsafe { IsWindowVisible(runtime.candidate_window) != 0 };
+        if super::diagnostics::instrumentation::candidate_shown_transition(was_visible, is_visible)
+        {
+            let (foreground_pid, focus_pid) = runtime
+                .target
+                .map_or((None, None), |target| target.diagnostic_process_ids());
+            session.observe(
+                super::diagnostics::Event::CandidateShown,
+                foreground_pid,
+                focus_pid,
+                std::time::Duration::ZERO,
+            );
         }
     }
 }

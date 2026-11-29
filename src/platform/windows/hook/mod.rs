@@ -522,20 +522,62 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             || (composing && !matches!(key, Key::Shortcut))
             || potential_direct_input
             || toggle_width;
+        let diagnostic_focus_started = if requires_focus && runtime.active_diagnostics().is_some() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let focus_observation = requires_focus.then(current_focus_observation);
+        let diagnostic_focus_elapsed = diagnostic_focus_started.map(|started| started.elapsed());
+        let diagnostic_focus_pids = match (
+            runtime.active_diagnostics(),
+            focus_observation,
+            diagnostic_focus_elapsed,
+        ) {
+            (Some(session), Some(observation), Some(elapsed)) => {
+                let process_ids = observation.diagnostic_process_ids();
+                session.observe(
+                    super::diagnostics::Event::Focus(
+                        super::diagnostics::instrumentation::focus_state(
+                            observation,
+                            runtime.observed_compatibility_epoch.is_some(),
+                        ),
+                    ),
+                    process_ids.0,
+                    process_ids.1,
+                    elapsed,
+                );
+                Some(process_ids)
+            }
+            _ => None,
+        };
 
-        if (matches!(key, Key::Character(_)) || potential_direct_input || toggle_width)
+        let focus_guard_applies =
+            matches!(key, Key::Character(_)) || potential_direct_input || toggle_width;
+        let guard_passthrough = focus_guard_applies
             && runtime
                 .focus_passthrough
-                .must_pass_through(focus_observation.expect("focus-checked key needs focus state"))
-        {
+                .must_pass_through(focus_observation.expect("focus-checked key needs focus state"));
+        if guard_passthrough {
+            observe_focus_state(
+                runtime,
+                super::diagnostics::FocusState::GuardHeld,
+                diagnostic_focus_pids,
+            );
             runtime.game_mode_commands.reset();
             return;
         }
 
         if requires_focus {
             let observation = focus_observation.expect("focus-checked key needs focus state");
-            match input_focus_decision(composing, runtime.target, observation) {
+            let decision = input_focus_decision(composing, runtime.target, observation);
+            if diagnostic_focus_pids.is_some()
+                && let Some(state) =
+                    super::diagnostics::instrumentation::input_focus_state(decision)
+            {
+                observe_focus_state(runtime, state, diagnostic_focus_pids);
+            }
+            match decision {
                 InputFocusDecision::Continue(target) if !composing => {
                     runtime.target = Some(target);
                 }
@@ -822,7 +864,7 @@ fn shift_space_decision(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum InputFocusDecision {
+pub(super) enum InputFocusDecision {
     Continue(FocusTarget),
     PassThrough,
     CancelComposition,
@@ -847,6 +889,24 @@ fn input_focus_decision(
             .map(InputFocusDecision::Continue)
             .unwrap_or(InputFocusDecision::PassThrough)
     }
+}
+
+fn observe_focus_state(
+    runtime: &super::runtime::Runtime,
+    state: super::diagnostics::FocusState,
+    process_ids: Option<(Option<u32>, Option<u32>)>,
+) {
+    let (Some(session), Some((foreground_pid, focus_pid))) =
+        (runtime.active_diagnostics(), process_ids)
+    else {
+        return;
+    };
+    session.observe(
+        super::diagnostics::Event::Focus(state),
+        foreground_pid,
+        focus_pid,
+        std::time::Duration::ZERO,
+    );
 }
 
 fn should_consume_width_repeat(

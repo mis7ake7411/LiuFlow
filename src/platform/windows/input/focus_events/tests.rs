@@ -13,6 +13,19 @@ fn focus_event_source_must_be_the_foreground_or_its_child() {
 }
 
 #[test]
+fn foreground_transitions_use_a_separate_message_from_control_focus_changes() {
+    assert_eq!(
+        focus_event_message(EVENT_SYSTEM_FOREGROUND),
+        WM_FOREGROUND_CHANGED
+    );
+    assert_eq!(focus_event_message(EVENT_OBJECT_FOCUS), WM_FOCUS_CHANGED);
+    assert_ne!(
+        WM_FOREGROUND_CHANGED,
+        super::super::compatibility::WM_COMPATIBILITY_CHANGED
+    );
+}
+
+#[test]
 fn focus_event_hook_installs_exact_ranges_and_uninstalls_handles() {
     let _lock = TEST_LOCK.lock().expect("focus-hook tests must serialize");
     assert!(!FocusEventHook::default().is_installed());

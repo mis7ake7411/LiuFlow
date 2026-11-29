@@ -3,6 +3,7 @@ use std::{
     mem::{size_of, zeroed},
     path::{Path, PathBuf},
     ptr::null,
+    time::{Duration, Instant},
 };
 
 use windows_sys::Win32::{
@@ -46,6 +47,7 @@ use super::{
 };
 
 pub(in crate::platform::windows) mod compatibility;
+mod diagnostic_controls;
 pub(super) mod selected_text;
 
 const ID_TOGGLE: usize = 1001;
@@ -62,10 +64,12 @@ pub(super) const WM_RUN_COMMAND: u32 = WM_APP + 4;
 pub(super) const WM_SET_GAME_MODE: u32 = WM_APP + 5;
 pub(super) const WM_FOCUS_CHANGED: u32 = WM_APP + 6;
 pub(super) const WM_TYPING_SOUND: u32 = WM_APP + 7;
+pub(super) const WM_FOREGROUND_CHANGED: u32 = WM_APP + 9;
 const SELECTED_TEXT_TIMER_ID: usize = 0x5345;
 const SELECTED_TEXT_POLL_INTERVAL_MS: u32 = 20;
 
 const COMMAND_ID_ABOUT: usize = 1;
+const COMMAND_ID_TOGGLE_DIAGNOSTICS: usize = 12;
 const COMMAND_ID_SHORT_WINDOW: usize = 2;
 const COMMAND_ID_LONG_WINDOW: usize = 3;
 const COMMAND_ID_INCREASE_ZOOM: usize = 4;
@@ -119,6 +123,7 @@ impl ModeSwitchShortcut {
 pub(super) fn command_message_id(command: Command) -> WPARAM {
     match command {
         Command::About => COMMAND_ID_ABOUT,
+        Command::ToggleDiagnostics => COMMAND_ID_TOGGLE_DIAGNOSTICS,
         Command::ShortWindow => COMMAND_ID_SHORT_WINDOW,
         Command::LongWindow => COMMAND_ID_LONG_WINDOW,
         Command::IncreaseZoom => COMMAND_ID_INCREASE_ZOOM,
@@ -135,6 +140,7 @@ pub(super) fn command_message_id(command: Command) -> WPARAM {
 fn command_from_message_id(message_id: WPARAM) -> Option<Command> {
     match message_id {
         COMMAND_ID_ABOUT => Some(Command::About),
+        COMMAND_ID_TOGGLE_DIAGNOSTICS => Some(Command::ToggleDiagnostics),
         COMMAND_ID_SHORT_WINDOW => Some(Command::ShortWindow),
         COMMAND_ID_LONG_WINDOW => Some(Command::LongWindow),
         COMMAND_ID_INCREASE_ZOOM => Some(Command::IncreaseZoom),
@@ -187,6 +193,8 @@ fn should_reveal_main_window_after_tray_readd(tray_added: bool, window_visible: 
 }
 
 pub(super) struct Runtime {
+    pub(super) diagnostics: Option<super::diagnostics::Session>,
+    last_diagnostic_modes: Option<[super::diagnostics::ModeState; 4]>,
     pub(super) engine: Engine,
     pub(super) selected_text: selected_text::State,
     pub(super) executable_path: PathBuf,
@@ -244,6 +252,14 @@ pub(super) struct Runtime {
     pub(super) settings_file: SettingsFile,
     pub(super) saved_settings: Settings,
     pub(super) settings_warning: Option<String>,
+}
+
+impl Runtime {
+    pub(super) fn active_diagnostics(&self) -> Option<&super::diagnostics::Session> {
+        self.diagnostics
+            .as_ref()
+            .filter(|session| session.is_accepting())
+    }
 }
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -496,6 +512,8 @@ pub fn run() {
         }
 
         let mut runtime = Runtime {
+            diagnostics: None,
+            last_diagnostic_modes: None,
             engine,
             selected_text: selected_text::State::default(),
             executable_path,
@@ -629,24 +647,35 @@ pub fn run() {
     }
 }
 
+fn current_tooltip(runtime: &Runtime) -> String {
+    let mut tooltip = tray::tooltip(
+        runtime.engine.enabled(),
+        runtime.engine.mode(),
+        runtime.character_width,
+        runtime.engine.mixed_input(),
+        runtime.engine.output_script(),
+        compatibility::short_status(
+            runtime.compatibility_input,
+            runtime.engine.enabled(),
+            super::input::compatibility::is_enabled(),
+        ),
+    );
+    match diagnostic_controls::recording_state(runtime) {
+        tray::RecordingState::Off => {}
+        tray::RecordingState::Recording => tooltip.push_str("｜診斷記錄中"),
+        tray::RecordingState::Interrupted => tooltip.push_str("｜診斷記錄已中斷"),
+    }
+    tooltip
+}
+
 pub(super) fn refresh_window() {
     RUNTIME.with(|state| {
         let mut binding = state.borrow_mut();
         let Some(runtime) = binding.as_mut() else {
             return;
         };
-        let tooltip = tray::tooltip(
-            runtime.engine.enabled(),
-            runtime.engine.mode(),
-            runtime.character_width,
-            runtime.engine.mixed_input(),
-            runtime.engine.output_script(),
-            compatibility::short_status(
-                runtime.compatibility_input,
-                runtime.engine.enabled(),
-                super::input::compatibility::is_enabled(),
-            ),
-        );
+        diagnostic_controls::observe_modes(runtime);
+        let tooltip = current_tooltip(runtime);
         match runtime.tray.update_tooltip(&tooltip) {
             Ok(true) => runtime.tray_status = None,
             Ok(false) => {}
@@ -1015,18 +1044,7 @@ fn update_tray_icon(readding: bool) -> bool {
         let Some(runtime) = state.as_mut() else {
             return false;
         };
-        let tooltip = tray::tooltip(
-            runtime.engine.enabled(),
-            runtime.engine.mode(),
-            runtime.character_width,
-            runtime.engine.mixed_input(),
-            runtime.engine.output_script(),
-            compatibility::short_status(
-                runtime.compatibility_input,
-                runtime.engine.enabled(),
-                super::input::compatibility::is_enabled(),
-            ),
-        );
+        let tooltip = current_tooltip(runtime);
         let result = if readding {
             runtime.tray.readd(&tooltip)
         } else {
@@ -1242,7 +1260,7 @@ unsafe extern "system" fn window_proc(
             refresh_window();
             0
         }
-        WM_FOCUS_CHANGED => {
+        WM_FOCUS_CHANGED | WM_FOREGROUND_CHANGED => {
             let event_time = wparam as u32;
             RUNTIME.with(|state| {
                 if let Some(runtime) = state.borrow_mut().as_mut() {
@@ -1288,14 +1306,23 @@ unsafe extern "system" fn window_proc(
                 let Some(runtime) = state.as_mut() else {
                     return false;
                 };
-                handle_focus_changed(
+                let changed = handle_focus_changed(
                     runtime,
                     source_foreground,
                     current_foreground,
                     event_time,
                     decision,
                     editable_target,
-                )
+                );
+                if message == WM_FOREGROUND_CHANGED {
+                    record_foreground_transition(
+                        runtime,
+                        source_foreground,
+                        decision,
+                        editable_target,
+                    );
+                }
+                changed
             });
             if changed {
                 refresh_window();
@@ -1322,6 +1349,9 @@ unsafe extern "system" fn window_proc(
                     runtime.tray.remove();
                     hook::uninstall(runtime.hook);
                     focus_events::uninstall(runtime.focus_event_hook);
+                    if let Some(session) = runtime.diagnostics.take() {
+                        session.finish();
+                    }
                     candidate::destroy_zoom_font(
                         runtime.candidate_label,
                         runtime.candidate_default_font,
@@ -1351,6 +1381,16 @@ fn recover_focus_after_event(
     }
 
     runtime.status = "焦點探測已恢復；下一個字元會重新檢查目前欄位。".to_owned();
+    if let Some(session) = runtime.active_diagnostics() {
+        let (foreground_pid, focus_pid) =
+            super::input::focus::diagnostic_process_ids_for_foreground(source_foreground);
+        session.observe(
+            super::diagnostics::Event::Focus(super::diagnostics::FocusState::Recovered),
+            foreground_pid,
+            focus_pid,
+            Duration::ZERO,
+        );
+    }
     true
 }
 
@@ -1429,6 +1469,48 @@ fn handle_focus_changed(
             recovered || stale_input || changed
         }
         ExclusionDecision::Excluded(_) | ExclusionDecision::Unavailable => changed,
+    }
+}
+
+fn record_foreground_transition(
+    runtime: &Runtime,
+    source_foreground: HWND,
+    decision: ExclusionDecision,
+    current_target: Option<FocusTarget>,
+) {
+    let Some(session) = runtime.active_diagnostics() else {
+        return;
+    };
+
+    let (foreground_pid, focus_pid) = current_target.map_or_else(
+        || super::input::focus::diagnostic_process_ids_for_foreground(source_foreground),
+        |target| target.diagnostic_process_ids(),
+    );
+    let foreground_state = super::diagnostics::instrumentation::foreground_state(decision);
+    session.observe(
+        super::diagnostics::Event::Foreground(foreground_state),
+        foreground_pid,
+        focus_pid,
+        Duration::ZERO,
+    );
+    match decision {
+        ExclusionDecision::Allowed => {}
+        ExclusionDecision::Excluded(_) => {
+            session.observe(
+                super::diagnostics::Event::Focus(super::diagnostics::FocusState::Excluded),
+                foreground_pid,
+                focus_pid,
+                Duration::ZERO,
+            );
+        }
+        ExclusionDecision::Unavailable => {
+            session.observe(
+                super::diagnostics::Event::Focus(super::diagnostics::FocusState::Unknown),
+                foreground_pid,
+                focus_pid,
+                Duration::ZERO,
+            );
+        }
     }
 }
 
@@ -1617,6 +1699,7 @@ fn cancel_selected_text_for_close(window: HWND) {
 
 fn execute_command(command: Command) {
     let mut show_about = false;
+    let mut toggle_diagnostics = false;
     let mut open_custom_dictionary = false;
     let mut toggle_compatibility = false;
     RUNTIME.with(|state| {
@@ -1669,16 +1752,19 @@ fn execute_command(command: Command) {
             }
             Command::ToggleCompatibilityInput => toggle_compatibility = true,
             Command::SelectedCodesToText | Command::SelectedTextToCodes => {}
+            Command::ToggleDiagnostics => toggle_diagnostics = true,
         }
         if save_preferences {
             persist_preferences(runtime);
         }
     });
     if toggle_compatibility {
-        toggle_compatibility_input();
-    } else {
-        refresh_window();
+        return toggle_compatibility_input();
     }
+    if toggle_diagnostics {
+        return diagnostic_controls::toggle();
+    }
+    refresh_window();
     if show_about {
         show_about_dialog();
     }
@@ -1690,6 +1776,7 @@ fn execute_command(command: Command) {
 fn tray_menu_state() -> Option<tray::MenuState> {
     RUNTIME.with(|state| {
         state.borrow().as_ref().map(|runtime| tray::MenuState {
+            recording: diagnostic_controls::recording_state(runtime),
             enabled: runtime.engine.enabled(),
             compatibility_input: runtime.compatibility_input,
             mode: runtime.engine.mode(),
@@ -1709,6 +1796,7 @@ fn tray_menu_state() -> Option<tray::MenuState> {
 
 fn dispatch_tray_command(command: TrayCommand, window: HWND) {
     match command {
+        TrayCommand::ToggleDiagnostics => diagnostic_controls::toggle(),
         TrayCommand::ShowMainWindow => unsafe {
             ShowWindow(window, SW_SHOWNORMAL);
             SetForegroundWindow(window);
@@ -1935,7 +2023,33 @@ fn submit_pending() {
             break;
         };
 
+        let diagnostic_started = RUNTIME.with(|state| {
+            state
+                .borrow()
+                .as_ref()
+                .and_then(Runtime::active_diagnostics)
+                .map(|_| Instant::now())
+        });
         let result = super::send_text::send_text(pending.target, &pending.text, &rules);
+        if let Some(started) = diagnostic_started {
+            let elapsed = started.elapsed();
+            let (foreground_pid, focus_pid) = pending.target.diagnostic_process_ids();
+            let send_state = super::diagnostics::instrumentation::send_state(&result);
+            RUNTIME.with(|state| {
+                if let Some(session) = state
+                    .borrow()
+                    .as_ref()
+                    .and_then(Runtime::active_diagnostics)
+                {
+                    session.observe(
+                        super::diagnostics::Event::Send(send_state),
+                        foreground_pid,
+                        focus_pid,
+                        elapsed,
+                    );
+                }
+            });
+        }
         match result {
             Ok(()) => final_status = Some("文字已送出。".to_owned()),
             Err(super::send_text::SendError::Preparation(

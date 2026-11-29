@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn diagnostic_focus_metadata_uses_target_process_ids_instead_of_window_handles() {
+    let target = FocusTarget::win32(0x1100, 0x2200, 37);
+    let observation = FocusObservation::Editable(target);
+
+    let process_ids = super::diagnostic_process_ids_with(
+        observation,
+        |window| match window {
+            0x1100 => Some(37),
+            0x2200 => Some(41),
+            _ => None,
+        },
+        |_| (None, None),
+    );
+
+    assert_eq!(process_ids, (Some(37), Some(41)));
+    assert_ne!(process_ids, (Some(0x1100), Some(0x2200)));
+}
+
+#[test]
+fn diagnostic_unknown_focus_metadata_keeps_only_the_observed_foreground_pid() {
+    let observation = FocusObservation::Timeout { foreground: 0x3300 };
+
+    let process_ids = super::diagnostic_process_ids_with(
+        observation,
+        |_| None,
+        |window| {
+            assert_eq!(window, 0x3300);
+            (Some(43), Some(47))
+        },
+    );
+
+    assert_eq!(process_ids, (Some(43), Some(47)));
+}
+
+#[test]
 fn rejects_zero_password_and_read_only_edit_styles() {
     assert!(!is_supported_edit_style(0));
     assert!(!is_supported_edit_style(0x20));
