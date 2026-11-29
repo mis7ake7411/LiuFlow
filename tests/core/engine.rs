@@ -545,6 +545,31 @@ fn same_sound_space_expands_visible_seed_pages_and_then_cycles_cached_pages() {
 }
 
 #[test]
+fn same_sound_without_a_reading_never_commits_a_blank_candidate() {
+    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["‘"],"b":["0"],"c":["可"]}}"#)
+        .expect("test dictionary should load");
+    let pinyin = PinyinDictionary::from_text("VERSION_0.01\n0\nㄢ\n0 安\n")
+        .expect("test pinyin dictionary should load");
+    let mut engine = Engine::new(dictionary);
+    engine.set_pinyin_dictionary(Some(pinyin));
+    engine.set_enabled(true);
+
+    for (code, seed) in [('a', "‘"), ('b', "0")] {
+        engine.process(Key::Character('\''));
+        engine.process(Key::Character(code));
+        assert_eq!(engine.visible_candidates().unwrap(), [seed]);
+        assert_eq!(engine.process(Key::Space), Action::Updated);
+        assert_eq!(engine.candidate_page_info(), (0, 0));
+        assert_eq!(engine.process(Key::Digit(0)), Action::Updated);
+        assert_eq!(engine.process(Key::Escape), Action::Cancelled);
+        assert_eq!(engine.code(), None);
+    }
+
+    engine.process(Key::Character('c'));
+    assert_eq!(engine.process(Key::Space), Action::Commit("可".to_owned()));
+}
+
+#[test]
 fn same_sound_expansion_uses_the_first_seed_visible_on_the_current_page() {
     let dictionary = Dictionary::from_json_str(
         r#"{"chardefs":{"a":["seed-0","seed-1","seed-2","seed-3","seed-4","seed-5","seed-6"]}}"#,
