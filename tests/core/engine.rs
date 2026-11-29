@@ -206,6 +206,27 @@ fn comma_commands_dispatch_on_the_final_character_and_clear_composition() {
 }
 
 #[test]
+fn compatibility_input_command_dispatches_on_final_character_and_clears_composition() {
+    let mut engine = engine();
+    let input = ",,,adapt";
+
+    for (index, character) in input.chars().enumerate() {
+        let action = engine.process(Key::Character(character));
+        if index + 1 == input.len() {
+            assert_eq!(
+                action,
+                Action::Command(Command::ToggleCompatibilityInput),
+                "{input}"
+            );
+        } else {
+            assert_eq!(action, Action::Updated, "{input} at {index}");
+        }
+    }
+
+    assert_eq!(engine.code(), None);
+}
+
+#[test]
 fn custom_dictionary_command_dispatches_on_the_final_character_without_committing_raw_code() {
     let mut engine = engine();
     let input = ",,,bOx";

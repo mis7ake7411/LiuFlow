@@ -51,6 +51,7 @@ pub enum Command {
     TraditionalOutput,
     SelectedCodesToText,
     SelectedTextToCodes,
+    ToggleCompatibilityInput,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -592,6 +593,8 @@ fn comma_command(code: &str) -> Option<Command> {
         Some(Command::SimplifiedOutput)
     } else if code.eq_ignore_ascii_case(",,,t") {
         Some(Command::TraditionalOutput)
+    } else if code.eq_ignore_ascii_case(",,,adapt") {
+        Some(Command::ToggleCompatibilityInput)
     } else if code == ",,,+" {
         Some(Command::IncreaseZoom)
     } else if code == ",,,-" {

@@ -75,6 +75,7 @@ const COMMAND_ID_TRADITIONAL_OUTPUT: usize = 7;
 const COMMAND_ID_OPEN_CUSTOM_DICTIONARY: usize = 8;
 const COMMAND_ID_SELECTED_CODES_TO_TEXT: usize = 9;
 const COMMAND_ID_SELECTED_TEXT_TO_CODES: usize = 10;
+const COMMAND_ID_TOGGLE_COMPATIBILITY_INPUT: usize = 11;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ModeSwitchShortcut {
@@ -127,6 +128,7 @@ pub(super) fn command_message_id(command: Command) -> WPARAM {
         Command::OpenCustomDictionary => COMMAND_ID_OPEN_CUSTOM_DICTIONARY,
         Command::SelectedCodesToText => COMMAND_ID_SELECTED_CODES_TO_TEXT,
         Command::SelectedTextToCodes => COMMAND_ID_SELECTED_TEXT_TO_CODES,
+        Command::ToggleCompatibilityInput => COMMAND_ID_TOGGLE_COMPATIBILITY_INPUT,
     }
 }
 
@@ -142,6 +144,7 @@ fn command_from_message_id(message_id: WPARAM) -> Option<Command> {
         COMMAND_ID_OPEN_CUSTOM_DICTIONARY => Some(Command::OpenCustomDictionary),
         COMMAND_ID_SELECTED_CODES_TO_TEXT => Some(Command::SelectedCodesToText),
         COMMAND_ID_SELECTED_TEXT_TO_CODES => Some(Command::SelectedTextToCodes),
+        COMMAND_ID_TOGGLE_COMPATIBILITY_INPUT => Some(Command::ToggleCompatibilityInput),
         _ => None,
     }
 }
@@ -1615,6 +1618,7 @@ fn cancel_selected_text_for_close(window: HWND) {
 fn execute_command(command: Command) {
     let mut show_about = false;
     let mut open_custom_dictionary = false;
+    let mut toggle_compatibility = false;
     RUNTIME.with(|state| {
         let mut state = state.borrow_mut();
         let Some(runtime) = state.as_mut() else {
@@ -1663,13 +1667,18 @@ fn execute_command(command: Command) {
             Command::OpenCustomDictionary => {
                 open_custom_dictionary = true;
             }
+            Command::ToggleCompatibilityInput => toggle_compatibility = true,
             Command::SelectedCodesToText | Command::SelectedTextToCodes => {}
         }
         if save_preferences {
             persist_preferences(runtime);
         }
     });
-    refresh_window();
+    if toggle_compatibility {
+        toggle_compatibility_input();
+    } else {
+        refresh_window();
+    }
     if show_about {
         show_about_dialog();
     }

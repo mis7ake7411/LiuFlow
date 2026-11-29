@@ -687,11 +687,12 @@ fn app_command_message_ids_round_trip_without_accepting_unknown_ids() {
         (Command::OpenCustomDictionary, 8),
         (Command::SelectedCodesToText, 9),
         (Command::SelectedTextToCodes, 10),
+        (Command::ToggleCompatibilityInput, 11),
     ] {
         assert_eq!(command_message_id(command), id);
         assert_eq!(command_from_message_id(id), Some(command));
     }
-    for unknown_id in [0, 11] {
+    for unknown_id in [0, 12] {
         assert_eq!(command_from_message_id(unknown_id), None);
     }
 }
