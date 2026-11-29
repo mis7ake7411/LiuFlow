@@ -39,6 +39,7 @@ const ID_TOGGLE_CHARACTER_WIDTH: u32 = 4014;
 const ID_TOGGLE_WIDTH_SHORTCUT: u32 = 4015;
 const ID_TOGGLE_TYPING_SOUND: u32 = 4016;
 const ID_TOGGLE_COMPATIBILITY_INPUT: u32 = 4017;
+const ID_SHOW_ABOUT: u32 = 4018;
 const ID_SET_CANDIDATE_OPACITY_BASE: u32 = 4100;
 const ID_SET_CANDIDATE_OPACITY_LAST: u32 = 4110;
 const ID_SET_TYPING_SOUND_VOLUME_BASE: u32 = 4200;
@@ -67,6 +68,7 @@ pub(super) enum TrayCommand {
     ToggleTypingSound,
     SetTypingSoundVolume(i32),
     OpenCustomDictionary,
+    About,
     Exit,
 }
 
@@ -405,7 +407,7 @@ fn append_menu_entry(menu: HMENU, entry: MenuEntry) -> bool {
     added != 0
 }
 
-fn menu_entries(state: MenuState) -> [MenuEntry; 20] {
+fn menu_entries(state: MenuState) -> [MenuEntry; 21] {
     let toggle_label = if state.enabled {
         "停用 LiuFlow"
     } else {
@@ -466,6 +468,7 @@ fn menu_entries(state: MenuState) -> [MenuEntry; 20] {
             state.display_options.show_pronunciation,
         ),
         MenuEntry::item("編輯自定詞庫", ID_OPEN_CUSTOM_DICTIONARY, false),
+        MenuEntry::item("關於 LiuFlow", ID_SHOW_ABOUT, false),
         MenuEntry::separator(),
         MenuEntry::item("退出", ID_EXIT, false),
     ]
@@ -573,6 +576,7 @@ pub(super) fn command_from_menu_id(id: u32) -> Option<TrayCommand> {
             TrayCommand::SetTypingSoundVolume(((id - ID_SET_TYPING_SOUND_VOLUME_BASE) * 10) as i32),
         ),
         ID_OPEN_CUSTOM_DICTIONARY => Some(TrayCommand::OpenCustomDictionary),
+        ID_SHOW_ABOUT => Some(TrayCommand::About),
         ID_EXIT => Some(TrayCommand::Exit),
         _ => None,
     }

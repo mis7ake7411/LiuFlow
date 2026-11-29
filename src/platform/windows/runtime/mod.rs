@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     mem::{size_of, zeroed},
     path::{Path, PathBuf},
     ptr::null,
@@ -243,8 +243,25 @@ pub(super) struct Runtime {
     pub(super) settings_warning: Option<String>,
 }
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 thread_local! {
     pub(super) static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
+    static ABOUT_DIALOG_OPEN: Cell<bool> = const { Cell::new(false) };
+}
+
+struct AboutDialogGuard;
+
+impl AboutDialogGuard {
+    fn enter() -> Option<Self> {
+        ABOUT_DIALOG_OPEN.with(|open| if open.replace(true) { None } else { Some(Self) })
+    }
+}
+
+impl Drop for AboutDialogGuard {
+    fn drop(&mut self) {
+        ABOUT_DIALOG_OPEN.with(|open| open.set(false));
+    }
 }
 
 fn dictionary_path_from(executable: &Path, supplied_path: Option<PathBuf>) -> PathBuf {
@@ -1068,6 +1085,27 @@ unsafe fn create_control(
     }
 }
 
+fn about_status() -> String {
+    format!("LiuFlow {APP_VERSION}")
+}
+
+fn show_about_dialog() {
+    let Some(_guard) = AboutDialogGuard::enter() else {
+        return;
+    };
+    let message = wide(&format!("{}\nWindows 中文輸入輔助工具。", about_status()));
+    let title = wide("關於 LiuFlow");
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            0,
+            message.as_ptr(),
+            title.as_ptr(),
+            windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
+                | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
+        );
+    }
+}
+
 unsafe fn show_message(message: &str, title: &str) {
     let message = wide(message);
     let title = wide(title);
@@ -1558,7 +1596,7 @@ fn execute_command(command: Command) {
         runtime.target = None;
         match command {
             Command::About => {
-                runtime.status = "LiuFlow 0.1.0".to_owned();
+                runtime.status = about_status();
                 show_about = true;
             }
             Command::ShortWindow | Command::LongWindow => {
@@ -1605,9 +1643,7 @@ fn execute_command(command: Command) {
     });
     refresh_window();
     if show_about {
-        unsafe {
-            show_message("LiuFlow 0.1.0\nWindows 中文輸入輔助工具。", "關於 LiuFlow");
-        }
+        show_about_dialog();
     }
     if open_custom_dictionary {
         open_custom_dictionary_editor();
@@ -1657,6 +1693,7 @@ fn dispatch_tray_command(command: TrayCommand, window: HWND) {
         TrayCommand::ToggleTypingSound => toggle_typing_sound(),
         TrayCommand::SetTypingSoundVolume(percent) => set_typing_sound_volume(percent),
         TrayCommand::OpenCustomDictionary => open_custom_dictionary_editor(),
+        TrayCommand::About => show_about_dialog(),
         TrayCommand::Exit => request_exit(window),
     }
 }

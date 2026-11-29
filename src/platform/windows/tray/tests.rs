@@ -1,7 +1,8 @@
 use super::*;
 use liuflow::core::width::CharacterWidth;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetMenuItemCount, GetMenuState, GetMenuStringW, GetSubMenu, IsMenu, MF_BYCOMMAND, MF_CHECKED,
+    GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW, GetSubMenu, IsMenu,
+    MF_BYCOMMAND, MF_CHECKED, MF_DISABLED, MF_GRAYED,
 };
 
 fn menu_state() -> MenuState {
@@ -81,6 +82,10 @@ fn tray_menu_ids_map_to_distinct_tray_actions() {
         Some(TrayCommand::ToggleWidthShortcut)
     );
     assert_eq!(command_from_menu_id(ID_EXIT), Some(TrayCommand::Exit));
+    assert_eq!(
+        command_from_menu_id(ID_SHOW_ABOUT),
+        Some(TrayCommand::About)
+    );
     assert_eq!(
         command_from_menu_id(ID_TOGGLE_TYPING_SOUND),
         Some(TrayCommand::ToggleTypingSound)
@@ -279,6 +284,48 @@ fn custom_dictionary_menu_item_is_present_before_exit_and_maps_to_its_action() {
 
     assert_eq!(entries[custom_dictionary_index].label, "編輯自定詞庫");
     assert!(custom_dictionary_index < exit_index);
+}
+
+#[test]
+fn native_about_menu_item_is_after_custom_dictionary_before_exit_and_always_enabled() {
+    for enabled in [true, false] {
+        let menu = build_context_menu(MenuState {
+            enabled,
+            ..menu_state()
+        })
+        .expect("native menu should be created");
+        let item_count = unsafe { GetMenuItemCount(menu.handle()) };
+        let item_id_at = |position| unsafe { GetMenuItemID(menu.handle(), position) };
+        let find_position = |id| (0..item_count).find(|position| item_id_at(*position) == id);
+        let custom_dictionary_position = find_position(ID_OPEN_CUSTOM_DICTIONARY)
+            .expect("native custom dictionary item should be present");
+        let about_position = find_position(ID_SHOW_ABOUT).expect("native About item should exist");
+        let exit_position = find_position(ID_EXIT).expect("native exit item should be present");
+
+        assert!(
+            custom_dictionary_position < about_position && about_position < exit_position,
+            "native menu order should be custom dictionary, About, then exit"
+        );
+
+        let native_state = unsafe { GetMenuState(menu.handle(), ID_SHOW_ABOUT, MF_BYCOMMAND) };
+        assert_eq!(native_state & (MF_DISABLED | MF_GRAYED), 0);
+
+        let mut native_label = [0u16; 64];
+        let label_length = unsafe {
+            GetMenuStringW(
+                menu.handle(),
+                ID_SHOW_ABOUT,
+                native_label.as_mut_ptr(),
+                native_label.len() as i32,
+                MF_BYCOMMAND,
+            )
+        };
+        assert_eq!(
+            String::from_utf16(&native_label[..label_length as usize])
+                .expect("native About label should be valid UTF-16"),
+            "關於 LiuFlow"
+        );
+    }
 }
 
 #[test]
