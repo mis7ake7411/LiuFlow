@@ -1,5 +1,7 @@
 use std::mem::{size_of, zeroed};
 
+use windows_sys::Win32::Foundation::{POINT, RECT};
+
 use super::{
     DEFAULT_POPUP_WIDTH, DEFAULT_ZOOM_STEPS, DeleteObject, DisplayOptions, GetObjectW,
     GetStockObject, HFONT, HGDIOBJ, LOGFONTW, LONG_POPUP_WIDTH, MAX_ZOOM_STEPS, MIN_ZOOM_STEPS,
@@ -116,6 +118,141 @@ fn popup_geometry_scales_short_width_and_text_area_together() {
         popup_geometry(LONG_POPUP_WIDTH, MAX_ZOOM_STEPS).popup_width,
         1500
     );
+}
+
+fn placement_geometry(
+    width: i32,
+    height: i32,
+    cursor_offset_x: i32,
+    cursor_offset_y: i32,
+) -> super::PopupGeometry {
+    super::PopupGeometry {
+        popup_width: width,
+        popup_height: height,
+        inset: 10,
+        cursor_offset_x,
+        cursor_offset_y,
+        label_width: width.saturating_sub(20).max(1),
+        label_height: height.saturating_sub(20).max(1),
+    }
+}
+
+fn test_work_area(left: i32, top: i32, right: i32, bottom: i32) -> super::WorkArea {
+    super::WorkArea::from_rect(RECT {
+        left,
+        top,
+        right,
+        bottom,
+    })
+    .expect("test work area should have positive dimensions")
+}
+
+#[test]
+fn popup_position_keeps_the_lower_right_anchor_and_flips_at_each_edge_and_corner() {
+    let area = test_work_area(0, 0, 2560, 1392);
+    let geometry = super::cap_popup_geometry(placement_geometry(120, 70, 12, 18), area);
+    let cases = [
+        (POINT { x: 600, y: 300 }, (612, 318)),
+        (POINT { x: 0, y: 500 }, (12, 518)),
+        (POINT { x: 500, y: 0 }, (512, 18)),
+        (POINT { x: 2559, y: 500 }, (2427, 518)),
+        (POINT { x: 500, y: 1391 }, (512, 1303)),
+        (POINT { x: 0, y: 0 }, (12, 18)),
+        (POINT { x: 2559, y: 0 }, (2427, 18)),
+        (POINT { x: 0, y: 1391 }, (12, 1303)),
+        (POINT { x: 2559, y: 1391 }, (2427, 1303)),
+    ];
+
+    for (point, expected) in cases {
+        let position = super::popup_position(point, geometry, Some(area));
+        assert_eq!(
+            (position.x, position.y),
+            expected,
+            "point=({}, {})",
+            point.x,
+            point.y
+        );
+    }
+}
+
+#[test]
+fn popup_position_respects_negative_monitor_origin_and_reserved_taskbar_space() {
+    let area = test_work_area(-1920, -1080, 0, -40);
+    let geometry = super::cap_popup_geometry(placement_geometry(120, 70, 12, 18), area);
+    let position = super::popup_position(POINT { x: -10, y: -50 }, geometry, Some(area));
+
+    assert_eq!((position.x, position.y), (-142, -138));
+    assert_eq!(position.x + geometry.popup_width, -22);
+    assert_eq!(position.y + geometry.popup_height, -68);
+}
+
+#[test]
+fn work_area_caps_zoomed_popup_before_text_measurement_and_keeps_tiny_content_nonempty() {
+    let area = test_work_area(0, 0, 700, 500);
+    let zoomed = popup_geometry(LONG_POPUP_WIDTH, MAX_ZOOM_STEPS);
+    let capped = super::cap_popup_geometry(zoomed, area);
+
+    assert_eq!((capped.popup_width, capped.popup_height), (700, 500));
+    assert_eq!((capped.label_width, capped.label_height), (640, 440));
+    let fitted = super::fit_popup_geometry(capped, i32::MAX, i32::MAX);
+    assert_eq!((fitted.popup_width, fitted.popup_height), (700, 500));
+    assert_eq!((fitted.label_width, fitted.label_height), (640, 440));
+
+    let tiny = test_work_area(10, 20, 13, 22);
+    let capped = super::cap_popup_geometry(placement_geometry(120, 70, 12, 18), tiny);
+    assert_eq!((capped.popup_width, capped.popup_height), (3, 2));
+    assert_eq!(capped.inset, 0);
+    assert_eq!((capped.label_width, capped.label_height), (3, 2));
+    let fitted = super::fit_popup_geometry(capped, i32::MAX, i32::MAX);
+    assert_eq!((fitted.popup_width, fitted.popup_height), (3, 2));
+    assert_eq!((fitted.label_width, fitted.label_height), (3, 2));
+}
+
+#[test]
+fn invalid_or_unknown_work_area_keeps_offsets_and_uses_saturating_coordinates() {
+    assert!(
+        super::WorkArea::from_rect(RECT {
+            left: 100,
+            top: 20,
+            right: 99,
+            bottom: 80,
+        })
+        .is_none()
+    );
+
+    let geometry = placement_geometry(120, 70, 12, 18);
+    let point = POINT { x: 50, y: 60 };
+    let position = super::popup_position(point, geometry, None);
+    assert_eq!((position.x, position.y), (62, 78));
+
+    let near_limits = super::popup_position(
+        POINT {
+            x: i32::MAX - 1,
+            y: i32::MIN,
+        },
+        geometry,
+        None,
+    );
+    assert_eq!((near_limits.x, near_limits.y), (i32::MAX, i32::MIN + 18));
+}
+
+#[test]
+fn popup_position_uses_capped_dimensions_and_wide_arithmetic_near_coordinate_limits() {
+    let area = test_work_area(i32::MAX - 100, i32::MIN, i32::MAX, i32::MIN + 100);
+    let geometry = super::cap_popup_geometry(placement_geometry(120, 70, 12, 18), area);
+    let position = super::popup_position(
+        POINT {
+            x: i32::MAX - 1,
+            y: i32::MIN,
+        },
+        geometry,
+        Some(area),
+    );
+
+    assert_eq!((position.x, position.y), (i32::MAX - 100, i32::MIN + 18));
+    assert_eq!((geometry.popup_width, geometry.popup_height), (100, 70));
+    assert!(i64::from(position.x) + i64::from(geometry.popup_width) <= i64::from(area.right));
+    assert!(i64::from(position.y) + i64::from(geometry.popup_height) <= i64::from(area.bottom));
 }
 
 #[test]
@@ -529,6 +666,65 @@ impl Drop for HiddenCandidateLabel {
             }
         }
     }
+}
+
+#[test]
+fn hidden_popup_uses_the_monitor_work_area_without_becoming_visible() {
+    let initial_area = super::work_area_for_point(POINT { x: 0, y: 0 })
+        .expect("nearest monitor should expose a valid work area");
+    let edge_point = POINT {
+        x: initial_area.right - 1,
+        y: initial_area.bottom - 1,
+    };
+    let area = super::work_area_for_point(edge_point)
+        .expect("monitor under the synthetic edge point should expose a work area");
+    let geometry = super::cap_popup_geometry(placement_geometry(120, 70, 12, 18), area);
+    let position = super::popup_position(edge_point, geometry, Some(area));
+    let fixture = HiddenCandidateLabel::new();
+    assert_eq!(
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(fixture.window) },
+        0
+    );
+
+    assert_ne!(
+        unsafe {
+            super::SetWindowPos(
+                fixture.window,
+                0,
+                position.x,
+                position.y,
+                geometry.popup_width,
+                geometry.popup_height,
+                super::SWP_NOACTIVATE | super::SWP_NOZORDER,
+            )
+        },
+        0
+    );
+    assert_ne!(
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() },
+        fixture.window,
+        "hidden positioning must not activate the candidate window"
+    );
+
+    let mut rect: RECT = unsafe { zeroed() };
+    assert_ne!(
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(fixture.window, &mut rect)
+        },
+        0
+    );
+    assert_eq!((rect.left, rect.top), (position.x, position.y));
+    assert_eq!(
+        (rect.right - rect.left, rect.bottom - rect.top),
+        (geometry.popup_width, geometry.popup_height)
+    );
+    assert!(rect.left >= area.left && rect.top >= area.top);
+    assert!(rect.right <= area.right && rect.bottom <= area.bottom);
+    assert_eq!(
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(fixture.window) },
+        0,
+        "test positioning must leave the candidate window hidden"
+    );
 }
 
 #[test]

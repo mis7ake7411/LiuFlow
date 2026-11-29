@@ -4,7 +4,8 @@ use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, POINT, RECT},
     Graphics::Gdi::{
         CreateFontIndirectW, DT_CALCRECT, DT_SINGLELINE, DT_WORDBREAK, DeleteObject, DrawTextW,
-        GetDC, GetObjectW, GetStockObject, HDC, HFONT, HGDIOBJ, LOGFONTW, ReleaseDC, SYSTEM_FONT,
+        GetDC, GetMonitorInfoW, GetObjectW, GetStockObject, HDC, HFONT, HGDIOBJ, LOGFONTW,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SYSTEM_FONT,
         SelectObject,
     },
     UI::WindowsAndMessaging::{
@@ -57,6 +58,36 @@ struct PopupGeometry {
     label_height: i32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WorkArea {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl WorkArea {
+    fn from_rect(rect: RECT) -> Option<Self> {
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return None;
+        }
+        Some(Self {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        })
+    }
+
+    fn width(self) -> i64 {
+        i64::from(self.right) - i64::from(self.left)
+    }
+
+    fn height(self) -> i64 {
+        i64::from(self.bottom) - i64::from(self.top)
+    }
+}
+
 fn popup_geometry(base_width: i32, zoom_steps: i32) -> PopupGeometry {
     let zoom_steps = zoom_steps.clamp(MIN_ZOOM_STEPS, MAX_ZOOM_STEPS);
     let popup_width = scale_dimension(base_width, zoom_steps);
@@ -71,6 +102,72 @@ fn popup_geometry(base_width: i32, zoom_steps: i32) -> PopupGeometry {
         label_width: popup_width - 2 * inset,
         label_height: popup_height - 2 * inset,
     }
+}
+
+fn work_area_for_point(point: POINT) -> Option<WorkArea> {
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    if monitor == 0 {
+        return None;
+    }
+
+    let mut monitor_info: MONITORINFO = unsafe { zeroed() };
+    monitor_info.cbSize = size_of::<MONITORINFO>() as u32;
+    if unsafe { GetMonitorInfoW(monitor, &mut monitor_info) } == 0 {
+        return None;
+    }
+    WorkArea::from_rect(monitor_info.rcWork)
+}
+
+fn cap_popup_geometry(mut maximum: PopupGeometry, area: WorkArea) -> PopupGeometry {
+    maximum.popup_width = i64::from(maximum.popup_width.max(1)).min(area.width()) as i32;
+    maximum.popup_height = i64::from(maximum.popup_height.max(1)).min(area.height()) as i32;
+
+    let max_inset = ((maximum.popup_width - 1) / 2).min((maximum.popup_height - 1) / 2);
+    maximum.inset = maximum.inset.clamp(0, max_inset);
+    maximum.label_width = maximum.popup_width - maximum.inset * 2;
+    maximum.label_height = maximum.popup_height - maximum.inset * 2;
+    maximum
+}
+
+fn popup_position(point: POINT, geometry: PopupGeometry, work_area: Option<WorkArea>) -> POINT {
+    let Some(area) = work_area else {
+        return POINT {
+            x: point.x.saturating_add(geometry.cursor_offset_x),
+            y: point.y.saturating_add(geometry.cursor_offset_y),
+        };
+    };
+
+    POINT {
+        x: place_popup_axis(
+            point.x,
+            geometry.cursor_offset_x,
+            geometry.popup_width,
+            area.left,
+            area.right,
+        ),
+        y: place_popup_axis(
+            point.y,
+            geometry.cursor_offset_y,
+            geometry.popup_height,
+            area.top,
+            area.bottom,
+        ),
+    }
+}
+
+fn place_popup_axis(cursor: i32, offset: i32, popup_size: i32, minimum: i32, maximum: i32) -> i32 {
+    let minimum = i64::from(minimum);
+    let maximum = i64::from(maximum) - i64::from(popup_size);
+    let preferred = i64::from(cursor) + i64::from(offset);
+    if preferred >= minimum && preferred <= maximum {
+        return preferred as i32;
+    }
+
+    let flipped = i64::from(cursor) - i64::from(offset) - i64::from(popup_size);
+    if flipped >= minimum && flipped <= maximum {
+        return flipped as i32;
+    }
+    preferred.clamp(minimum, maximum) as i32
 }
 
 fn scale_dimension(value: i32, zoom_steps: i32) -> i32 {
@@ -382,30 +479,45 @@ pub(super) fn refresh(runtime: &Runtime) {
         return;
     };
 
-    let maximum = popup_geometry(runtime.candidate_width, runtime.candidate_zoom_steps);
+    let mut maximum = popup_geometry(runtime.candidate_width, runtime.candidate_zoom_steps);
     let lines = composition_lines(&runtime.engine, runtime.display_options);
     let text = lines.join("\r\n");
     let wide_text = wide(&text);
     unsafe {
         SetWindowTextW(runtime.candidate_label, wide_text.as_ptr());
     }
+
+    let mut point: POINT = unsafe { zeroed() };
+    let has_cursor =
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) != 0 };
+    let work_area = if has_cursor {
+        work_area_for_point(point)
+    } else {
+        None
+    };
+    if let Some(area) = work_area {
+        maximum = cap_popup_geometry(maximum, area);
+    }
+
     let geometry =
         fit_geometry_to_label_text(runtime.candidate_label, &wide_text, maximum).unwrap_or(maximum);
     resize_label(runtime, geometry);
 
-    let mut point: POINT = unsafe { zeroed() };
-    unsafe {
-        if windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) != 0 {
+    if has_cursor {
+        let position = popup_position(point, geometry, work_area);
+        unsafe {
             SetWindowPos(
                 runtime.candidate_window,
                 HWND_TOPMOST,
-                point.x + geometry.cursor_offset_x,
-                point.y + geometry.cursor_offset_y,
+                position.x,
+                position.y,
                 geometry.popup_width,
                 geometry.popup_height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-        } else {
+        }
+    } else {
+        unsafe {
             SetWindowPos(
                 runtime.candidate_window,
                 HWND_TOPMOST,
