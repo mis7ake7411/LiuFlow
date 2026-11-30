@@ -8,10 +8,6 @@ mod dictionary;
 mod engine;
 #[path = "core/exclusions.rs"]
 mod exclusions;
-#[path = "../src/core/phonetic/mod.rs"]
-mod phonetic;
-#[path = "core/phonetic.rs"]
-mod phonetic_tests;
 #[path = "core/pinyin.rs"]
 mod pinyin;
 #[path = "core/settings.rs"]

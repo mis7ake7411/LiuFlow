@@ -1,4 +1,4 @@
-use super::phonetic::PhoneticComposition;
+use super::PhoneticComposition;
 
 #[test]
 fn keys_normalize_by_category_and_replacing_a_group_keeps_one_key() {

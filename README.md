@@ -162,7 +162,7 @@ cargo build --locked --release
 ```bash
 bash scripts/setup-rust-linux.sh
 source scripts/use-rust-linux.sh
-cargo test --no-default-features --test core
+cargo test --no-default-features --lib --test core
 cargo check --target x86_64-unknown-linux-gnu --lib
 ```
 

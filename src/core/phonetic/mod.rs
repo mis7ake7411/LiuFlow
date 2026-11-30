@@ -104,3 +104,6 @@ fn is_final_key(key: char) -> bool {
 fn is_tone_key(key: char) -> bool {
     "6347".contains(key)
 }
+
+#[cfg(test)]
+mod tests;
