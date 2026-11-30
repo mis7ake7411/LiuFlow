@@ -223,7 +223,7 @@ impl Engine {
                 .as_deref()
                 .or_else(|| self.dictionary.lookup(seed_code));
         }
-        if is_reserved_prefix(code) {
+        if is_reserved_prefix(code) && code != ",,," {
             return None;
         }
         self.dictionary.lookup(code)
@@ -360,13 +360,13 @@ impl Engine {
         if self.code.is_none() {
             return Action::PassThrough;
         }
-        if self.code.as_deref().is_some_and(is_reserved_prefix) {
-            return Action::Updated;
-        }
         let candidate = self
             .visible_candidates()
             .and_then(|candidates| candidates.first())
             .cloned();
+        if candidate.is_none() && self.code.as_deref().is_some_and(is_reserved_prefix) {
+            return Action::Updated;
+        }
         self.clear_composition();
         candidate
             .map(|candidate| Action::Commit(self.output_text(candidate)))
@@ -374,18 +374,12 @@ impl Engine {
     }
 
     fn commit_visible_candidate(&mut self, index: usize) -> Action {
-        let same_sound_query = self.query_kind() == QueryKind::SameSound;
-        if self.code.as_deref().is_some_and(is_reserved_prefix)
-            && !(same_sound_query && self.pinyin_dictionary.is_some())
-        {
-            return Action::Updated;
-        }
         let Some(candidate) = self
             .visible_candidates()
             .and_then(|candidates| candidates.get(index))
             .cloned()
         else {
-            return if same_sound_query {
+            return if self.code.as_deref().is_some_and(is_reserved_prefix) {
                 Action::Updated
             } else {
                 Action::PassThrough

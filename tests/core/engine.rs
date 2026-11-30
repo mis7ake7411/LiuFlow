@@ -1362,6 +1362,83 @@ fn unfinished_comma_prefix_remains_reserved_and_is_not_committed() {
     assert_eq!(engine.code(), Some(",,,"));
 }
 
+#[test]
+fn bare_comma_prefix_candidates_support_space_and_numbered_selection() {
+    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{",,,":["《","«"]}}"#)
+        .expect("test dictionary should load");
+    let mut engine = Engine::new(dictionary);
+    engine.set_enabled(true);
+
+    for (key, expected) in [
+        (Key::Space, "《"),
+        (Key::Digit(0), "《"),
+        (Key::Digit(1), "«"),
+    ] {
+        assert_eq!(type_code(&mut engine, ",,,"), Action::Updated);
+        assert_eq!(engine.candidates().unwrap(), ["《", "«"]);
+        assert_eq!(engine.process(key), Action::Commit(expected.to_owned()));
+        assert_eq!(engine.code(), None);
+    }
+
+    type_code(&mut engine, ",,,");
+
+    assert_eq!(engine.process(Key::Digit(2)), Action::Updated);
+    assert_eq!(engine.code(), Some(",,,"));
+    assert_eq!(engine.process(Key::Enter), Action::Updated);
+    assert_eq!(engine.process(Key::NextPage), Action::Updated);
+    assert_eq!(engine.code(), Some(",,,"));
+}
+
+#[test]
+fn bare_comma_prefix_with_empty_candidates_stays_reserved() {
+    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{",,,":[]}}"#)
+        .expect("test dictionary should load");
+    let mut engine = Engine::new(dictionary);
+    engine.set_enabled(true);
+    type_code(&mut engine, ",,,");
+
+    assert!(
+        engine
+            .candidates()
+            .is_some_and(|candidates| candidates.is_empty())
+    );
+    for key in [
+        Key::Space,
+        Key::Digit(0),
+        Key::Digit(1),
+        Key::Enter,
+        Key::NextPage,
+    ] {
+        assert_eq!(engine.process(key), Action::Updated, "{key:?}");
+        assert_eq!(engine.code(), Some(",,,"), "{key:?}");
+    }
+}
+
+#[test]
+fn bare_comma_prefix_keeps_commands_and_restores_candidates_after_unknown_suffix() {
+    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{",,,":["《","«"]}}"#)
+        .expect("test dictionary should load");
+    let mut engine = Engine::new(dictionary);
+    engine.set_enabled(true);
+    assert_eq!(
+        type_code(&mut engine, ",,,s"),
+        Action::Command(Command::ShortWindow)
+    );
+    assert_eq!(engine.code(), None);
+
+    type_code(&mut engine, ",,,q");
+    assert_eq!(engine.candidates(), None);
+    assert_eq!(engine.process(Key::Space), Action::Updated);
+    assert_eq!(engine.process(Key::Digit(0)), Action::Updated);
+    assert_eq!(engine.code(), Some(",,,q"));
+
+    assert_eq!(engine.process(Key::Backspace), Action::Updated);
+    assert_eq!(engine.code(), Some(",,,"));
+    assert_eq!(engine.candidates().unwrap(), ["《", "«"]);
+    assert_eq!(engine.process(Key::Escape), Action::Cancelled);
+    assert_eq!(engine.code(), None);
+}
+
 fn type_code(engine: &mut Engine, text: &str) -> Action {
     let mut action = Action::PassThrough;
     for character in text.chars() {

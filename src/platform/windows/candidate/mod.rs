@@ -378,7 +378,15 @@ pub(super) fn composition_lines(engine: &Engine, options: DisplayOptions) -> Vec
             }
         }
         QueryKind::Liu if engine.code().is_some_and(|code| code.starts_with(",,,")) => {
-            lines.push("保留命令；Esc 取消。".to_owned());
+            if engine
+                .visible_candidates()
+                .is_some_and(|candidates| !candidates.is_empty())
+            {
+                append_candidate_rows(&mut lines, engine, options);
+                lines.push("數字選字；空白選字；Esc 取消。".to_owned());
+            } else {
+                lines.push("保留命令；Esc 取消。".to_owned());
+            }
         }
         QueryKind::Liu => {
             if let Some(candidates) = engine.visible_candidates() {

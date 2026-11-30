@@ -438,7 +438,7 @@ fn zhuyin_lines_show_display_input_then_lookup_and_selection_hints() {
 
 #[test]
 fn unknown_reserved_command_never_prompts_to_submit_raw_code() {
-    let mut engine = candidate_engine(&[], false);
+    let mut engine = candidate_engine_for_code(",,,", &[], None);
     type_code(&mut engine, ",,,");
 
     let lines = composition_lines(&engine, DisplayOptions::default());
@@ -447,6 +447,40 @@ fn unknown_reserved_command_never_prompts_to_submit_raw_code() {
     assert!(lines.iter().any(|line| line.contains("保留命令")));
     assert!(lines.iter().any(|line| line.contains("Esc 取消")));
     assert!(!lines.iter().any(|line| line.contains("Enter")));
+}
+
+#[test]
+fn bare_comma_prefix_dictionary_candidates_show_selection_hints_in_order() {
+    let mut engine = candidate_engine_for_code(",,,", &["《", "«"], None);
+    type_code(&mut engine, ",,,");
+
+    let lines = composition_lines(&engine, DisplayOptions::default());
+
+    assert_eq!(lines[0], "字碼：,,,");
+    assert!(lines.iter().any(|line| line == "0. 《  簡:,,,"));
+    assert!(lines.iter().any(|line| line == "1. «  簡:,,,1"));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "數字選字；空白選字；Esc 取消。")
+    );
+    assert!(!lines.iter().any(|line| line.contains("保留命令")));
+    assert!(!lines.iter().any(|line| line.contains("Enter")));
+
+    let compact_lines = composition_lines(
+        &engine,
+        DisplayOptions {
+            show_short_code: false,
+            show_pronunciation: false,
+        },
+    );
+    assert!(compact_lines.iter().any(|line| line == "0. 《"));
+    assert!(compact_lines.iter().any(|line| line == "1. «"));
+    assert!(
+        compact_lines
+            .iter()
+            .any(|line| line == "數字選字；空白選字；Esc 取消。")
+    );
 }
 
 #[test]
