@@ -92,6 +92,17 @@ Backspace 可刪改，Esc 可取消。Enter 與短 Shift 不會將查詢命令�
 
 每筆送字結束後會一起寫入 `send_prepare`、`send_guard` 和 `send_input` 中實際執行的階段，請看各列的 `duration_us`。`send_sent` 是出列後成功送字的總耗時，已包含這三段。批次耗時可能涵蓋多筆送字。候選窗與網頁實際顯示文字的時刻由各自的繪製流程決定。
 
+如果打字碼時候選窗停頓，先找 `candidate_refresh_return`。一次更新達 16 毫秒時，後面會列出該次實際執行的階段。比較各列的 `duration_us` 就能看出時間花在哪裡。
+
+| 診斷事件 | 計時範圍 |
+| --- | --- |
+| `candidate_refresh_text_composition` | 產生字碼、候選列和提示文字，並轉為 Windows 使用的字串。 |
+| `candidate_refresh_label_text` | 檢查並更新候選窗控制項的文字。 |
+| `candidate_refresh_cursor_work_area_measure` | 取得游標與螢幕工作區，計算容納候選文字需要的尺寸。 |
+| `candidate_refresh_child_layout` | 核對並調整候選窗內文字控制項的尺寸與位置。 |
+| `candidate_refresh_popup_present` | 核對候選窗的位置、大小與顯示狀態，套用需要的變更或隱藏視窗。 |
+| `candidate_refresh_shown_diagnostic_pids` | 候選窗剛出現且有輸入目標時，為診斷記錄取得程序識別碼。 |
+
 ### 相容輸入
 
 在中文模式且目前有可組字欄位時，輸入 `,,,adapt` 可切換相容輸入；最後一個字母 t 會執行命令並清除組字。英文模式、停用、遊戲模式、排除程式或沒有可組字欄位時，命令不會觸發。

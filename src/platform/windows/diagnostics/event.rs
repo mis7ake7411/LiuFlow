@@ -11,6 +11,12 @@ pub(in crate::platform::windows) enum Event {
     SendBatchCandidateRefreshReturn,
     CandidateRefreshReturn,
     CandidateShown,
+    CandidateRefreshTextComposition,
+    CandidateRefreshLabelText,
+    CandidateRefreshCursorWorkAreaMeasure,
+    CandidateRefreshChildLayout,
+    CandidateRefreshPopupPresent,
+    CandidateRefreshShownDiagnosticPids,
 }
 
 impl Event {
@@ -60,6 +66,14 @@ impl Event {
             Self::SendBatchCandidateRefreshReturn => "send_batch_candidate_refresh_return",
             Self::CandidateRefreshReturn => "candidate_refresh_return",
             Self::CandidateShown => "candidate_shown",
+            Self::CandidateRefreshTextComposition => "candidate_refresh_text_composition",
+            Self::CandidateRefreshLabelText => "candidate_refresh_label_text",
+            Self::CandidateRefreshCursorWorkAreaMeasure => {
+                "candidate_refresh_cursor_work_area_measure"
+            }
+            Self::CandidateRefreshChildLayout => "candidate_refresh_child_layout",
+            Self::CandidateRefreshPopupPresent => "candidate_refresh_popup_present",
+            Self::CandidateRefreshShownDiagnosticPids => "candidate_refresh_shown_diagnostic_pids",
         }
     }
 }

@@ -1,22 +1,22 @@
 use std::{
     cell::RefCell,
     mem::{size_of, zeroed},
-    time::Instant,
 };
 
 use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, POINT, RECT},
     Graphics::Gdi::{
-        ClientToScreen, CreateFontIndirectW, DT_CALCRECT, DT_SINGLELINE, DT_WORDBREAK,
-        DeleteObject, DrawTextW, GetDC, GetDeviceCaps, GetMonitorInfoW, GetObjectW, GetStockObject,
-        HDC, HFONT, HGDIOBJ, LOGFONTW, LOGPIXELSX, LOGPIXELSY, MONITOR_DEFAULTTONEAREST,
-        MONITORINFO, MonitorFromPoint, ReleaseDC, SYSTEM_FONT, SelectObject,
+        ClientToScreen, CreateFontIndirectW, DT_CALCRECT, DT_WORDBREAK, DeleteObject, DrawTextW,
+        GetDC, GetDeviceCaps, GetMonitorInfoW, GetObjectW, GetStockObject, HDC, HFONT, HGDIOBJ,
+        LOGFONTW, LOGPIXELSX, LOGPIXELSY, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        ReleaseDC, SYSTEM_FONT, SelectObject,
     },
     UI::WindowsAndMessaging::{
         CreateWindowExW, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
-        IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-        SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow, WM_GETFONT, WM_SETFONT, WS_BORDER,
-        WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetWindowPos, SetWindowTextW,
+        ShowWindow, WM_GETFONT, WM_SETFONT, WS_BORDER, WS_CHILD, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     },
 };
 
@@ -25,6 +25,7 @@ use liuflow::core::engine::{Command, Engine, QueryKind};
 use super::runtime::{Runtime, wide};
 
 mod opacity;
+mod timing;
 pub(in crate::platform::windows) use opacity::set_opacity;
 
 pub(super) const DEFAULT_POPUP_WIDTH: i32 = 380;
@@ -388,49 +389,48 @@ fn resize_label_for_geometry(window: HWND, label: HWND, geometry: PopupGeometry)
     }
 }
 
-fn popup_rect_matches(
-    window: HWND,
-    geometry: PopupGeometry,
-    position: Option<POINT>,
-    require_topmost: bool,
-) -> bool {
-    let mut rect: RECT = unsafe { zeroed() };
-    if unsafe { GetWindowRect(window, &mut rect) } == 0
-        || rect.right - rect.left != geometry.popup_width
-        || rect.bottom - rect.top != geometry.popup_height
-    {
-        return false;
-    }
-    if let Some(position) = position {
-        if rect.left != position.x || rect.top != position.y {
-            return false;
-        }
-    }
-    if require_topmost
-        && unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } & WS_EX_TOPMOST as isize == 0
-    {
-        return false;
-    }
-    true
-}
-
-fn position_popup_if_needed(
-    window: HWND,
-    position: Option<POINT>,
-    geometry: PopupGeometry,
-) -> bool {
-    if popup_rect_matches(window, geometry, position, position.is_some()) {
+fn present_popup_if_needed(window: HWND, position: Option<POINT>, geometry: PopupGeometry) -> bool {
+    let mut current_rect: RECT = unsafe { zeroed() };
+    let has_rect = unsafe { GetWindowRect(window, &mut current_rect) != 0 };
+    let visible = unsafe { IsWindowVisible(window) != 0 };
+    let is_topmost = position.is_some()
+        && unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } & WS_EX_TOPMOST as isize != 0;
+    let size_matches = has_rect
+        && current_rect.right - current_rect.left == geometry.popup_width
+        && current_rect.bottom - current_rect.top == geometry.popup_height;
+    let position_matches = position.is_none_or(|position| {
+        has_rect && current_rect.left == position.x && current_rect.top == position.y
+    });
+    let topmost_matches = position.is_none() || is_topmost;
+    let matches = size_matches && position_matches && topmost_matches;
+    if visible && matches {
         return false;
     }
 
-    let mut flags = SWP_NOACTIVATE;
+    let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if !visible {
+        flags |= SWP_SHOWWINDOW;
+    }
+    if size_matches {
+        flags |= SWP_NOSIZE;
+    }
     let (insert_after, x, y) = if let Some(position) = position {
-        (HWND_TOPMOST, position.x, position.y)
+        if position_matches {
+            flags |= SWP_NOMOVE;
+        }
+        if is_topmost {
+            flags |= SWP_NOZORDER;
+            (0, position.x, position.y)
+        } else {
+            (HWND_TOPMOST, position.x, position.y)
+        }
     } else {
+        // Without a cursor target, retain both the current position and Z order.
         flags |= SWP_NOMOVE | SWP_NOZORDER;
-        (HWND_TOPMOST, 0, 0)
+        (0, 0, 0)
     };
-    unsafe {
+
+    let placed = unsafe {
         SetWindowPos(
             window,
             insert_after,
@@ -440,7 +440,11 @@ fn position_popup_if_needed(
             geometry.popup_height,
             flags,
         ) != 0
+    };
+    if !placed {
+        set_popup_visibility_if_needed(window, true);
     }
+    placed
 }
 
 fn set_popup_visibility_if_needed(window: HWND, visible: bool) -> bool {
@@ -625,12 +629,18 @@ pub(super) fn refresh(runtime: &Runtime) {
     if runtime.candidate_window == 0 || runtime.candidate_label == 0 {
         return;
     }
-    let diagnostic_started = runtime
+    let mut diagnostic_timing = runtime
         .active_diagnostics()
-        .map(|session| (session.session_id(), Instant::now()));
+        .map(|session| timing::RefreshTiming::start(session.session_id()));
     let Some(_) = runtime.engine.code() else {
-        set_popup_visibility_if_needed(runtime.candidate_window, false);
-        observe_refresh_return(runtime, diagnostic_started);
+        timing::measure(
+            &mut diagnostic_timing,
+            timing::RefreshPhase::PopupPresent,
+            || {
+                set_popup_visibility_if_needed(runtime.candidate_window, false);
+            },
+        );
+        observe_refresh_return(runtime, diagnostic_timing);
         return;
     };
 
@@ -638,39 +648,70 @@ pub(super) fn refresh(runtime: &Runtime) {
         .active_diagnostics()
         .map(|_| unsafe { IsWindowVisible(runtime.candidate_window) != 0 });
 
-    let mut maximum = popup_geometry(runtime.candidate_width, runtime.candidate_zoom_steps);
-    let lines = composition_lines(&runtime.engine, runtime.display_options);
-    let text = lines.join("\r\n");
-    let wide_text = wide(&text);
-    set_label_text_if_changed(runtime.candidate_label, &wide_text);
+    let wide_text = timing::measure(
+        &mut diagnostic_timing,
+        timing::RefreshPhase::TextComposition,
+        || {
+            let lines = composition_lines(&runtime.engine, runtime.display_options);
+            let text = lines.join("\r\n");
+            wide(&text)
+        },
+    );
+    timing::measure(
+        &mut diagnostic_timing,
+        timing::RefreshPhase::LabelText,
+        || set_label_text_if_changed(runtime.candidate_label, &wide_text),
+    );
 
-    let mut point: POINT = unsafe { zeroed() };
-    let has_cursor =
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) != 0 };
-    let work_area = if has_cursor {
-        work_area_for_point(point)
-    } else {
-        None
-    };
-    if let Some(area) = work_area {
-        maximum = cap_popup_geometry(maximum, area);
-    }
-
-    let geometry =
-        fit_geometry_for_refresh(runtime.candidate_label, &wide_text, maximum, work_area);
-    resize_label(runtime, geometry);
-    let position = has_cursor.then(|| popup_position(point, geometry, work_area));
-    position_popup_if_needed(runtime.candidate_window, position, geometry);
-    set_popup_visibility_if_needed(runtime.candidate_window, true);
+    let (point, has_cursor, work_area, geometry) = timing::measure(
+        &mut diagnostic_timing,
+        timing::RefreshPhase::CursorWorkAreaMeasure,
+        || {
+            let mut maximum = popup_geometry(runtime.candidate_width, runtime.candidate_zoom_steps);
+            let mut point: POINT = unsafe { zeroed() };
+            let has_cursor = unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) != 0
+            };
+            let work_area = if has_cursor {
+                work_area_for_point(point)
+            } else {
+                None
+            };
+            if let Some(area) = work_area {
+                maximum = cap_popup_geometry(maximum, area);
+            }
+            let geometry =
+                fit_geometry_for_refresh(runtime.candidate_label, &wide_text, maximum, work_area);
+            (point, has_cursor, work_area, geometry)
+        },
+    );
+    timing::measure(
+        &mut diagnostic_timing,
+        timing::RefreshPhase::ChildLayout,
+        || resize_label(runtime, geometry),
+    );
+    timing::measure(
+        &mut diagnostic_timing,
+        timing::RefreshPhase::PopupPresent,
+        || {
+            let position = has_cursor.then(|| popup_position(point, geometry, work_area));
+            present_popup_if_needed(runtime.candidate_window, position, geometry);
+        },
+    );
 
     if let (Some(was_visible), Some(session)) = (previous_visibility, runtime.active_diagnostics())
     {
         let is_visible = unsafe { IsWindowVisible(runtime.candidate_window) != 0 };
         if super::diagnostics::instrumentation::candidate_shown_transition(was_visible, is_visible)
         {
-            let (foreground_pid, focus_pid) = runtime
-                .target
-                .map_or((None, None), |target| target.diagnostic_process_ids());
+            let process_ids = runtime.target.map(|target| {
+                timing::measure(
+                    &mut diagnostic_timing,
+                    timing::RefreshPhase::ShownDiagnosticPids,
+                    || target.diagnostic_process_ids(),
+                )
+            });
+            let (foreground_pid, focus_pid) = process_ids.unwrap_or((None, None));
             session.observe(
                 super::diagnostics::Event::CandidateShown,
                 foreground_pid,
@@ -679,25 +720,27 @@ pub(super) fn refresh(runtime: &Runtime) {
             );
         }
     }
-    observe_refresh_return(runtime, diagnostic_started);
+    observe_refresh_return(runtime, diagnostic_timing);
 }
 
-fn observe_refresh_return(runtime: &Runtime, diagnostic_started: Option<(u64, Instant)>) {
-    let Some((session_id, started)) = diagnostic_started else {
+fn observe_refresh_return(runtime: &Runtime, diagnostic_timing: Option<timing::RefreshTiming>) {
+    let Some(diagnostic_timing) = diagnostic_timing else {
         return;
     };
     let Some(session) = runtime
         .active_diagnostics()
-        .filter(|session| session.session_id() == session_id)
+        .filter(|session| session.session_id() == diagnostic_timing.session_id())
     else {
         return;
     };
+    let total = diagnostic_timing.elapsed();
     session.observe(
         super::diagnostics::Event::CandidateRefreshReturn,
         None,
         None,
-        started.elapsed(),
+        total,
     );
+    diagnostic_timing.observe_phases(session, total);
 }
 
 fn fit_popup_geometry(
@@ -841,66 +884,36 @@ unsafe fn measure_static_text_in_dc(
     text_length: usize,
     maximum_width: i32,
 ) -> Option<(i32, i32)> {
-    let mut natural_width = 0;
-    let mut line_start = 0;
-    let mut cursor = 0;
-    while cursor <= text_length {
-        if cursor == text_length || text[cursor] == b'\r' as u16 || text[cursor] == b'\n' as u16 {
-            if cursor > line_start {
-                let line_length = i32::try_from(cursor - line_start).ok()?;
-                let mut bounds = RECT {
-                    left: 0,
-                    top: 0,
-                    right: maximum_width,
-                    bottom: 0,
-                };
-                let drawn = unsafe {
-                    DrawTextW(
-                        device_context,
-                        text[line_start..cursor].as_ptr(),
-                        line_length,
-                        &mut bounds,
-                        DT_CALCRECT | DT_SINGLELINE,
-                    )
-                };
-                if drawn <= 0 {
-                    return None;
-                }
-                natural_width = natural_width.max(bounds.right);
-            }
-
-            if cursor < text_length
-                && text[cursor] == b'\r' as u16
-                && cursor + 1 < text_length
-                && text[cursor + 1] == b'\n' as u16
-            {
-                cursor += 1;
-            }
-            line_start = cursor + 1;
-        }
-        cursor += 1;
-    }
-
-    let content_width = natural_width.max(1).min(maximum_width.max(1));
-    let mut bounds = RECT {
-        left: 0,
-        top: 0,
-        right: content_width,
-        bottom: 0,
+    let length = i32::try_from(text_length).ok()?;
+    let measure = |width, flags| {
+        let mut bounds = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: 0,
+        };
+        let height = unsafe {
+            DrawTextW(
+                device_context,
+                text.as_ptr(),
+                length,
+                &mut bounds,
+                DT_CALCRECT | flags,
+            )
+        };
+        (height > 0 && bounds.bottom > 0).then_some(bounds)
     };
-    let drawn = unsafe {
-        DrawTextW(
-            device_context,
-            text.as_ptr(),
-            i32::try_from(text_length).ok()?,
-            &mut bounds,
-            DT_CALCRECT | DT_WORDBREAK,
-        )
+
+    // DrawText measures all explicit lines together. Only constrained text
+    // needs another pass to calculate the wrapped height.
+    let natural = measure(0, 0)?;
+    let width = natural.right.max(1).min(maximum_width);
+    let layout = if natural.right > maximum_width {
+        measure(width, DT_WORDBREAK)?
+    } else {
+        natural
     };
-    if drawn <= 0 || bounds.bottom <= 0 || bounds.right > maximum_width {
-        return None;
-    }
-    Some((content_width, bounds.bottom))
+    (layout.right <= maximum_width).then_some((width, layout.bottom))
 }
 
 #[cfg(test)]

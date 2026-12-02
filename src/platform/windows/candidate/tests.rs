@@ -714,6 +714,26 @@ impl Drop for HiddenCandidateLabel {
     }
 }
 
+fn popup_matches(
+    window: windows_sys::Win32::Foundation::HWND,
+    geometry: super::PopupGeometry,
+    position: Option<POINT>,
+) -> bool {
+    let mut rect: RECT = unsafe { zeroed() };
+    if unsafe { super::GetWindowRect(window, &mut rect) } == 0 {
+        return false;
+    }
+    let is_topmost = unsafe { super::GetWindowLongPtrW(window, super::GWL_EXSTYLE) }
+        & super::WS_EX_TOPMOST as isize
+        != 0;
+    let size_matches = rect.right - rect.left == geometry.popup_width
+        && rect.bottom - rect.top == geometry.popup_height;
+    let position_matches =
+        position.is_none_or(|position| rect.left == position.x && rect.top == position.y);
+    let topmost_matches = position.is_none() || is_topmost;
+    size_matches && position_matches && topmost_matches
+}
+
 #[test]
 fn hidden_popup_uses_the_monitor_work_area_without_becoming_visible() {
     let initial_area = super::work_area_for_point(POINT { x: 0, y: 0 })
@@ -794,6 +814,31 @@ fn default_candidate_font_changes_measured_height_with_zoom() {
         small < normal && normal < large,
         "expected increasing line heights, got {small}, {normal}, {large}"
     );
+}
+
+#[test]
+fn multiline_candidate_text_fits_at_its_exact_width_and_wraps_below_it() {
+    let popup = HiddenCandidateLabel::new();
+    let measure = |text: &str, width| {
+        super::measure_static_text(popup.label, &super::wide(text), width).unwrap()
+    };
+    let first = "字碼：ab";
+    let last = "1. 甲乙  簡:ab && xyz";
+    let text = format!("{first}\r\n\r\n{last}");
+    let (natural_width, natural_height) = measure(&text, 1_000);
+    assert_eq!(
+        natural_width,
+        measure(first, 1_000).0.max(measure(last, 1_000).0)
+    );
+    assert_eq!(natural_height, measure(first, 1_000).1 * 3);
+    assert_eq!(
+        measure(&text, natural_width),
+        (natural_width, natural_height)
+    );
+    let cap = natural_width - 1;
+    let (width, height) = measure(&text, cap);
+    assert_eq!(width, cap);
+    assert!(height > natural_height);
 }
 
 #[test]
@@ -1038,27 +1083,26 @@ fn native_label_resize_is_skipped_when_current_and_repaired_after_external_resiz
 }
 
 #[test]
-fn native_popup_position_is_skipped_when_current_and_repaired_after_external_move() {
+fn native_popup_presentation_is_skipped_when_current_and_repairs_external_changes() {
     let hidden = HiddenCandidateLabel::new();
     let geometry = popup_geometry(DEFAULT_POPUP_WIDTH, DEFAULT_ZOOM_STEPS);
     let position = POINT { x: 40, y: 60 };
 
-    assert!(super::position_popup_if_needed(
+    assert!(super::present_popup_if_needed(
         hidden.window,
         Some(position),
         geometry
     ));
-    assert!(!super::position_popup_if_needed(
+    assert_eq!(
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hidden.window) },
+        1
+    );
+    assert!(!super::present_popup_if_needed(
         hidden.window,
         Some(position),
         geometry
     ));
-    assert!(super::popup_rect_matches(
-        hidden.window,
-        geometry,
-        Some(position),
-        true
-    ));
+    assert!(popup_matches(hidden.window, geometry, Some(position)));
 
     assert_ne!(
         unsafe {
@@ -1074,23 +1118,13 @@ fn native_popup_position_is_skipped_when_current_and_repaired_after_external_mov
         },
         0
     );
-    assert!(!super::popup_rect_matches(
-        hidden.window,
-        geometry,
-        Some(position),
-        true
-    ));
-    assert!(super::position_popup_if_needed(
+    assert!(!popup_matches(hidden.window, geometry, Some(position)));
+    assert!(super::present_popup_if_needed(
         hidden.window,
         Some(position),
         geometry
     ));
-    assert!(super::popup_rect_matches(
-        hidden.window,
-        geometry,
-        Some(position),
-        true
-    ));
+    assert!(popup_matches(hidden.window, geometry, Some(position)));
 
     assert_ne!(
         unsafe {
@@ -1106,17 +1140,12 @@ fn native_popup_position_is_skipped_when_current_and_repaired_after_external_mov
         },
         0
     );
-    assert!(super::position_popup_if_needed(
+    assert!(super::present_popup_if_needed(
         hidden.window,
         Some(position),
         geometry
     ));
-    assert!(super::popup_rect_matches(
-        hidden.window,
-        geometry,
-        Some(position),
-        true
-    ));
+    assert!(popup_matches(hidden.window, geometry, Some(position)));
 }
 
 #[test]
@@ -1157,5 +1186,112 @@ fn cached_fit_remeasures_after_the_native_label_font_changes() {
     assert!(
         zoomed.popup_height > base.popup_height,
         "base={base:?}, zoom={zoomed:?}"
+    );
+}
+
+#[test]
+fn first_popup_presentation_positions_and_shows_without_activation() {
+    let hidden = HiddenCandidateLabel::new();
+    let geometry = popup_geometry(DEFAULT_POPUP_WIDTH, DEFAULT_ZOOM_STEPS);
+    let position = POINT { x: 40, y: 60 };
+
+    assert_eq!(
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hidden.window) },
+        0
+    );
+
+    assert!(super::present_popup_if_needed(
+        hidden.window,
+        Some(position),
+        geometry
+    ));
+
+    assert_eq!(
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hidden.window) },
+        1,
+        "first presentation should show the popup as part of positioning"
+    );
+    assert_ne!(
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() },
+        hidden.window,
+        "first presentation must not activate the candidate window"
+    );
+    assert_ne!(
+        unsafe { super::GetWindowLongPtrW(hidden.window, super::GWL_EXSTYLE) }
+            & super::WS_EX_TOPMOST as isize,
+        0,
+        "cursor-target presentation should keep the popup topmost"
+    );
+
+    let mut rect: RECT = unsafe { zeroed() };
+    assert_ne!(unsafe { super::GetWindowRect(hidden.window, &mut rect) }, 0);
+    assert_eq!((rect.left, rect.top), (position.x, position.y));
+    assert_eq!(
+        (rect.right - rect.left, rect.bottom - rect.top),
+        (geometry.popup_width, geometry.popup_height)
+    );
+}
+
+#[test]
+fn popup_presentation_without_cursor_preserves_position_and_z_order() {
+    let hidden = HiddenCandidateLabel::new();
+    let geometry = popup_geometry(DEFAULT_POPUP_WIDTH, DEFAULT_ZOOM_STEPS);
+    let position = POINT { x: 90, y: 120 };
+
+    assert_ne!(
+        unsafe {
+            super::SetWindowPos(
+                hidden.window,
+                windows_sys::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST,
+                position.x,
+                position.y,
+                geometry.popup_width,
+                geometry.popup_height,
+                super::SWP_NOACTIVATE | super::SWP_NOOWNERZORDER,
+            )
+        },
+        0
+    );
+    assert_eq!(
+        unsafe { super::GetWindowLongPtrW(hidden.window, super::GWL_EXSTYLE) }
+            & super::WS_EX_TOPMOST as isize,
+        0
+    );
+
+    assert!(super::present_popup_if_needed(
+        hidden.window,
+        None,
+        geometry
+    ));
+
+    assert_eq!(
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hidden.window) },
+        1
+    );
+    assert!(popup_matches(hidden.window, geometry, None));
+    let mut rect: RECT = unsafe { zeroed() };
+    assert_ne!(unsafe { super::GetWindowRect(hidden.window, &mut rect) }, 0);
+    assert_eq!((rect.left, rect.top), (position.x, position.y));
+    assert_eq!(
+        unsafe { super::GetWindowLongPtrW(hidden.window, super::GWL_EXSTYLE) }
+            & super::WS_EX_TOPMOST as isize,
+        0,
+        "presentation without a cursor target must preserve the current Z order"
+    );
+    assert_ne!(
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() },
+        hidden.window,
+        "presentation without a cursor target must not activate the popup"
+    );
+    assert!(super::present_popup_if_needed(
+        hidden.window,
+        Some(position),
+        geometry
+    ));
+    assert_ne!(
+        unsafe { super::GetWindowLongPtrW(hidden.window, super::GWL_EXSTYLE) }
+            & super::WS_EX_TOPMOST as isize,
+        0,
+        "a later cursor target should restore topmost status"
     );
 }

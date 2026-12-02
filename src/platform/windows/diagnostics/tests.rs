@@ -126,6 +126,27 @@ fn writes_input_phase_timings_with_the_existing_tsv_columns() {
             Event::SendBatchCandidateRefreshReturn,
             Duration::from_micros(16),
         ),
+        (
+            Event::CandidateRefreshTextComposition,
+            Duration::from_micros(17),
+        ),
+        (Event::CandidateRefreshLabelText, Duration::from_micros(18)),
+        (
+            Event::CandidateRefreshCursorWorkAreaMeasure,
+            Duration::from_micros(19),
+        ),
+        (
+            Event::CandidateRefreshChildLayout,
+            Duration::from_micros(20),
+        ),
+        (
+            Event::CandidateRefreshPopupPresent,
+            Duration::from_micros(21),
+        ),
+        (
+            Event::CandidateRefreshShownDiagnosticPids,
+            Duration::from_micros(22),
+        ),
     ] {
         assert_eq!(
             session.observe(event, None, None, duration),
@@ -153,6 +174,12 @@ fn writes_input_phase_timings_with_the_existing_tsv_columns() {
         "send_input",
         "candidate_refresh_return",
         "send_batch_candidate_refresh_return",
+        "candidate_refresh_text_composition",
+        "candidate_refresh_label_text",
+        "candidate_refresh_cursor_work_area_measure",
+        "candidate_refresh_child_layout",
+        "candidate_refresh_popup_present",
+        "candidate_refresh_shown_diagnostic_pids",
     ] {
         assert!(
             log.lines().any(|line| {
