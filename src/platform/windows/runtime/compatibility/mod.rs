@@ -253,7 +253,10 @@ pub(super) fn synchronize_epoch_for(runtime: &mut Runtime, current_epoch: Option
     let removed = retain_current_targets(&mut runtime.pending_commits, current_epoch, |target| {
         target.compatibility_epoch()
     });
-    changed || stale_target || removed > 0
+    let cancelled_active = runtime.send_queue.retain_target(|target| {
+        target_epoch_is_current(target.compatibility_epoch(), current_epoch)
+    });
+    changed || stale_target || removed > 0 || cancelled_active
 }
 
 #[cfg(test)]

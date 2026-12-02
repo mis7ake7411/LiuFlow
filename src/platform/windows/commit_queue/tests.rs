@@ -53,6 +53,37 @@ fn commits_keep_their_focus_target_and_fifo_order_with_one_wake() {
 }
 
 #[test]
+fn enqueue_timing_is_opt_in_and_tagged_with_its_diagnostic_session() {
+    let focus = TestFocus {
+        foreground: 1,
+        focus: 2,
+        process_id: 3,
+    };
+    let mut queue = PendingCommitQueue::default();
+
+    assert_eq!(
+        queue.enqueue_with_diagnostic_timing(commit(focus, "unmeasured"), None, || Ok(())),
+        Ok(())
+    );
+    let (pending, enqueued_at) = queue
+        .pop_front_with_diagnostic_timing()
+        .expect("queued commit");
+    assert_eq!(pending, commit(focus, "unmeasured"));
+    assert!(enqueued_at.is_none());
+
+    assert_eq!(
+        queue.enqueue_with_diagnostic_timing(commit(focus, "measured"), Some(42), || Ok(())),
+        Ok(())
+    );
+    let (pending, enqueued_at) = queue
+        .pop_front_with_diagnostic_timing()
+        .expect("queued commit");
+    assert_eq!(pending, commit(focus, "measured"));
+    let enqueued_at = enqueued_at.expect("diagnostic enqueue timestamp");
+    assert_eq!(enqueued_at.session_id, 42);
+}
+
+#[test]
 fn overflow_keeps_queued_commits_and_drops_only_the_new_item() {
     let wake_count = Cell::new(0);
     let mut queue = PendingCommitQueue::default();
@@ -276,4 +307,26 @@ fn retain_targets_removing_all_items_allows_a_new_wake() {
     assert_eq!(wake_count.get(), 2);
     assert_eq!(queue.pop_front(), Some(commit(focus, "after removal")));
     assert_eq!(queue.pop_front(), None);
+}
+
+impl<T> PendingCommitQueue<T> {
+    pub(in crate::platform::windows) fn enqueue<F>(
+        &mut self,
+        commit: PendingCommit<T>,
+        post_wake: F,
+    ) -> Result<(), EnqueueError>
+    where
+        F: FnOnce() -> Result<(), u32>,
+    {
+        self.enqueue_with_diagnostic_timing(commit, None, post_wake)
+    }
+
+    pub(in crate::platform::windows) fn pop_front(&mut self) -> Option<PendingCommit<T>> {
+        self.pop_front_with_diagnostic_timing()
+            .map(|(commit, _)| commit)
+    }
+
+    pub(in crate::platform::windows) fn len(&self) -> usize {
+        self.items.len()
+    }
 }

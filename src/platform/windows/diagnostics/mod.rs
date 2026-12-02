@@ -26,6 +26,7 @@ const MAX_FILE_BYTES: usize = 1024 * 1024;
 const QUEUE_CAPACITY: usize = 256;
 const FINISH_TIMEOUT: Duration = Duration::from_secs(2);
 const FOOTER_RESERVE_BYTES: usize = 256;
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct FinishReport {
     pub path: PathBuf,
@@ -40,6 +41,7 @@ pub(super) struct FinishReport {
 }
 
 pub(super) struct Session {
+    session_id: u64,
     path: PathBuf,
     sender: Option<SyncSender<QueuedEvent>>,
     report_receiver: Receiver<WorkerReport>,
@@ -57,6 +59,10 @@ impl Session {
 
     pub(super) fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(super) fn session_id(&self) -> u64 {
+        self.session_id
     }
 
     pub(super) fn is_accepting(&self) -> bool {
@@ -332,6 +338,7 @@ fn start_inner(dir: &Path, max_bytes: usize) -> io::Result<Session> {
     }
 
     Ok(Session {
+        session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
         path,
         sender: Some(sender),
         report_receiver,

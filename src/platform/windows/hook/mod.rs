@@ -1,3 +1,6 @@
+mod candidate_refresh;
+
+use std::cell::Cell;
 use std::ptr::null;
 
 use windows_sys::Win32::{
@@ -35,11 +38,76 @@ use super::{
         game_mode::{GameModeCommandRecognizer, mode_switch_allowed},
     },
     runtime::{
-        RUNTIME, WM_REFRESH, WM_RUN_COMMAND, WM_SET_GAME_MODE, WM_TYPING_SOUND, command_message_id,
+        RUNTIME, WM_RUN_COMMAND, WM_SET_GAME_MODE, WM_TYPING_SOUND, command_message_id,
         compatibility as runtime_compatibility,
     },
     typing_sound::KeySoundQueue,
 };
+
+thread_local! {
+    static PENDING_GAME_MODE_RESET: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn request_candidate_refresh(window: windows_sys::Win32::Foundation::HWND) -> bool {
+    candidate_refresh::request_candidate_refresh(window)
+}
+
+pub(super) fn consume_candidate_refresh() {
+    candidate_refresh::consume_candidate_refresh();
+}
+
+fn reset_game_mode_state<T>(
+    pending: &Cell<bool>,
+    state: &std::cell::RefCell<T>,
+    reset: impl FnOnce(&mut T),
+) -> bool {
+    match state.try_borrow_mut() {
+        Ok(mut state) => {
+            reset(&mut state);
+            pending.set(false);
+            true
+        }
+        Err(_) => {
+            pending.set(true);
+            false
+        }
+    }
+}
+
+fn apply_pending_game_mode_reset<T>(
+    pending: &Cell<bool>,
+    state: &std::cell::RefCell<T>,
+    reset: impl FnOnce(&mut T),
+) -> bool {
+    pending.get() && reset_game_mode_state(pending, state, reset)
+}
+
+fn reset_runtime_game_mode_commands_if_available() {
+    PENDING_GAME_MODE_RESET.with(|pending| {
+        super::runtime::RUNTIME.with(|state| {
+            reset_game_mode_state(pending, state, |binding| {
+                if let Some(runtime) = binding.as_mut() {
+                    runtime.game_mode_commands.reset();
+                }
+            });
+        });
+    });
+}
+
+fn apply_deferred_runtime_game_mode_reset() {
+    PENDING_GAME_MODE_RESET.with(|pending| {
+        if !pending.get() {
+            return;
+        }
+        super::runtime::RUNTIME.with(|state| {
+            apply_pending_game_mode_reset(pending, state, |binding| {
+                if let Some(runtime) = binding.as_mut() {
+                    runtime.game_mode_commands.reset();
+                }
+            });
+        });
+    });
+}
 
 fn should_cancel_selected_operation(
     origin: KeyboardEventOrigin,
@@ -62,6 +130,8 @@ pub(super) fn install() -> Result<HHOOK, u32> {
 }
 
 pub(super) fn uninstall(hook: HHOOK) {
+    candidate_refresh::clear_candidate_refresh();
+    PENDING_GAME_MODE_RESET.with(|pending| pending.set(false));
     if hook != 0 {
         unsafe { UnhookWindowsHookEx(hook) };
     }
@@ -97,15 +167,12 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     let event = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
     let event_origin = keyboard_event_origin(event.dwExtraInfo, event.flags);
     if event_origin.resets_game_mode_recognizer() {
-        RUNTIME.with(|state| {
-            if let Some(runtime) = state.borrow_mut().as_mut() {
-                runtime.game_mode_commands.reset();
-            }
-        });
+        reset_runtime_game_mode_commands_if_available();
     }
     if event_origin.bypasses_engine() {
         return unsafe { CallNextHookEx(0, code, wparam, lparam) };
     }
+    apply_deferred_runtime_game_mode_reset();
     let compatibility_changed = RUNTIME.with(|state| {
         state
             .borrow_mut()
@@ -115,7 +182,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     if compatibility_changed {
         RUNTIME.with(|state| {
             if let Some(runtime) = state.borrow().as_ref() {
-                unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+                request_candidate_refresh(runtime.main_window);
             }
         });
     }
@@ -172,7 +239,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     if sound_post_failed {
         RUNTIME.with(|state| {
             if let Some(runtime) = state.borrow().as_ref() {
-                unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+                request_candidate_refresh(runtime.main_window);
             }
         });
     }
@@ -243,7 +310,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     if exclusion_state_changed {
         RUNTIME.with(|state| {
             if let Some(runtime) = state.borrow().as_ref() {
-                unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+                request_candidate_refresh(runtime.main_window);
             }
         });
     }
@@ -264,7 +331,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     if navigation_cancelled {
         RUNTIME.with(|state| {
             if let Some(runtime) = state.borrow().as_ref() {
-                unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+                request_candidate_refresh(runtime.main_window);
             }
         });
     }
@@ -595,7 +662,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     if !was_swallowed {
                         remember_focus_passthrough(runtime, observation, event.time);
                     }
-                    unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+                    request_candidate_refresh(runtime.main_window);
                     result = if was_swallowed { 1 } else { 0 };
                     return;
                 }
@@ -628,7 +695,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             runtime.command_key_repeat.begin(vk);
             runtime.game_mode_commands.reset();
             result = 1;
-            unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+            request_candidate_refresh(runtime.main_window);
             return;
         }
 
@@ -763,7 +830,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 result = 1;
             }
         }
-        unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+        request_candidate_refresh(runtime.main_window);
     });
 
     if result == 0 {
@@ -966,7 +1033,7 @@ fn post_game_mode_change(runtime: &mut super::runtime::Runtime, locked: bool) {
     if posted == 0 {
         let error = unsafe { GetLastError() };
         runtime.status = format!("遊戲模式切換無法排入執行（Windows 錯誤碼 {error}）。");
-        unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+        request_candidate_refresh(runtime.main_window);
     }
 }
 
@@ -985,7 +1052,7 @@ fn remember_focus_passthrough(
         )
     {
         runtime.status = "焦點探測逾時或不可用；字元已交由前景程式。".to_owned();
-        unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+        request_candidate_refresh(runtime.main_window);
     }
 }
 
@@ -999,7 +1066,7 @@ fn toggle_mode_from_shift(runtime: &mut super::runtime::Runtime) {
         runtime.engine.set_enabled(true);
         runtime.target = None;
         runtime.status = "組字已取消：前景視窗或焦點已變更，未切換模式。".to_owned();
-        unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+        request_candidate_refresh(runtime.main_window);
         return;
     }
 
@@ -1027,7 +1094,7 @@ fn toggle_mode_from_shift(runtime: &mut super::runtime::Runtime) {
         };
     }
 
-    unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+    request_candidate_refresh(runtime.main_window);
 }
 
 fn toggle_mode_from_ctrl_space(runtime: &mut super::runtime::Runtime) {
@@ -1048,7 +1115,7 @@ fn toggle_mode_from_ctrl_space(runtime: &mut super::runtime::Runtime) {
             "組字已取消：前景視窗或焦點已變更，未切換模式。".to_owned()
         }
     };
-    unsafe { PostMessageW(runtime.main_window, WM_REFRESH, 0, 0) };
+    request_candidate_refresh(runtime.main_window);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

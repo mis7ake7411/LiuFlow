@@ -1,9 +1,9 @@
 use std::{
     cell::{Cell, RefCell},
-    mem::{size_of, zeroed},
+    mem::size_of,
     path::{Path, PathBuf},
     ptr::null,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use windows_sys::Win32::{
@@ -11,11 +11,10 @@ use windows_sys::Win32::{
     Graphics::Gdi::{COLOR_WINDOW, HFONT, UpdateWindow},
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem,
-        GetForegroundWindow, GetMessageW, HHOOK, IsWindowVisible, KillTimer, LoadCursorW,
-        PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNORMAL, SetForegroundWindow,
-        SetTimer, SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
-        WM_DESTROY, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, GetForegroundWindow, HHOOK,
+        IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+        SW_SHOWNORMAL, SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE,
+        WM_COMMAND, WM_DESTROY, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     },
 };
 
@@ -47,8 +46,11 @@ use super::{
 };
 
 pub(in crate::platform::windows) mod compatibility;
+mod control_labels;
 mod diagnostic_controls;
+mod message_loop;
 pub(super) mod selected_text;
+mod send_queue;
 
 const ID_TOGGLE: usize = 1001;
 const ID_EXIT: usize = 1002;
@@ -221,6 +223,7 @@ pub(super) struct Runtime {
     pub(super) game_mode_commands: GameModeCommandRecognizer,
     pub(super) main_window: HWND,
     pub(super) status_label: HWND,
+    displayed_labels: [Option<String>; 6],
     pub(super) compatibility_label: HWND,
     pub(super) toggle_button: HWND,
     pub(super) mode_button: HWND,
@@ -233,6 +236,7 @@ pub(super) struct Runtime {
     pub(super) focus_passthrough: FocusPassThroughGuard,
     pub(super) pending_commits: PendingCommitQueue<FocusTarget>,
     pub(super) pending_commit_warning: Option<String>,
+    send_queue: send_queue::State,
     pub(super) swallowed_keys: [bool; 256],
     pub(super) command_key_repeat: CommandKeyRepeatState,
     pub(super) candidate_width: i32,
@@ -540,6 +544,7 @@ pub fn run() {
             game_mode_commands: GameModeCommandRecognizer::default(),
             main_window,
             status_label,
+            displayed_labels: Default::default(),
             compatibility_label,
             toggle_button,
             mode_button,
@@ -552,6 +557,7 @@ pub fn run() {
             focus_passthrough: FocusPassThroughGuard::default(),
             pending_commits: PendingCommitQueue::default(),
             pending_commit_warning: None,
+            send_queue: Default::default(),
             swallowed_keys: [false; 256],
             command_key_repeat: CommandKeyRepeatState::default(),
             candidate_width: candidate::DEFAULT_POPUP_WIDTH,
@@ -576,6 +582,13 @@ pub fn run() {
             settings_warning: loaded_settings.warning,
         };
         let requested_zoom_steps = apply_startup_settings(&mut runtime, &settings);
+        match super::send_text::worker::Worker::start() {
+            Ok(worker) => runtime.send_queue.worker = Some(worker),
+            Err(_) => append_initialization_warning(
+                &mut runtime,
+                "無法啟動背景送字；外部程式無法接收文字。",
+            ),
+        }
         if runtime.selected_text.start_worker().is_err() {
             runtime.status = "選取轉換背景工作未啟動；一般文字輸入仍可使用。".to_owned();
         }
@@ -635,15 +648,7 @@ pub fn run() {
             show_main_window(main_window);
         }
 
-        let mut message = zeroed();
-        loop {
-            let result = GetMessageW(&mut message, 0, 0, 0);
-            if result <= 0 {
-                break;
-            }
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
+        message_loop::run();
     }
 }
 
@@ -698,34 +703,40 @@ pub(super) fn refresh_window() {
             runtime.engine.enabled(),
             visible_warning.as_deref(),
         );
-        let status = wide(&status);
-        let toggle = wide(if runtime.engine.enabled() {
+        let toggle = if runtime.engine.enabled() {
             "停用"
         } else {
             "啟用"
-        });
-        let mode_button = wide(match runtime.engine.mode() {
+        };
+        let mode_button = match runtime.engine.mode() {
             Mode::Chinese => "切換至英文",
             Mode::English => "切換至中文",
-        });
-        let mixed_input_button = wide(if runtime.engine.mixed_input() {
+        };
+        let mixed_input_button = if runtime.engine.mixed_input() {
             "混合輸入：開啟"
         } else {
             "混合輸入：關閉"
-        });
-        let mode_switch_button = wide(runtime.mode_switch.toggle_button_label());
-        let compatibility_status = wide(&compatibility::status_label(
+        };
+        let compatibility_status = compatibility::status_label(
             runtime.compatibility_input,
             runtime.engine.enabled(),
             super::input::compatibility::is_enabled(),
-        ));
-        unsafe {
-            SetWindowTextW(runtime.status_label, status.as_ptr());
-            SetWindowTextW(runtime.toggle_button, toggle.as_ptr());
-            SetWindowTextW(runtime.mode_button, mode_button.as_ptr());
-            SetWindowTextW(runtime.mixed_input_button, mixed_input_button.as_ptr());
-            SetWindowTextW(runtime.mode_switch_button, mode_switch_button.as_ptr());
-            SetWindowTextW(runtime.compatibility_label, compatibility_status.as_ptr());
+        );
+        let labels = [
+            (runtime.status_label, status.as_str()),
+            (runtime.toggle_button, toggle),
+            (runtime.mode_button, mode_button),
+            (runtime.mixed_input_button, mixed_input_button),
+            (
+                runtime.mode_switch_button,
+                runtime.mode_switch.toggle_button_label(),
+            ),
+            (runtime.compatibility_label, &compatibility_status),
+        ];
+        for (displayed, (window, text)) in runtime.displayed_labels.iter_mut().zip(labels) {
+            control_labels::update_text(displayed, text, |value| unsafe {
+                SetWindowTextW(window, wide(value).as_ptr()) != 0
+            });
         }
         candidate::refresh(runtime);
     });
@@ -1188,6 +1199,7 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_REFRESH => {
+            hook::consume_candidate_refresh();
             refresh_window();
             0
         }
@@ -1204,11 +1216,13 @@ unsafe extern "system" fn window_proc(
                     }
                 }
             });
-            refresh_window();
+            if !hook::request_candidate_refresh(window) {
+                refresh_window();
+            }
             0
         }
         WM_SUBMIT => {
-            submit_pending();
+            send_queue::submit_pending();
             0
         }
         WM_TYPING_SOUND => {
@@ -1324,7 +1338,7 @@ unsafe extern "system" fn window_proc(
                 }
                 changed
             });
-            if changed {
+            if changed && !hook::request_candidate_refresh(window) {
                 refresh_window();
             }
             0
@@ -1416,7 +1430,10 @@ fn cancel_stale_foreground_input(
         runtime.game_mode_commands.reset();
     }
 
-    let changed = stale_composition || removed_commits > 0;
+    let cancelled_active = runtime
+        .send_queue
+        .retain_target(|target| Some(target) == current_target);
+    let changed = stale_composition || removed_commits > 0 || cancelled_active;
     if changed {
         runtime.status = "焦點已切換；舊欄位組字與待送內容已取消。".to_owned();
     }
@@ -1427,6 +1444,7 @@ fn runtime_needs_focus_target_validation(runtime: &Runtime) -> bool {
     runtime.target.is_some()
         || runtime.engine.code().is_some()
         || !runtime.pending_commits.is_empty()
+        || runtime.send_queue.is_active()
 }
 
 fn focus_target_for_focus_event(
@@ -1523,6 +1541,12 @@ fn set_status(message: &str) {
 }
 
 fn run_selected_command(window: HWND, command: Command, id: usize) {
+    if RUNTIME.with_borrow_mut(|slot| {
+        slot.as_mut()
+            .is_some_and(|runtime| send_queue::defer_selection(runtime, window, command, id))
+    }) {
+        return;
+    }
     let (readiness, timer_needed) = RUNTIME.with(|state| {
         let mut state = state.borrow_mut();
         let Some(runtime) = state.as_mut() else {
@@ -2001,132 +2025,33 @@ fn select_input_mode_state(runtime: &mut Runtime, mode: Mode) {
     }
 }
 
-fn submit_pending() {
-    let mut final_status = None;
-    let rules = RUNTIME.with(|state| {
-        state
-            .borrow()
-            .as_ref()
-            .map(|runtime| runtime.exclusion_rules.clone())
-    });
-    let Some(rules) = rules else {
-        return;
-    };
-    loop {
-        let pending = RUNTIME.with(|state| {
-            state
-                .borrow_mut()
-                .as_mut()
-                .and_then(|runtime| runtime.pending_commits.pop_front())
-        });
-        let Some(pending) = pending else {
-            break;
-        };
-
-        let diagnostic_started = RUNTIME.with(|state| {
-            state
-                .borrow()
-                .as_ref()
-                .and_then(Runtime::active_diagnostics)
-                .map(|_| Instant::now())
-        });
-        let result = super::send_text::send_text(pending.target, &pending.text, &rules);
-        if let Some(started) = diagnostic_started {
-            let elapsed = started.elapsed();
-            let (foreground_pid, focus_pid) = pending.target.diagnostic_process_ids();
-            let send_state = super::diagnostics::instrumentation::send_state(&result);
-            RUNTIME.with(|state| {
-                if let Some(session) = state
-                    .borrow()
-                    .as_ref()
-                    .and_then(Runtime::active_diagnostics)
-                {
-                    session.observe(
-                        super::diagnostics::Event::Send(send_state),
-                        foreground_pid,
-                        focus_pid,
-                        elapsed,
-                    );
-                }
-            });
-        }
-        match result {
-            Ok(()) => final_status = Some("文字已送出。".to_owned()),
-            Err(super::send_text::SendError::Preparation(
-                super::send_text::PreparationError::TooLarge,
-            )) => final_status = Some("文字內容過長，無法送出。".to_owned()),
-            Err(super::send_text::SendError::Preparation(
-                super::send_text::PreparationError::AllocationFailed,
-            )) => final_status = Some("記憶體不足，無法準備文字輸入。".to_owned()),
-            Err(super::send_text::SendError::Cancelled) => {
-                final_status = Some("目標內容已變更，文字未送出。".to_owned());
-            }
-            Err(super::send_text::SendError::Partial(count, expected)) => {
-                final_status = Some(format!(
-                    "送字結果不完整（{count}/{expected} 個輸入事件）；未自動重送。"
-                ));
-            }
-            Err(super::send_text::SendError::StaleTarget) => {
-                final_status = Some("送字前焦點已變更，已取消且未重送。".to_owned());
-            }
-            Err(super::send_text::SendError::Excluded(reason)) => {
-                let decision = ExclusionDecision::Excluded(reason);
-                RUNTIME.with(|state| {
-                    if let Some(runtime) = state.borrow_mut().as_mut() {
-                        apply_exclusion_decision(runtime, decision);
-                        clear_pending_commits(runtime);
-                    }
-                });
-                final_status = Some(exclusion_status(decision));
-                break;
-            }
-            Err(super::send_text::SendError::ExclusionUnavailable) => {
-                let decision = ExclusionDecision::Unavailable;
-                RUNTIME.with(|state| {
-                    if let Some(runtime) = state.borrow_mut().as_mut() {
-                        apply_exclusion_decision(runtime, decision);
-                        clear_pending_commits(runtime);
-                    }
-                });
-                final_status = Some(exclusion_status(decision));
-                break;
-            }
-        }
-    }
-    if let Some(final_status) = final_status {
-        RUNTIME.with(|state| {
-            let mut state = state.borrow_mut();
-            if let Some(runtime) = state.as_mut() {
-                runtime.status =
-                    commit_batch_status(final_status, runtime.pending_commit_warning.take());
-            }
-        });
-    }
-    refresh_window();
-}
-
-fn commit_batch_status(final_status: String, warning: Option<String>) -> String {
-    warning.unwrap_or(final_status)
-}
-
 pub(super) fn enqueue_commit(
     runtime: &mut Runtime,
     target: FocusTarget,
     text: String,
     queued_status: &str,
 ) {
-    let result = runtime
-        .pending_commits
-        .enqueue(PendingCommit { target, text }, || {
+    let diagnostic_session_id = runtime
+        .active_diagnostics()
+        .map(super::diagnostics::Session::session_id);
+    runtime.send_queue.retain_target(|active| active == target);
+    let result = runtime.pending_commits.enqueue_with_diagnostic_timing(
+        PendingCommit { target, text },
+        diagnostic_session_id,
+        || {
             let posted = unsafe { PostMessageW(runtime.main_window, WM_SUBMIT, 0, 0) };
             if posted == 0 {
                 Err(unsafe { GetLastError() })
             } else {
                 Ok(())
             }
-        });
+        },
+    );
     runtime.status = match result {
-        Ok(()) => queued_status.to_owned(),
+        Ok(()) => {
+            runtime.send_queue.queued_status = Some(queued_status.to_owned());
+            queued_status.to_owned()
+        }
         Err(EnqueueError::Full) => {
             let message =
                 format!("送字佇列已滿（最多 {MAX_PENDING_COMMITS} 筆）；本次已取消且未重送。");
@@ -2142,6 +2067,7 @@ pub(super) fn enqueue_commit(
 }
 
 pub(super) fn clear_pending_commits(runtime: &mut Runtime) {
+    runtime.send_queue.clear();
     runtime.pending_commits.clear();
     runtime.pending_commit_warning = None;
     runtime.selected_text.cancel();
@@ -2509,6 +2435,7 @@ fn toggle_mode_switch_shortcut() {
 fn toggle_mode_switch_shortcut_state(runtime: &mut Runtime) {
     runtime.shift_taps.invalidate_pending();
     runtime.selected_text.cancel();
+    runtime.send_queue.clear();
     clear_shortcut_change_state(
         &mut runtime.engine,
         &mut runtime.target,

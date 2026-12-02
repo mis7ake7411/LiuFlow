@@ -1,4 +1,8 @@
-use std::mem::{size_of, zeroed};
+use std::{
+    mem::{size_of, zeroed},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
@@ -13,6 +17,8 @@ use super::input::{
 
 pub(super) const INJECTION_TAG: usize = 0x4C49_5546_4C4F_5701;
 
+pub(super) mod worker;
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum PreparationError {
     TooLarge,
@@ -22,6 +28,13 @@ pub(super) enum PreparationError {
 pub(super) struct PreparedText {
     inputs: Vec<INPUT>,
     event_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SendTimings {
+    pub(super) preparation: Option<Duration>,
+    pub(super) guard: Option<Duration>,
+    pub(super) send_input: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -60,13 +73,40 @@ pub(super) fn prepare_text(text: &str) -> Result<PreparedText, PreparationError>
     })
 }
 
-pub(super) fn send_text(
+pub(super) fn send_text_cancellable(
     expected_target: FocusTarget,
     text: &str,
     rules: &ExclusionRules,
+    cancelled: &AtomicBool,
+    shutting_down: &AtomicBool,
+    timings: Option<&mut SendTimings>,
 ) -> Result<(), SendError> {
-    let prepared = prepare_text(text).map_err(SendError::Preparation)?;
-    send_prepared_text(expected_target, &prepared, rules, || true)
+    if cancelled.load(Ordering::Acquire) || shutting_down.load(Ordering::Acquire) {
+        return Err(SendError::Cancelled);
+    }
+    send_text_with_guard(
+        expected_target,
+        text,
+        rules,
+        || !cancelled.load(Ordering::Acquire) && !shutting_down.load(Ordering::Acquire),
+        timings,
+    )
+}
+
+fn send_text_with_guard(
+    expected_target: FocusTarget,
+    text: &str,
+    rules: &ExclusionRules,
+    still_current: impl FnOnce() -> bool,
+    mut timings: Option<&mut SendTimings>,
+) -> Result<(), SendError> {
+    let preparation_started = timings.as_ref().map(|_| Instant::now());
+    let prepared = prepare_text(text);
+    if let (Some(started), Some(timings)) = (preparation_started, timings.as_deref_mut()) {
+        timings.preparation = Some(started.elapsed());
+    }
+    let prepared = prepared.map_err(SendError::Preparation)?;
+    send_prepared_with_system(expected_target, &prepared, rules, still_current, timings)
 }
 
 pub(super) fn send_prepared_text(
@@ -75,7 +115,17 @@ pub(super) fn send_prepared_text(
     rules: &ExclusionRules,
     still_current: impl FnOnce() -> bool,
 ) -> Result<(), SendError> {
-    send_prepared_with(
+    send_prepared_with_system(expected_target, prepared, rules, still_current, None)
+}
+
+fn send_prepared_with_system(
+    expected_target: FocusTarget,
+    prepared: &PreparedText,
+    rules: &ExclusionRules,
+    still_current: impl FnOnce() -> bool,
+    timings: Option<&mut SendTimings>,
+) -> Result<(), SendError> {
+    send_prepared_with_timing(
         expected_target,
         prepared,
         rules,
@@ -83,17 +133,18 @@ pub(super) fn send_prepared_text(
         current_focus_target,
         still_current,
         crate::platform::windows::input::compatibility::capture_epoch,
-        |_| unsafe {
+        timings,
+        |inputs| unsafe {
             SendInput(
                 prepared.event_count,
-                prepared.inputs.as_ptr(),
+                inputs.as_ptr(),
                 size_of::<INPUT>() as i32,
             )
         },
     )
 }
 
-fn send_prepared_with(
+fn send_prepared_with_timing(
     expected_target: FocusTarget,
     prepared: &PreparedText,
     rules: &ExclusionRules,
@@ -101,26 +152,39 @@ fn send_prepared_with(
     current_focus: impl FnOnce() -> Option<FocusTarget>,
     still_current: impl FnOnce() -> bool,
     current_compatibility_epoch: impl FnOnce() -> Option<u64>,
+    mut timings: Option<&mut SendTimings>,
     inject: impl FnOnce(&[INPUT]) -> u32,
 ) -> Result<(), SendError> {
-    match current_policy(rules) {
-        ExclusionDecision::Allowed => {}
-        ExclusionDecision::Excluded(reason) => return Err(SendError::Excluded(reason)),
-        ExclusionDecision::Unavailable => return Err(SendError::ExclusionUnavailable),
-    }
+    let guard_started = timings.as_ref().map(|_| Instant::now());
+    let guard_result: Result<(), SendError> = (|| {
+        match current_policy(rules) {
+            ExclusionDecision::Allowed => {}
+            ExclusionDecision::Excluded(reason) => return Err(SendError::Excluded(reason)),
+            ExclusionDecision::Unavailable => return Err(SendError::ExclusionUnavailable),
+        }
 
-    if current_focus() != Some(expected_target) {
-        return Err(SendError::StaleTarget);
-    }
+        if current_focus() != Some(expected_target) {
+            return Err(SendError::StaleTarget);
+        }
 
-    let stale_compatibility_target = expected_target
-        .compatibility_epoch()
-        .is_some_and(|epoch| current_compatibility_epoch() != Some(epoch));
-    if stale_compatibility_target || !still_current() {
-        return Err(SendError::Cancelled);
+        let stale_compatibility_target = expected_target
+            .compatibility_epoch()
+            .is_some_and(|epoch| current_compatibility_epoch() != Some(epoch));
+        if stale_compatibility_target || !still_current() {
+            return Err(SendError::Cancelled);
+        }
+        Ok(())
+    })();
+    if let (Some(started), Some(timings)) = (guard_started, timings.as_deref_mut()) {
+        timings.guard = Some(started.elapsed());
     }
+    guard_result?;
 
+    let send_input_started = timings.as_ref().map(|_| Instant::now());
     let inserted = inject(&prepared.inputs);
+    if let (Some(started), Some(timings)) = (send_input_started, timings.as_deref_mut()) {
+        timings.send_input = Some(started.elapsed());
+    }
     if inserted == prepared.event_count {
         Ok(())
     } else {

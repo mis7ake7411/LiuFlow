@@ -2,6 +2,29 @@ use super::*;
 use std::cell::{Cell, RefCell};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYBDINPUT, KEYEVENTF_UNICODE};
 
+fn send_prepared_with(
+    expected_target: FocusTarget,
+    prepared: &PreparedText,
+    rules: &ExclusionRules,
+    current_policy: impl FnOnce(&ExclusionRules) -> ExclusionDecision,
+    current_focus: impl FnOnce() -> Option<FocusTarget>,
+    still_current: impl FnOnce() -> bool,
+    current_compatibility_epoch: impl FnOnce() -> Option<u64>,
+    inject: impl FnOnce(&[INPUT]) -> u32,
+) -> Result<(), SendError> {
+    send_prepared_with_timing(
+        expected_target,
+        prepared,
+        rules,
+        current_policy,
+        current_focus,
+        still_current,
+        current_compatibility_epoch,
+        None,
+        inject,
+    )
+}
+
 fn send_text_with(
     expected_target: FocusTarget,
     text: &str,
@@ -141,6 +164,60 @@ fn partial_send_is_reported_without_retry() {
 
     assert!(matches!(result, Err(SendError::Partial(1, 2))));
     assert_eq!(injections, 1);
+}
+
+#[test]
+fn diagnostic_timing_omits_send_input_when_a_pre_send_guard_fails() {
+    let prepared = prepare_text("x").expect("text should prepare");
+    let mut timings = SendTimings::default();
+    let mut injections = 0;
+
+    let result = send_prepared_with_timing(
+        target(),
+        &prepared,
+        &rules(),
+        |_| ExclusionDecision::Excluded(ExclusionReason::Process),
+        || Some(target()),
+        || true,
+        || None,
+        Some(&mut timings),
+        |_| {
+            injections += 1;
+            prepared.event_count
+        },
+    );
+
+    assert!(matches!(result, Err(SendError::Excluded(_))));
+    assert_eq!(injections, 0);
+    assert!(timings.guard.is_some());
+    assert!(timings.send_input.is_none());
+}
+
+#[test]
+fn diagnostic_timing_records_an_invoked_send_input_even_when_it_accepts_zero() {
+    let prepared = prepare_text("x").expect("text should prepare");
+    let mut timings = SendTimings::default();
+    let mut injections = 0;
+
+    let result = send_prepared_with_timing(
+        target(),
+        &prepared,
+        &rules(),
+        |_| ExclusionDecision::Allowed,
+        || Some(target()),
+        || true,
+        || None,
+        Some(&mut timings),
+        |_| {
+            injections += 1;
+            0
+        },
+    );
+
+    assert!(matches!(result, Err(SendError::Partial(0, 2))));
+    assert_eq!(injections, 1);
+    assert!(timings.guard.is_some());
+    assert!(timings.send_input.is_some());
 }
 
 #[test]

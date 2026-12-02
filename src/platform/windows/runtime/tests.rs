@@ -110,6 +110,7 @@ pub(super) fn test_runtime() -> Runtime {
         game_mode_commands: GameModeCommandRecognizer::default(),
         main_window: 0,
         status_label: 0,
+        displayed_labels: Default::default(),
         compatibility_label: 0,
         toggle_button: 0,
         mode_button: 0,
@@ -122,6 +123,7 @@ pub(super) fn test_runtime() -> Runtime {
         focus_passthrough: FocusPassThroughGuard::default(),
         pending_commits: PendingCommitQueue::default(),
         pending_commit_warning: None,
+        send_queue: Default::default(),
         swallowed_keys: [false; 256],
         command_key_repeat: CommandKeyRepeatState::default(),
         candidate_width: candidate::DEFAULT_POPUP_WIDTH,
@@ -1618,20 +1620,6 @@ fn button_command_requires_click_notification_and_matching_window() {
     ));
     assert!(!is_button_click(ID_MODE as WPARAM, 0, button));
     assert!(!is_button_click(click_command, button as LPARAM, 0));
-}
-
-#[test]
-fn queue_rejection_warning_takes_precedence_over_last_send_result() {
-    let warning = "送字佇列已滿；本次已取消且未重送。".to_owned();
-
-    assert_eq!(
-        commit_batch_status("文字已送出。".to_owned(), Some(warning.clone())),
-        warning
-    );
-    assert_eq!(
-        commit_batch_status("送字結果不完整。".to_owned(), None),
-        "送字結果不完整。"
-    );
 }
 
 #[test]

@@ -699,6 +699,7 @@ impl HiddenCandidateLabel {
 
 impl Drop for HiddenCandidateLabel {
     fn drop(&mut self) {
+        super::invalidate_render_caches(self.label);
         unsafe {
             if self.window != 0 {
                 windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.window);
@@ -901,5 +902,260 @@ fn hidden_static_measurement_fits_rows_wraps_at_width_cap_and_uses_label_font() 
             .expect("plain text should be measurable")
             .0,
         "measurement should preserve STATIC accelerator-prefix behavior"
+    );
+}
+
+#[test]
+fn geometry_measurement_is_reused_only_for_the_same_render_inputs() {
+    let label = 1 as windows_sys::Win32::Foundation::HWND;
+    let font = 2 as HFONT;
+    let maximum = popup_geometry(DEFAULT_POPUP_WIDTH, DEFAULT_ZOOM_STEPS);
+    let work_area = Some(test_work_area(0, 0, 1920, 1080));
+    let key = super::GeometryCacheKey {
+        label,
+        text: super::wide("字碼：a\r\n1. 啊").into_iter().collect(),
+        maximum,
+        work_area,
+        font,
+        dpi: (96, 96),
+    };
+    let mut cache = super::GeometryCache::default();
+    let mut measurements = 0;
+    let expected = super::fit_popup_geometry(maximum, 40, 30);
+
+    assert_eq!(
+        cache.get_or_measure(key.clone(), || {
+            measurements += 1;
+            Some(expected)
+        }),
+        Some(expected)
+    );
+    assert_eq!(
+        cache.get_or_measure(key.clone(), || {
+            measurements += 1;
+            Some(maximum)
+        }),
+        Some(expected)
+    );
+    assert_eq!(measurements, 1, "identical refreshes should skip DrawTextW");
+
+    let mut changed_keys = Vec::new();
+    let mut changed = key.clone();
+    changed.text = super::wide("字碼：ab");
+    changed_keys.push(changed);
+    let mut changed = key.clone();
+    changed.maximum = popup_geometry(SHORT_POPUP_WIDTH, 15);
+    changed_keys.push(changed);
+    let mut changed = key.clone();
+    changed.work_area = Some(test_work_area(0, 0, 1280, 720));
+    changed_keys.push(changed);
+    let mut changed = key.clone();
+    changed.font = 3 as HFONT;
+    changed_keys.push(changed);
+    let mut changed = key;
+    changed.dpi = (144, 144);
+    changed_keys.push(changed);
+
+    for changed_key in changed_keys {
+        cache.get_or_measure(changed_key, || {
+            measurements += 1;
+            Some(expected)
+        });
+    }
+    assert_eq!(
+        measurements, 6,
+        "text, size, work area, font and DPI changes must remeasure"
+    );
+}
+
+#[test]
+fn label_text_write_is_skipped_for_unchanged_owned_text() {
+    let hidden = HiddenCandidateLabel::new();
+    let initial = super::wide("字碼：a\r\n1. 啊");
+    let updated = super::wide("字碼：ab\r\n1. 啊");
+
+    assert!(super::set_label_text_if_changed(hidden.label, &initial));
+    assert!(!super::set_label_text_if_changed(hidden.label, &initial));
+    assert!(super::set_label_text_if_changed(hidden.label, &updated));
+
+    let mut actual = vec![0; updated.len()];
+    let copied = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
+            hidden.label,
+            actual.as_mut_ptr(),
+            actual.len() as i32,
+        )
+    };
+    assert_eq!(copied as usize, updated.len() - 1);
+    assert_eq!(&actual[..copied as usize], &updated[..updated.len() - 1]);
+}
+
+#[test]
+fn native_label_resize_is_skipped_when_current_and_repaired_after_external_resize() {
+    let hidden = HiddenCandidateLabel::new();
+    let geometry = popup_geometry(DEFAULT_POPUP_WIDTH, DEFAULT_ZOOM_STEPS);
+
+    assert!(!super::resize_label_for_geometry(
+        hidden.window,
+        hidden.label,
+        geometry
+    ));
+    assert!(!super::resize_label_for_geometry(
+        hidden.window,
+        hidden.label,
+        geometry
+    ));
+
+    assert_ne!(
+        unsafe {
+            super::SetWindowPos(
+                hidden.label,
+                0,
+                geometry.inset + 8,
+                geometry.inset + 4,
+                geometry.label_width - 12,
+                geometry.label_height - 10,
+                super::SWP_NOACTIVATE | super::SWP_NOZORDER,
+            )
+        },
+        0
+    );
+    assert!(super::resize_label_for_geometry(
+        hidden.window,
+        hidden.label,
+        geometry
+    ));
+    assert!(super::label_rect_matches(
+        hidden.window,
+        hidden.label,
+        geometry
+    ));
+    assert!(!super::resize_label_for_geometry(
+        hidden.window,
+        hidden.label,
+        geometry
+    ));
+}
+
+#[test]
+fn native_popup_position_is_skipped_when_current_and_repaired_after_external_move() {
+    let hidden = HiddenCandidateLabel::new();
+    let geometry = popup_geometry(DEFAULT_POPUP_WIDTH, DEFAULT_ZOOM_STEPS);
+    let position = POINT { x: 40, y: 60 };
+
+    assert!(super::position_popup_if_needed(
+        hidden.window,
+        Some(position),
+        geometry
+    ));
+    assert!(!super::position_popup_if_needed(
+        hidden.window,
+        Some(position),
+        geometry
+    ));
+    assert!(super::popup_rect_matches(
+        hidden.window,
+        geometry,
+        Some(position),
+        true
+    ));
+
+    assert_ne!(
+        unsafe {
+            super::SetWindowPos(
+                hidden.window,
+                0,
+                position.x + 10,
+                position.y + 10,
+                geometry.popup_width,
+                geometry.popup_height,
+                super::SWP_NOACTIVATE | super::SWP_NOZORDER,
+            )
+        },
+        0
+    );
+    assert!(!super::popup_rect_matches(
+        hidden.window,
+        geometry,
+        Some(position),
+        true
+    ));
+    assert!(super::position_popup_if_needed(
+        hidden.window,
+        Some(position),
+        geometry
+    ));
+    assert!(super::popup_rect_matches(
+        hidden.window,
+        geometry,
+        Some(position),
+        true
+    ));
+
+    assert_ne!(
+        unsafe {
+            super::SetWindowPos(
+                hidden.window,
+                0,
+                position.x,
+                position.y,
+                geometry.popup_width - 20,
+                geometry.popup_height - 15,
+                super::SWP_NOACTIVATE | super::SWP_NOZORDER,
+            )
+        },
+        0
+    );
+    assert!(super::position_popup_if_needed(
+        hidden.window,
+        Some(position),
+        geometry
+    ));
+    assert!(super::popup_rect_matches(
+        hidden.window,
+        geometry,
+        Some(position),
+        true
+    ));
+}
+
+#[test]
+fn hidden_and_visible_popup_refreshes_only_call_show_on_state_changes() {
+    let hidden = HiddenCandidateLabel::new();
+
+    assert_eq!(
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hidden.window) },
+        0
+    );
+    assert!(!super::set_popup_visibility_if_needed(hidden.window, false));
+    assert!(super::set_popup_visibility_if_needed(hidden.window, true));
+    assert_eq!(
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hidden.window) },
+        1
+    );
+    assert!(!super::set_popup_visibility_if_needed(hidden.window, true));
+    assert!(super::set_popup_visibility_if_needed(hidden.window, false));
+    assert_eq!(
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hidden.window) },
+        0
+    );
+    assert!(!super::set_popup_visibility_if_needed(hidden.window, false));
+}
+
+#[test]
+fn cached_fit_remeasures_after_the_native_label_font_changes() {
+    let hidden = HiddenCandidateLabel::new();
+    let text = super::wide("MMMMMMMMMMMM");
+    let maximum = popup_geometry(SHORT_POPUP_WIDTH, 15);
+    let area = Some(test_work_area(0, 0, 1920, 1080));
+
+    hidden.set_font(hidden.base_font);
+    let base = super::fit_geometry_for_refresh(hidden.label, &text, maximum, area);
+    hidden.set_font(hidden.zoom_font);
+    let zoomed = super::fit_geometry_for_refresh(hidden.label, &text, maximum, area);
+
+    assert!(
+        zoomed.popup_height > base.popup_height,
+        "base={base:?}, zoom={zoomed:?}"
     );
 }

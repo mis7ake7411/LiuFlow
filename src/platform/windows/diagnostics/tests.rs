@@ -42,6 +42,7 @@ fn writes_typed_events_to_unique_versioned_logs_and_can_restart() {
     let temp = TempDirectory::new();
     let first = Session::start(temp.path()).expect("start first session");
     let first_path = first.path().to_path_buf();
+    let first_session_id = first.session_id();
     assert_eq!(first_path.parent(), Some(temp.path()));
     assert!(first_path.extension().is_some_and(|ext| ext == "log"));
 
@@ -104,9 +105,63 @@ fn writes_typed_events_to_unique_versioned_logs_and_can_restart() {
     assert!(first_log.contains("candidate_shown"));
 
     let second = Session::start(temp.path()).expect("restart session");
+    assert_ne!(first_session_id, second.session_id());
     let second_report = second.finish();
     assert_ne!(first_report.path, second_report.path);
     assert!(second_report.path.exists());
+}
+
+#[test]
+fn writes_input_phase_timings_with_the_existing_tsv_columns() {
+    let temp = TempDirectory::new();
+    let session = Session::start(temp.path()).expect("start session");
+    let path = session.path().to_path_buf();
+    for (event, duration) in [
+        (Event::SendQueueWait, Duration::from_micros(11)),
+        (Event::SendPreparation, Duration::from_micros(12)),
+        (Event::SendGuard, Duration::from_micros(13)),
+        (Event::SendInput, Duration::from_micros(14)),
+        (Event::CandidateRefreshReturn, Duration::from_micros(15)),
+        (
+            Event::SendBatchCandidateRefreshReturn,
+            Duration::from_micros(16),
+        ),
+    ] {
+        assert_eq!(
+            session.observe(event, None, None, duration),
+            ObserveStatus::Queued
+        );
+    }
+
+    let report = session.finish();
+    assert!(!report.drain_timed_out);
+    assert!(!report.worker_failed);
+
+    let log = fs::read_to_string(path).expect("read log");
+    let header = log
+        .lines()
+        .find(|line| line.starts_with("elapsed_ms\t"))
+        .expect("TSV header");
+    assert_eq!(
+        header,
+        "elapsed_ms\tforeground_exe\tfocus_exe\tcategory\tduration_us"
+    );
+    for category in [
+        "send_queue_wait",
+        "send_prepare",
+        "send_guard",
+        "send_input",
+        "candidate_refresh_return",
+        "send_batch_candidate_refresh_return",
+    ] {
+        assert!(
+            log.lines().any(|line| {
+                let fields = line.split('\t').collect::<Vec<_>>();
+                fields.len() == 5 && fields[3] == category
+            }),
+            "missing TSV event {category}"
+        );
+    }
 }
 
 #[test]

@@ -1,18 +1,22 @@
-use std::mem::{size_of, zeroed};
+use std::{
+    cell::RefCell,
+    mem::{size_of, zeroed},
+    time::Instant,
+};
 
 use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, POINT, RECT},
     Graphics::Gdi::{
-        CreateFontIndirectW, DT_CALCRECT, DT_SINGLELINE, DT_WORDBREAK, DeleteObject, DrawTextW,
-        GetDC, GetMonitorInfoW, GetObjectW, GetStockObject, HDC, HFONT, HGDIOBJ, LOGFONTW,
-        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SYSTEM_FONT,
-        SelectObject,
+        ClientToScreen, CreateFontIndirectW, DT_CALCRECT, DT_SINGLELINE, DT_WORDBREAK,
+        DeleteObject, DrawTextW, GetDC, GetDeviceCaps, GetMonitorInfoW, GetObjectW, GetStockObject,
+        HDC, HFONT, HGDIOBJ, LOGFONTW, LOGPIXELSX, LOGPIXELSY, MONITOR_DEFAULTTONEAREST,
+        MONITORINFO, MonitorFromPoint, ReleaseDC, SYSTEM_FONT, SelectObject,
     },
     UI::WindowsAndMessaging::{
-        CreateWindowExW, HWND_TOPMOST, IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetWindowPos, SetWindowTextW,
-        ShowWindow, WM_GETFONT, WM_SETFONT, WS_BORDER, WS_CHILD, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        CreateWindowExW, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
+        IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+        SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow, WM_GETFONT, WM_SETFONT, WS_BORDER,
+        WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     },
 };
 
@@ -64,6 +68,54 @@ struct WorkArea {
     top: i32,
     right: i32,
     bottom: i32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct GeometryCacheKey {
+    label: HWND,
+    text: Vec<u16>,
+    maximum: PopupGeometry,
+    work_area: Option<WorkArea>,
+    font: HFONT,
+    dpi: (i32, i32),
+}
+
+#[derive(Default)]
+struct GeometryCache {
+    cached: Option<(GeometryCacheKey, PopupGeometry)>,
+}
+
+impl GeometryCache {
+    fn get_or_measure(
+        &mut self,
+        key: GeometryCacheKey,
+        measure: impl FnOnce() -> Option<PopupGeometry>,
+    ) -> Option<PopupGeometry> {
+        if let Some((cached_key, geometry)) = &self.cached {
+            if cached_key == &key {
+                return Some(*geometry);
+            }
+        }
+
+        let geometry = measure()?;
+        self.cached = Some((key, geometry));
+        Some(geometry)
+    }
+
+    fn clear_label(&mut self, label: HWND) {
+        if self
+            .cached
+            .as_ref()
+            .is_some_and(|(key, _)| key.label == label)
+        {
+            self.cached = None;
+        }
+    }
+}
+
+thread_local! {
+    static GEOMETRY_CACHE: RefCell<GeometryCache> = const { RefCell::new(GeometryCache { cached: None }) };
+    static LABEL_TEXT_CACHE: RefCell<Option<(HWND, Vec<u16>)>> = const { RefCell::new(None) };
 }
 
 impl WorkArea {
@@ -300,20 +352,109 @@ fn resize(runtime: &Runtime, geometry: PopupGeometry) {
 }
 
 fn resize_label(runtime: &Runtime, geometry: PopupGeometry) {
+    resize_label_for_geometry(runtime.candidate_window, runtime.candidate_label, geometry);
+}
+
+fn label_rect_matches(window: HWND, label: HWND, geometry: PopupGeometry) -> bool {
+    let mut rect: RECT = unsafe { zeroed() };
+    let mut client_origin = POINT { x: 0, y: 0 };
+    if unsafe { GetWindowRect(label, &mut rect) } == 0
+        || unsafe { ClientToScreen(window, &mut client_origin) } == 0
+    {
+        return false;
+    }
+
+    rect.left - client_origin.x == geometry.inset
+        && rect.top - client_origin.y == geometry.inset
+        && rect.right - rect.left == geometry.label_width
+        && rect.bottom - rect.top == geometry.label_height
+}
+
+fn resize_label_for_geometry(window: HWND, label: HWND, geometry: PopupGeometry) -> bool {
+    if label_rect_matches(window, label, geometry) {
+        return false;
+    }
+
     unsafe {
         SetWindowPos(
-            runtime.candidate_label,
+            label,
             0,
             geometry.inset,
             geometry.inset,
             geometry.label_width,
             geometry.label_height,
             SWP_NOACTIVATE | SWP_NOZORDER,
-        );
+        ) != 0
     }
 }
 
+fn popup_rect_matches(
+    window: HWND,
+    geometry: PopupGeometry,
+    position: Option<POINT>,
+    require_topmost: bool,
+) -> bool {
+    let mut rect: RECT = unsafe { zeroed() };
+    if unsafe { GetWindowRect(window, &mut rect) } == 0
+        || rect.right - rect.left != geometry.popup_width
+        || rect.bottom - rect.top != geometry.popup_height
+    {
+        return false;
+    }
+    if let Some(position) = position {
+        if rect.left != position.x || rect.top != position.y {
+            return false;
+        }
+    }
+    if require_topmost
+        && unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } & WS_EX_TOPMOST as isize == 0
+    {
+        return false;
+    }
+    true
+}
+
+fn position_popup_if_needed(
+    window: HWND,
+    position: Option<POINT>,
+    geometry: PopupGeometry,
+) -> bool {
+    if popup_rect_matches(window, geometry, position, position.is_some()) {
+        return false;
+    }
+
+    let mut flags = SWP_NOACTIVATE;
+    let (insert_after, x, y) = if let Some(position) = position {
+        (HWND_TOPMOST, position.x, position.y)
+    } else {
+        flags |= SWP_NOMOVE | SWP_NOZORDER;
+        (HWND_TOPMOST, 0, 0)
+    };
+    unsafe {
+        SetWindowPos(
+            window,
+            insert_after,
+            x,
+            y,
+            geometry.popup_width,
+            geometry.popup_height,
+            flags,
+        ) != 0
+    }
+}
+
+fn set_popup_visibility_if_needed(window: HWND, visible: bool) -> bool {
+    if (unsafe { IsWindowVisible(window) != 0 }) == visible {
+        return false;
+    }
+    unsafe {
+        ShowWindow(window, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    }
+    true
+}
+
 pub(super) fn destroy_zoom_font(label: HWND, default_font: HFONT, font: HFONT) {
+    invalidate_render_caches(label);
     if font != 0 {
         unsafe {
             if label != 0 {
@@ -484,10 +625,12 @@ pub(super) fn refresh(runtime: &Runtime) {
     if runtime.candidate_window == 0 || runtime.candidate_label == 0 {
         return;
     }
+    let diagnostic_started = runtime
+        .active_diagnostics()
+        .map(|session| (session.session_id(), Instant::now()));
     let Some(_) = runtime.engine.code() else {
-        unsafe {
-            ShowWindow(runtime.candidate_window, SW_HIDE);
-        }
+        set_popup_visibility_if_needed(runtime.candidate_window, false);
+        observe_refresh_return(runtime, diagnostic_started);
         return;
     };
 
@@ -499,9 +642,7 @@ pub(super) fn refresh(runtime: &Runtime) {
     let lines = composition_lines(&runtime.engine, runtime.display_options);
     let text = lines.join("\r\n");
     let wide_text = wide(&text);
-    unsafe {
-        SetWindowTextW(runtime.candidate_label, wide_text.as_ptr());
-    }
+    set_label_text_if_changed(runtime.candidate_label, &wide_text);
 
     let mut point: POINT = unsafe { zeroed() };
     let has_cursor =
@@ -516,36 +657,11 @@ pub(super) fn refresh(runtime: &Runtime) {
     }
 
     let geometry =
-        fit_geometry_to_label_text(runtime.candidate_label, &wide_text, maximum).unwrap_or(maximum);
+        fit_geometry_for_refresh(runtime.candidate_label, &wide_text, maximum, work_area);
     resize_label(runtime, geometry);
-
-    if has_cursor {
-        let position = popup_position(point, geometry, work_area);
-        unsafe {
-            SetWindowPos(
-                runtime.candidate_window,
-                HWND_TOPMOST,
-                position.x,
-                position.y,
-                geometry.popup_width,
-                geometry.popup_height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
-    } else {
-        unsafe {
-            SetWindowPos(
-                runtime.candidate_window,
-                HWND_TOPMOST,
-                0,
-                0,
-                geometry.popup_width,
-                geometry.popup_height,
-                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
-            );
-            ShowWindow(runtime.candidate_window, SW_SHOWNOACTIVATE);
-        }
-    }
+    let position = has_cursor.then(|| popup_position(point, geometry, work_area));
+    position_popup_if_needed(runtime.candidate_window, position, geometry);
+    set_popup_visibility_if_needed(runtime.candidate_window, true);
 
     if let (Some(was_visible), Some(session)) = (previous_visibility, runtime.active_diagnostics())
     {
@@ -563,6 +679,25 @@ pub(super) fn refresh(runtime: &Runtime) {
             );
         }
     }
+    observe_refresh_return(runtime, diagnostic_started);
+}
+
+fn observe_refresh_return(runtime: &Runtime, diagnostic_started: Option<(u64, Instant)>) {
+    let Some((session_id, started)) = diagnostic_started else {
+        return;
+    };
+    let Some(session) = runtime
+        .active_diagnostics()
+        .filter(|session| session.session_id() == session_id)
+    else {
+        return;
+    };
+    session.observe(
+        super::diagnostics::Event::CandidateRefreshReturn,
+        None,
+        None,
+        started.elapsed(),
+    );
 }
 
 fn fit_popup_geometry(
@@ -589,6 +724,80 @@ fn fit_geometry_to_label_text(
 ) -> Option<PopupGeometry> {
     let (text_width, text_height) = measure_static_text(label, text, maximum.label_width)?;
     Some(fit_popup_geometry(maximum, text_width, text_height))
+}
+
+fn fit_geometry_for_refresh(
+    label: HWND,
+    text: &[u16],
+    maximum: PopupGeometry,
+    work_area: Option<WorkArea>,
+) -> PopupGeometry {
+    let font = unsafe { SendMessageW(label, WM_GETFONT, 0, 0) as HFONT };
+    if let Some(dpi) = label_dpi(label) {
+        let key = GeometryCacheKey {
+            label,
+            text: text.to_vec(),
+            maximum,
+            work_area,
+            font,
+            dpi,
+        };
+        return GEOMETRY_CACHE
+            .with_borrow_mut(|cache| {
+                cache.get_or_measure(key, || fit_geometry_to_label_text(label, text, maximum))
+            })
+            .unwrap_or(maximum);
+    }
+    invalidate_geometry_cache(label);
+    fit_geometry_to_label_text(label, text, maximum).unwrap_or(maximum)
+}
+
+fn label_dpi(label: HWND) -> Option<(i32, i32)> {
+    let device_context = unsafe { GetDC(label) };
+    if device_context == 0 {
+        return None;
+    }
+    let dpi = unsafe {
+        (
+            GetDeviceCaps(device_context, LOGPIXELSX as i32),
+            GetDeviceCaps(device_context, LOGPIXELSY as i32),
+        )
+    };
+    unsafe { ReleaseDC(label, device_context) };
+    (dpi.0 > 0 && dpi.1 > 0).then_some(dpi)
+}
+
+fn invalidate_geometry_cache(label: HWND) {
+    GEOMETRY_CACHE.with_borrow_mut(|cache| cache.clear_label(label));
+}
+
+fn set_label_text_if_changed(label: HWND, text: &[u16]) -> bool {
+    let unchanged = LABEL_TEXT_CACHE.with_borrow(|cached| {
+        cached.as_ref().is_some_and(|(cached_label, cached_text)| {
+            *cached_label == label && cached_text == text
+        })
+    });
+    if unchanged {
+        return false;
+    }
+
+    if unsafe { SetWindowTextW(label, text.as_ptr()) } == 0 {
+        return false;
+    }
+    LABEL_TEXT_CACHE.with_borrow_mut(|cached| *cached = Some((label, text.to_vec())));
+    true
+}
+
+fn invalidate_render_caches(label: HWND) {
+    invalidate_geometry_cache(label);
+    LABEL_TEXT_CACHE.with_borrow_mut(|cached| {
+        if cached
+            .as_ref()
+            .is_some_and(|(cached_label, _)| *cached_label == label)
+        {
+            *cached = None;
+        }
+    });
 }
 
 fn measure_static_text(label: HWND, text: &[u16], maximum_width: i32) -> Option<(i32, i32)> {

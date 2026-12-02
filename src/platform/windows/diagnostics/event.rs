@@ -4,6 +4,12 @@ pub(in crate::platform::windows) enum Event {
     Foreground(ForegroundState),
     Focus(FocusState),
     Send(SendState),
+    SendQueueWait,
+    SendPreparation,
+    SendGuard,
+    SendInput,
+    SendBatchCandidateRefreshReturn,
+    CandidateRefreshReturn,
     CandidateShown,
 }
 
@@ -47,6 +53,12 @@ impl Event {
             Self::Send(SendState::NoEventsAccepted) => "send_no_events_accepted",
             Self::Send(SendState::Excluded) => "send_excluded",
             Self::Send(SendState::ExclusionUnavailable) => "send_exclusion_unavailable",
+            Self::SendQueueWait => "send_queue_wait",
+            Self::SendPreparation => "send_prepare",
+            Self::SendGuard => "send_guard",
+            Self::SendInput => "send_input",
+            Self::SendBatchCandidateRefreshReturn => "send_batch_candidate_refresh_return",
+            Self::CandidateRefreshReturn => "candidate_refresh_return",
             Self::CandidateShown => "candidate_shown",
         }
     }
