@@ -3,7 +3,6 @@ mod game_mode;
 mod mode_switch;
 mod ordinary_key;
 
-use std::cell::Cell;
 use std::ptr::null;
 
 use windows_sys::Win32::{
@@ -33,69 +32,12 @@ use super::{
     typing_sound::KeySoundQueue,
 };
 
-thread_local! {
-    static PENDING_GAME_MODE_RESET: Cell<bool> = const { Cell::new(false) };
-}
-
 pub(super) fn request_candidate_refresh(window: windows_sys::Win32::Foundation::HWND) -> bool {
     candidate_refresh::request_candidate_refresh(window)
 }
 
 pub(super) fn consume_candidate_refresh() {
     candidate_refresh::consume_candidate_refresh();
-}
-
-fn reset_game_mode_state<T>(
-    pending: &Cell<bool>,
-    state: &std::cell::RefCell<T>,
-    reset: impl FnOnce(&mut T),
-) -> bool {
-    match state.try_borrow_mut() {
-        Ok(mut state) => {
-            reset(&mut state);
-            pending.set(false);
-            true
-        }
-        Err(_) => {
-            pending.set(true);
-            false
-        }
-    }
-}
-
-fn apply_pending_game_mode_reset<T>(
-    pending: &Cell<bool>,
-    state: &std::cell::RefCell<T>,
-    reset: impl FnOnce(&mut T),
-) -> bool {
-    pending.get() && reset_game_mode_state(pending, state, reset)
-}
-
-fn reset_runtime_game_mode_commands_if_available() {
-    PENDING_GAME_MODE_RESET.with(|pending| {
-        super::runtime::RUNTIME.with(|state| {
-            reset_game_mode_state(pending, state, |binding| {
-                if let Some(runtime) = binding.as_mut() {
-                    runtime.game_mode_commands.reset();
-                }
-            });
-        });
-    });
-}
-
-fn apply_deferred_runtime_game_mode_reset() {
-    PENDING_GAME_MODE_RESET.with(|pending| {
-        if !pending.get() {
-            return;
-        }
-        super::runtime::RUNTIME.with(|state| {
-            apply_pending_game_mode_reset(pending, state, |binding| {
-                if let Some(runtime) = binding.as_mut() {
-                    runtime.game_mode_commands.reset();
-                }
-            });
-        });
-    });
 }
 
 fn should_cancel_selected_operation(
@@ -127,7 +69,7 @@ pub(super) fn install() -> Result<HHOOK, u32> {
 
 pub(super) fn uninstall(hook: HHOOK) {
     candidate_refresh::clear_candidate_refresh();
-    PENDING_GAME_MODE_RESET.with(|pending| pending.set(false));
+    game_mode::clear_pending_reset();
     if hook != 0 {
         unsafe { UnhookWindowsHookEx(hook) };
     }
@@ -140,12 +82,12 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     let event = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
     let event_origin = keyboard_event_origin(event.dwExtraInfo, event.flags);
     if event_origin.resets_game_mode_recognizer() {
-        reset_runtime_game_mode_commands_if_available();
+        game_mode::reset_runtime_game_mode_commands_if_available();
     }
     if event_origin.bypasses_engine() {
         return unsafe { CallNextHookEx(0, code, wparam, lparam) };
     }
-    apply_deferred_runtime_game_mode_reset();
+    game_mode::apply_deferred_runtime_game_mode_reset();
     let compatibility_changed = RUNTIME.with(|state| {
         state
             .borrow_mut()

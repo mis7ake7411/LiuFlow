@@ -8,6 +8,77 @@ use windows_sys::Win32::{
 use super::*;
 use crate::platform::windows::{input::focus::FocusTarget, input::keyboard::KeyboardEventOrigin};
 
+#[test]
+fn reentrant_self_injected_reset_is_deferred_until_runtime_borrow_is_released() {
+    use std::cell::{Cell, RefCell};
+
+    let pending = Cell::new(false);
+    let state = RefCell::new(false);
+    let active_runtime_borrow = state.borrow_mut();
+
+    let reset_now = super::reset_game_mode_state(&pending, &state, |was_reset| *was_reset = true);
+
+    assert!(
+        !reset_now,
+        "a reentrant hook must not panic or borrow Runtime"
+    );
+    assert!(pending.get(), "the reset must remain pending");
+    drop(active_runtime_borrow);
+
+    assert!(super::apply_pending_game_mode_reset(
+        &pending,
+        &state,
+        |was_reset| {
+            *was_reset = true;
+        }
+    ));
+    assert!(!pending.get());
+    assert!(*state.borrow());
+}
+
+#[test]
+fn unloading_clears_a_deferred_runtime_game_mode_reset() {
+    use super::super::super::runtime::RUNTIME;
+
+    let mut runtime = runtime();
+    assert!(runtime.game_mode_commands.begin_lock_suffix(
+        1,
+        editable_focus(),
+        Key::Character('l'),
+        b'L' as u16,
+    ));
+    RUNTIME.with(|state| *state.borrow_mut() = Some(runtime));
+
+    RUNTIME.with(|state| {
+        let active_runtime_borrow = state.borrow_mut();
+        super::reset_runtime_game_mode_commands_if_available();
+        assert!(
+            super::PENDING_GAME_MODE_RESET.with(|pending| pending.get()),
+            "a reentrant reset must remain pending"
+        );
+        drop(active_runtime_borrow);
+    });
+
+    super::clear_pending_reset();
+    assert!(!super::PENDING_GAME_MODE_RESET.with(|pending| pending.get()));
+    super::apply_deferred_runtime_game_mode_reset();
+
+    RUNTIME.with(|state| {
+        let state = state.borrow();
+        assert!(
+            state
+                .as_ref()
+                .expect("test runtime remains installed")
+                .game_mode_commands
+                .is_lock_pending(),
+            "unloading discards a pending game-mode reset"
+        );
+    });
+    RUNTIME.with(|state| {
+        state.borrow_mut().take();
+    });
+}
+
 fn runtime() -> Runtime {
     super::super::super::runtime::test_runtime()
 }
