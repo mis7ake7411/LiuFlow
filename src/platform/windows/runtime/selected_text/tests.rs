@@ -1,5 +1,6 @@
 use liuflow::core::engine::Command;
 use std::{
+    cell::RefCell,
     sync::Arc,
     sync::atomic::Ordering,
     time::{Duration, Instant},
@@ -9,13 +10,15 @@ use liuflow::core::{dictionary::Dictionary, engine::OutputScript, exclusions::Ex
 
 use crate::platform::windows::{
     input::focus::FocusTarget,
+    input::mouse_guard::MouseStamp,
     selection::jobs::{Completion, ConversionKind, JobError},
     send_text::{SendError, prepare_text},
 };
 
 use super::{
     CommitTask, CompletionAction, CompletionStatus, PendingOperation, State, SubmissionReadiness,
-    conversion_kind, decode_operation_id, encode_operation_id, job_input, send_commit_with,
+    SubmissionResult, conversion_kind, decode_operation_id, encode_operation_id, job_input,
+    send_commit_with,
 };
 
 #[test]
@@ -44,7 +47,6 @@ impl State {
             script: OutputScript::Traditional,
             mouse: None,
             receiver: None,
-            committing: false,
         });
         cancelled
     }
@@ -141,7 +143,6 @@ fn state_with_running_operation(command: Command) -> (State, usize) {
         script: OutputScript::Simplified,
         mouse: None,
         receiver: None,
-        committing: false,
     });
     (state, id)
 }
@@ -162,7 +163,6 @@ fn state_with_queued_operation(
         script: OutputScript::Traditional,
         mouse: None,
         receiver: None,
-        committing: false,
     });
     (state, id, cancelled)
 }
@@ -188,7 +188,6 @@ fn worker_input_uses_the_original_target_dictionary_kind_and_script_snapshot() {
         script: OutputScript::Simplified,
         mouse: None,
         receiver: None,
-        committing: false,
     };
 
     let input = job_input(&pending).expect("queued operation should produce its worker input");
@@ -215,18 +214,32 @@ fn submission_readiness_requires_matching_queued_nonce_and_command() {
         script: OutputScript::Simplified,
         mouse: None,
         receiver: None,
-        committing: false,
     });
 
     assert_eq!(
         state.submission_readiness(old_id, Command::SelectedCodesToText),
         SubmissionReadiness::Stale
     );
+    assert!(matches!(
+        state.submit(old_id, Command::SelectedCodesToText),
+        SubmissionResult::Stale
+    ));
     assert_eq!(
         state.submission_readiness(new_id, Command::SelectedCodesToText),
         SubmissionReadiness::Stale
     );
+    assert!(matches!(
+        state.submit(new_id, Command::SelectedCodesToText),
+        SubmissionResult::Stale
+    ));
     assert_eq!(state.gate.active_id(), Some(new_id));
+    assert_eq!(
+        state
+            .pending
+            .as_ref()
+            .map(|pending| (pending.ticket.id(), pending.command)),
+        Some((new_id, Command::SelectedTextToCodes))
+    );
     assert_eq!(
         state.submission_readiness(new_id, Command::SelectedTextToCodes),
         SubmissionReadiness::Ready
@@ -236,29 +249,99 @@ fn submission_readiness_requires_matching_queued_nonce_and_command() {
 #[test]
 fn submission_readiness_rejects_started_cancelled_and_expired_operations() {
     let now = Instant::now();
-    let (mut started, started_id, _) =
-        state_with_queued_operation(Command::SelectedCodesToText, now + Duration::from_secs(10));
-    let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
-    started.pending.as_mut().unwrap().receiver = Some(receiver);
+    let (mut started, started_id) = state_with_running_operation(Command::SelectedCodesToText);
     assert_eq!(
         started.submission_readiness(started_id, Command::SelectedCodesToText),
         SubmissionReadiness::AlreadyStarted
     );
+    assert!(matches!(
+        started.submit(started_id, Command::SelectedCodesToText),
+        SubmissionResult::AlreadyStarted
+    ));
+    started
+        .pending
+        .as_ref()
+        .unwrap()
+        .ticket
+        .cancelled()
+        .store(true, Ordering::Release);
+    assert_eq!(
+        started.submission_readiness(started_id, Command::SelectedCodesToText),
+        SubmissionReadiness::AlreadyStarted
+    );
+    assert!(matches!(
+        started.submit(started_id, Command::SelectedCodesToText),
+        SubmissionResult::AlreadyStarted
+    ));
+    assert_eq!(started.gate.active_id(), Some(started_id));
 
-    let (cancelled, cancelled_id, cancellation) =
+    let (mut cancelled, cancelled_id, cancellation) =
         state_with_queued_operation(Command::SelectedCodesToText, now + Duration::from_secs(10));
     cancellation.store(true, Ordering::Release);
     assert_eq!(
         cancelled.submission_readiness(cancelled_id, Command::SelectedCodesToText),
         SubmissionReadiness::Stale
     );
+    assert!(matches!(
+        cancelled.submit(cancelled_id, Command::SelectedCodesToText),
+        SubmissionResult::Expired
+    ));
+    assert_eq!(cancelled.gate.active_id(), None);
+    assert!(cancelled.pending.is_none());
 
-    let (expired, expired_id, _) =
+    let (mut expired, expired_id, _) =
         state_with_queued_operation(Command::SelectedCodesToText, now - Duration::from_secs(1));
     assert_eq!(
         expired.submission_readiness(expired_id, Command::SelectedCodesToText),
         SubmissionReadiness::Expired
     );
+    assert!(matches!(
+        expired.submit(expired_id, Command::SelectedCodesToText),
+        SubmissionResult::Expired
+    ));
+    assert_eq!(expired.gate.active_id(), None);
+    assert!(expired.pending.is_none());
+}
+
+#[test]
+fn first_submit_starts_one_worker_and_returns_one_cancellation_completion() {
+    let command = Command::SelectedCodesToText;
+    let (mut state, id, _) =
+        state_with_queued_operation(command, Instant::now() + Duration::from_secs(10));
+    state.pending.as_mut().unwrap().mouse = Some(MouseStamp::inactive_for_test());
+    assert!(
+        state.start_worker().is_ok(),
+        "selection worker should start"
+    );
+
+    assert!(matches!(
+        state.submit(id, command),
+        SubmissionResult::Started
+    ));
+    assert!(matches!(
+        state.submit(id, command),
+        SubmissionResult::AlreadyStarted
+    ));
+    assert_eq!(state.gate.active_id(), Some(id));
+
+    let receiver = state
+        .pending
+        .as_mut()
+        .unwrap()
+        .receiver
+        .take()
+        .expect("the first submit should install the worker reply receiver");
+    let completion = receiver
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the worker should report the inactive mouse stamp");
+    assert_eq!(completion.id, id);
+    assert!(matches!(completion.result, Err(JobError::Cancelled)));
+    assert!(matches!(
+        state.handle_completion(completion, true),
+        CompletionAction::Finished(CompletionStatus::Cancelled)
+    ));
+    assert_eq!(state.gate.active_id(), None);
+    assert!(state.pending.is_none());
 }
 
 #[test]
@@ -324,7 +407,6 @@ fn stale_completion_and_finish_cannot_consume_a_newer_operation() {
         script: OutputScript::Traditional,
         mouse: None,
         receiver: None,
-        committing: false,
     });
 
     assert!(matches!(
@@ -343,6 +425,49 @@ fn stale_completion_and_finish_cannot_consume_a_newer_operation() {
         state.pending.as_ref().map(|pending| pending.ticket.id()),
         Some(new_id)
     );
+
+    assert!(matches!(
+        state.handle_completion(
+            Completion {
+                id: new_id,
+                result: Ok(Some(prepared("new result"))),
+            },
+            true,
+        ),
+        CompletionAction::Commit(_)
+    ));
+    assert!(state.gate_is_committing(new_id, true));
+    assert!(matches!(
+        state.submit(new_id, Command::SelectedTextToCodes),
+        SubmissionResult::AlreadyStarted
+    ));
+
+    assert!(matches!(
+        state.handle_completion(
+            Completion {
+                id: old_id,
+                result: Ok(Some(prepared("duplicate old result"))),
+            },
+            true,
+        ),
+        CompletionAction::Ignored
+    ));
+    assert!(matches!(
+        state.handle_completion(
+            Completion {
+                id: new_id,
+                result: Ok(Some(prepared("duplicate new result"))),
+            },
+            true,
+        ),
+        CompletionAction::Ignored
+    ));
+    assert!(!state.finish_matching(old_id));
+    assert_eq!(state.gate.active_id(), Some(new_id));
+    assert!(state.gate_is_committing(new_id, true));
+    assert!(state.finish_matching(new_id));
+    assert_eq!(state.gate.active_id(), None);
+    assert!(state.pending.is_none());
 }
 
 #[test]
@@ -377,7 +502,6 @@ fn matching_completion_claims_one_commit_and_matching_finish_is_scoped() {
         script: OutputScript::Traditional,
         mouse: None,
         receiver: None,
-        committing: false,
     });
     assert!(!state.finish_matching(old_id));
     assert_eq!(state.gate.active_id(), Some(new_id));
@@ -441,4 +565,45 @@ fn final_send_guard_rejects_a_cancelled_operation_before_injection() {
     assert!(matches!(result, Err(SendError::Cancelled)));
     assert_eq!(send_calls, 1);
     assert_eq!(injections, 0);
+}
+
+#[test]
+fn state_cancellation_after_commit_claim_stops_before_injection() {
+    let (mut state, id) = state_with_running_operation(Command::SelectedCodesToText);
+    let task = match state.handle_completion(
+        Completion {
+            id,
+            result: Ok(Some(prepared("converted"))),
+        },
+        true,
+    ) {
+        CompletionAction::Commit(task) => task,
+        _ => panic!("matching completion should claim the commit"),
+    };
+    assert!(state.gate_is_committing(id, true));
+
+    let state = RefCell::new(state);
+    let rules = ExclusionRules::new(&[], &[]);
+    let mut send_calls = 0;
+    let mut injections = 0;
+    let result = send_commit_with(
+        &task,
+        &rules,
+        |operation_id, activity| state.borrow().gate_is_committing(operation_id, activity),
+        || true,
+        |_target, _prepared, _rules, still_current| {
+            send_calls += 1;
+            state.borrow_mut().cancel();
+            if !still_current() {
+                return Err(SendError::Cancelled);
+            }
+            injections += 1;
+            Ok(())
+        },
+    );
+
+    assert!(matches!(result, Err(SendError::Cancelled)));
+    assert_eq!(send_calls, 1);
+    assert_eq!(injections, 0);
+    assert_eq!(state.borrow().gate.active_id(), None);
 }
