@@ -372,6 +372,65 @@ fn candidate_row_keeps_index_and_unicode_text_without_short_code() {
 }
 
 #[test]
+fn candidate_metadata_wraps_below_the_candidate_when_the_line_is_too_narrow() {
+    assert!(super::render::metadata_is_inline(80, 60, 180));
+    assert!(!super::render::metadata_is_inline(150, 60, 180));
+}
+
+#[test]
+fn candidate_document_keeps_visual_fields_separate_and_accessible_text_complete() {
+    let mut engine = candidate_engine(&["甲"], true);
+    type_code(&mut engine, "a");
+    let document = super::candidate_document(
+        &engine,
+        DisplayOptions {
+            show_short_code: true,
+            show_pronunciation: true,
+        },
+    );
+
+    assert_eq!(document.candidates.len(), 1);
+    assert_eq!(document.candidates[0].text, "甲");
+    assert_eq!(document.candidates[0].short_code.as_deref(), Some("a"));
+    assert_eq!(
+        document.candidates[0].pronunciation.as_deref(),
+        Some("ㄅ／ㄆ")
+    );
+    assert!(
+        document
+            .accessibility_text()
+            .contains("0. 甲  簡:a  注:ㄅ／ㄆ")
+    );
+}
+
+#[test]
+fn candidate_document_keeps_zero_candidates_as_a_hint_without_a_phantom_row() {
+    let mut engine = candidate_engine(&[], false);
+    type_code(&mut engine, "x");
+    let document = super::candidate_document(&engine, DisplayOptions::default());
+
+    assert!(document.candidates.is_empty());
+    assert_eq!(
+        document.hint.as_deref(),
+        Some("無候選；Enter 提交原碼，Esc 取消。")
+    );
+    assert_eq!(document.accessibility_lines().len(), 2);
+}
+
+#[test]
+fn first_candidate_secondary_text_keeps_contrast_on_the_pale_teal_background() {
+    let text_color = super::render::secondary_text_color(
+        super::render::ACCENT_BACKGROUND,
+        super::render::ACCENT_TEXT,
+    );
+
+    assert!(
+        super::render::contrast_ratio(text_color, super::render::ACCENT_BACKGROUND) >= 4.5,
+        "metadata must remain readable over the first-candidate accent"
+    );
+}
+
+#[test]
 fn composition_lines_keep_ordinary_liu_code_and_raw_submit_hint() {
     let mut engine = candidate_engine(&[], false);
     type_code(&mut engine, "x");
@@ -719,12 +778,6 @@ impl HiddenCandidateLabel {
             super::SendMessageW(self.label, super::WM_SETFONT, font as _, 0);
         }
     }
-
-    fn set_text(&self, text: &[u16]) {
-        unsafe {
-            super::SetWindowTextW(self.label, text.as_ptr());
-        }
-    }
 }
 
 impl Drop for HiddenCandidateLabel {
@@ -742,6 +795,105 @@ impl Drop for HiddenCandidateLabel {
             }
         }
     }
+}
+
+fn measure_candidate_document(
+    hidden: &HiddenCandidateLabel,
+    document: &super::CandidateDocument,
+    maximum_width: i32,
+) -> (i32, i32) {
+    super::render::update_document(hidden.label, document);
+    super::render::measure_document(hidden.label, document, maximum_width)
+        .expect("the candidate renderer should measure its own document")
+}
+
+#[test]
+fn structured_renderer_wraps_long_candidates_and_places_metadata_below_them() {
+    let hidden = HiddenCandidateLabel::new();
+    let long_text = "候選 ".repeat(12);
+    let mut document = super::CandidateDocument {
+        heading: "字碼：ab".to_owned(),
+        candidates: vec![super::CandidateEntry {
+            index: 0,
+            text: long_text,
+            short_code: Some("abcd".to_owned()),
+            pronunciation: Some("ㄅ／ㄆ".to_owned()),
+        }],
+        hint: Some("數字選字；Esc 取消。".to_owned()),
+        ..super::CandidateDocument::default()
+    };
+
+    let capped = measure_candidate_document(&hidden, &document, 110);
+    assert_eq!(capped.0, 110);
+    document.candidates[0].short_code = None;
+    document.candidates[0].pronunciation = None;
+    let without_metadata = measure_candidate_document(&hidden, &document, 110);
+    assert!(
+        capped.1 > without_metadata.1,
+        "short root and pronunciation should take a line below the wrapped candidate"
+    );
+}
+
+#[test]
+fn production_document_measurement_tracks_active_font_zoom() {
+    let hidden = HiddenCandidateLabel::new();
+    let document = super::CandidateDocument {
+        heading: "字碼：ab".to_owned(),
+        candidates: vec![super::CandidateEntry {
+            index: 0,
+            text: "候選 ".repeat(18),
+            short_code: Some("abcd".to_owned()),
+            pronunciation: Some("ㄅ／ㄆ".to_owned()),
+        }],
+        ..super::CandidateDocument::default()
+    };
+
+    hidden.set_font(hidden.base_font);
+    let base = measure_candidate_document(&hidden, &document, 120);
+    hidden.set_font(hidden.zoom_font);
+    let zoomed = measure_candidate_document(&hidden, &document, 120);
+
+    assert_eq!(base.0, 120);
+    assert_eq!(zoomed.0, 120);
+    assert!(zoomed.1 > base.1, "base={base:?}, zoomed={zoomed:?}");
+}
+
+#[test]
+fn paint_layout_cache_does_not_prevent_geometry_from_shrinking_to_natural_width() {
+    let hidden = HiddenCandidateLabel::new();
+    let document = super::CandidateDocument {
+        heading: "字碼：a".to_owned(),
+        candidates: vec![super::CandidateEntry {
+            index: 0,
+            text: "甲".to_owned(),
+            short_code: Some("a".to_owned()),
+            pronunciation: None,
+        }],
+        ..super::CandidateDocument::default()
+    };
+    super::render::update_document(hidden.label, &document);
+    let accessible_text = super::wide(&document.accessibility_text());
+    assert!(super::set_label_text_if_changed(
+        hidden.label,
+        &accessible_text
+    ));
+    let device_context = unsafe { super::GetDC(hidden.label) };
+    assert_ne!(device_context, 0);
+    unsafe {
+        super::SendMessageW(
+            hidden.label,
+            windows_sys::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT,
+            device_context as _,
+            windows_sys::Win32::UI::WindowsAndMessaging::PRF_CLIENT as _,
+        );
+        super::ReleaseDC(hidden.label, device_context);
+    }
+
+    let maximum_width = popup_geometry(DEFAULT_POPUP_WIDTH, DEFAULT_ZOOM_STEPS).label_width;
+    let (natural_width, _) =
+        super::render::measure_document(hidden.label, &document, maximum_width)
+            .expect("the renderer should remeasure after painting at the initial child size");
+    assert!(natural_width < maximum_width);
 }
 
 fn popup_matches(
@@ -847,136 +999,101 @@ fn default_candidate_font_changes_measured_height_with_zoom() {
 }
 
 #[test]
-fn multiline_candidate_text_fits_at_its_exact_width_and_wraps_below_it() {
+fn production_renderer_measures_literal_candidate_text_and_wraps_at_its_width_cap() {
     let popup = HiddenCandidateLabel::new();
-    let measure = |text: &str, width| {
-        super::measure_static_text(popup.label, &super::wide(text), width).unwrap()
+    let make_document = |candidate: &str| super::CandidateDocument {
+        heading: "字碼：ab".to_owned(),
+        candidates: vec![super::CandidateEntry {
+            index: 0,
+            text: candidate.to_owned(),
+            short_code: Some("ab && xyz".to_owned()),
+            pronunciation: Some("ㄅ／ㄆ".to_owned()),
+        }],
+        ..super::CandidateDocument::default()
     };
-    let first = "字碼：ab";
-    let last = "1. 甲乙  簡:ab && xyz";
-    let text = format!("{first}\r\n\r\n{last}");
-    let (natural_width, natural_height) = measure(&text, 1_000);
+    let document = make_document("甲乙");
+    let natural = measure_candidate_document(&popup, &document, 1_000);
     assert_eq!(
-        natural_width,
-        measure(first, 1_000).0.max(measure(last, 1_000).0)
+        measure_candidate_document(&popup, &document, natural.0),
+        natural
     );
-    assert_eq!(natural_height, measure(first, 1_000).1 * 3);
-    assert_eq!(
-        measure(&text, natural_width),
-        (natural_width, natural_height)
-    );
-    let cap = natural_width - 1;
-    let (width, height) = measure(&text, cap);
+
+    let cap = natural.0 - 1;
+    let (width, height) = measure_candidate_document(&popup, &document, cap);
     assert_eq!(width, cap);
-    assert!(height > natural_height);
+    assert!(height > natural.1);
+
+    let with_ampersand = measure_candidate_document(&popup, &make_document("A&B"), 1_000);
+    let without_ampersand = measure_candidate_document(&popup, &make_document("AB"), 1_000);
+    assert!(
+        with_ampersand.0 > without_ampersand.0,
+        "candidate ampersands are literal text, not STATIC accelerator markers"
+    );
 }
 
 #[test]
-fn hidden_static_measurement_fits_rows_wraps_at_width_cap_and_uses_label_font() {
+fn production_renderer_fits_single_and_six_candidate_documents() {
     let hidden = HiddenCandidateLabel::new();
     let maximum = popup_geometry(SHORT_POPUP_WIDTH, 15);
 
-    let sample = super::wide("MMMMMMMM");
-    hidden.set_font(hidden.base_font);
-    let base_height = selected_font_height(hidden.label);
-    let base_size = super::measure_static_text(hidden.label, &sample, maximum.label_width)
-        .expect("base font should be measurable");
-    hidden.set_font(hidden.zoom_font);
-    let zoom_height = selected_font_height(hidden.label);
-    let zoom_size = super::measure_static_text(hidden.label, &sample, maximum.label_width)
-        .expect("current label font should be measurable");
-    assert!(
-        zoom_size.0 > base_size.0,
-        "base={base_size:?}, zoom={zoom_size:?}"
-    );
-    assert!(zoom_size.1 > base_size.1);
-    assert!(zoom_height > base_height);
-    assert_eq!(
-        unsafe { super::SendMessageW(hidden.label, super::WM_GETFONT, 0, 0) as HFONT },
-        hidden.zoom_font
-    );
-
     let mut one_engine = candidate_engine(&["甲"], false);
     type_code(&mut one_engine, "a");
-    let one_lines = composition_lines(&one_engine, DisplayOptions::default());
-    let one_text = super::wide(&one_lines.join("\r\n"));
-    hidden.set_text(&one_text);
-    let one = super::fit_geometry_to_label_text(hidden.label, &one_text, maximum)
-        .expect("one row should be measurable with the current font");
+    let one_document = super::candidate_document(&one_engine, DisplayOptions::default());
+    let one_size = measure_candidate_document(&hidden, &one_document, maximum.label_width);
+    let one = super::fit_popup_geometry(maximum, one_size.0, one_size.1);
     assert!(one.popup_width < maximum.popup_width);
     assert!(one.popup_height < maximum.popup_height);
 
-    let six_candidates = ["甲", "乙", "丙", "丁", "戊", "己"];
-    let six_sound_source = "VERSION_0.01\na b z 6 3\nㄅ ㄆ ㄗ ˊ ˇ\na 甲 乙 丙 丁 戊 己\n";
-    let mut full_engine = candidate_engine_for_code("a", &six_candidates, Some(six_sound_source));
+    let page_candidates = ["甲", "乙", "丙", "丁", "戊", "己", "庚"];
+    let pinyin_source = "VERSION_0.01\na b z 6 3\nㄅ ㄆ ㄗ ˊ ˇ\na 甲 乙 丙 丁 戊 己 庚\n";
+    let mut full_engine = candidate_engine_for_code("a", &page_candidates, Some(pinyin_source));
     type_code(&mut full_engine, "'a");
     assert_eq!(full_engine.process(Key::Space), Action::Updated);
-    let full_lines = composition_lines(&full_engine, DisplayOptions::default());
-    assert_eq!(
-        full_lines
-            .iter()
-            .filter(|line| line.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
-            .count(),
-        6
+    let full_document = super::candidate_document(
+        &full_engine,
+        DisplayOptions {
+            show_short_code: true,
+            show_pronunciation: true,
+        },
     );
-    assert!(
-        full_lines
-            .last()
-            .is_some_and(|line| line.contains("數字選字"))
-    );
-
-    let full_text = super::wide(&full_lines.join("\r\n"));
-    hidden.set_text(&full_text);
-    let full = super::fit_geometry_to_label_text(hidden.label, &full_text, maximum)
-        .expect("six rows and their hint should fit the safe width");
+    assert_eq!(full_document.candidates.len(), 6);
+    assert!(full_document.page.is_some());
+    assert!(full_document.hint.is_some());
+    let full_size = measure_candidate_document(&hidden, &full_document, maximum.label_width);
+    let full = super::fit_popup_geometry(maximum, full_size.0, full_size.1);
     assert!(full.popup_width <= maximum.popup_width);
     assert!(full.popup_height > one.popup_height);
     assert!(
         full.label_height < maximum.label_height,
         "six rows and the hint should fit the existing safe height"
     );
+}
 
-    let wrap_text = format!("0. {}", "候選 ".repeat(300));
-    let wrap_wide = super::wide(&wrap_text);
-    hidden.set_text(&wrap_wide);
-    let (_, wrapped_height) =
-        super::measure_static_text(hidden.label, &wrap_wide, maximum.label_width)
-            .expect("wrapped text should be measurable");
-    let unwrapped_height = super::measure_static_text(
-        hidden.label,
-        &wrap_wide,
-        maximum.label_width.saturating_mul(100),
-    )
-    .expect("unwrapped comparison should be measurable")
-    .1;
-    let wrapped = super::fit_geometry_to_label_text(hidden.label, &wrap_wide, maximum)
-        .expect("wrapped text should produce bounded popup geometry");
-    assert!(wrapped_height > unwrapped_height);
+#[test]
+fn production_renderer_wraps_long_text_within_the_popup_work_area_cap() {
+    let hidden = HiddenCandidateLabel::new();
+    let maximum = popup_geometry(SHORT_POPUP_WIDTH, 15);
+    let long_document = super::CandidateDocument {
+        heading: "字碼：ab".to_owned(),
+        candidates: vec![super::CandidateEntry {
+            index: 0,
+            text: "候選 ".repeat(300),
+            short_code: Some("ab".to_owned()),
+            pronunciation: Some("ㄅ／ㄆ".to_owned()),
+        }],
+        ..super::CandidateDocument::default()
+    };
+    let wrapped_size = measure_candidate_document(&hidden, &long_document, maximum.label_width);
+    let natural_size =
+        measure_candidate_document(&hidden, &long_document, maximum.label_width * 100);
+    assert!(wrapped_size.1 > natural_size.1);
+    let wrapped = super::fit_popup_geometry(maximum, wrapped_size.0, wrapped_size.1);
     assert_eq!(wrapped.popup_width, maximum.popup_width);
     assert_eq!(wrapped.popup_height, maximum.popup_height);
     assert_eq!(wrapped.label_height, maximum.label_height);
     assert!(
-        super::fit_geometry_to_label_text(0, &wrap_wide, maximum).is_none(),
-        "measurement failure should be available for safe-size fallback"
-    );
-
-    let oversized_word = super::wide(&format!("0. {} tail", "W".repeat(200)));
-    hidden.set_text(&oversized_word);
-    assert!(
-        super::fit_geometry_to_label_text(hidden.label, &oversized_word, maximum).is_none(),
-        "an overwide word should fall back to the existing safe geometry"
-    );
-
-    let prefix_text = super::wide("A&B");
-    let plain_text = super::wide("AB");
-    assert_eq!(
-        super::measure_static_text(hidden.label, &prefix_text, maximum.label_width)
-            .expect("prefix text should be measurable")
-            .0,
-        super::measure_static_text(hidden.label, &plain_text, maximum.label_width)
-            .expect("plain text should be measurable")
-            .0,
-        "measurement should preserve STATIC accelerator-prefix behavior"
+        super::render::measure_document(0, &long_document, maximum.label_width).is_none(),
+        "a missing native label should report measurement failure for the safe-size fallback"
     );
 }
 
@@ -993,6 +1110,7 @@ fn geometry_measurement_is_reused_only_for_the_same_render_inputs() {
         work_area,
         font,
         dpi: (96, 96),
+        document: None,
     };
     let mut cache = super::GeometryCache::default();
     let mut measurements = 0;
@@ -1027,8 +1145,20 @@ fn geometry_measurement_is_reused_only_for_the_same_render_inputs() {
     let mut changed = key.clone();
     changed.font = 3 as HFONT;
     changed_keys.push(changed);
-    let mut changed = key;
+    let mut changed = key.clone();
     changed.dpi = (144, 144);
+    changed_keys.push(changed);
+    let mut changed = key.clone();
+    changed.document = Some(super::CandidateDocument {
+        heading: "字碼：a".to_owned(),
+        candidates: vec![super::CandidateEntry {
+            index: 0,
+            text: "啊".to_owned(),
+            short_code: Some("a".to_owned()),
+            pronunciation: None,
+        }],
+        ..super::CandidateDocument::default()
+    });
     changed_keys.push(changed);
 
     for changed_key in changed_keys {
@@ -1038,8 +1168,8 @@ fn geometry_measurement_is_reused_only_for_the_same_render_inputs() {
         });
     }
     assert_eq!(
-        measurements, 6,
-        "text, size, work area, font and DPI changes must remeasure"
+        measurements, 7,
+        "text, size, work area, font, DPI and structured rows must remeasure"
     );
 }
 
@@ -1279,14 +1409,27 @@ fn hidden_and_visible_popup_refreshes_only_call_show_on_state_changes() {
 #[test]
 fn cached_fit_remeasures_after_the_native_label_font_changes() {
     let hidden = HiddenCandidateLabel::new();
-    let text = super::wide("MMMMMMMMMMMM");
+    let document = super::CandidateDocument {
+        heading: "字碼：ab".to_owned(),
+        candidates: vec![super::CandidateEntry {
+            index: 0,
+            text: "MMMM ".repeat(24),
+            short_code: Some("abcd".to_owned()),
+            pronunciation: Some("ㄅ／ㄆ".to_owned()),
+        }],
+        ..super::CandidateDocument::default()
+    };
+    let text = super::wide(&document.accessibility_text());
+    super::render::update_document(hidden.label, &document);
     let maximum = popup_geometry(SHORT_POPUP_WIDTH, 15);
     let area = Some(test_work_area(0, 0, 1920, 1080));
 
     hidden.set_font(hidden.base_font);
-    let base = super::fit_geometry_for_refresh(hidden.label, &text, maximum, area);
+    let base =
+        super::fit_document_geometry_for_refresh(hidden.label, &text, &document, maximum, area);
     hidden.set_font(hidden.zoom_font);
-    let zoomed = super::fit_geometry_for_refresh(hidden.label, &text, maximum, area);
+    let zoomed =
+        super::fit_document_geometry_for_refresh(hidden.label, &text, &document, maximum, area);
 
     assert!(
         zoomed.popup_height > base.popup_height,

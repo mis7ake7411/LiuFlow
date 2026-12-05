@@ -6,17 +6,16 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, POINT, RECT},
     Graphics::Gdi::{
-        ClientToScreen, CreateFontIndirectW, DT_CALCRECT, DT_WORDBREAK, DeleteObject, DrawTextW,
-        GetDC, GetDeviceCaps, GetMonitorInfoW, GetObjectW, GetStockObject, HDC, HFONT, HGDIOBJ,
-        LOGFONTW, LOGPIXELSX, LOGPIXELSY, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-        ReleaseDC, SYSTEM_FONT, SelectObject,
+        ClientToScreen, CreateFontIndirectW, DeleteObject, GetDC, GetDeviceCaps, GetMonitorInfoW,
+        GetObjectW, GetStockObject, HFONT, HGDIOBJ, LOGFONTW, LOGPIXELSX, LOGPIXELSY,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SYSTEM_FONT,
     },
     UI::WindowsAndMessaging::{
-        CreateWindowExW, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
-        IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_DEFERERASE, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetWindowPos,
-        SetWindowTextW, ShowWindow, WM_GETFONT, WM_SETFONT, WS_BORDER, WS_CHILD, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect,
+        HWND_TOPMOST, IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_DEFERERASE, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
+        SetWindowPos, SetWindowTextW, ShowWindow, WM_GETFONT, WM_SETFONT, WS_BORDER, WS_CHILD,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     },
 };
 
@@ -25,6 +24,7 @@ use liuflow::core::engine::{Command, Engine, QueryKind};
 use super::runtime::{Runtime, wide};
 
 mod opacity;
+mod render;
 mod timing;
 pub(in crate::platform::windows) use opacity::set_opacity;
 
@@ -79,6 +79,7 @@ struct GeometryCacheKey {
     work_area: Option<WorkArea>,
     font: HFONT,
     dpi: (i32, i32),
+    document: Option<CandidateDocument>,
 }
 
 #[derive(Default)]
@@ -294,6 +295,11 @@ pub(super) fn set_zoom(runtime: &mut Runtime, zoom_steps: i32) -> Result<(), ()>
     unsafe {
         SendMessageW(runtime.candidate_label, WM_SETFONT, font as _, 1);
     }
+    render::update_heading_font(
+        runtime.candidate_label,
+        runtime.candidate_default_font,
+        zoom_steps,
+    );
     let previous_font = runtime.candidate_zoom_font;
     runtime.candidate_zoom_steps = zoom_steps;
     runtime.candidate_zoom_font = if zoom_steps == DEFAULT_ZOOM_STEPS {
@@ -495,7 +501,52 @@ fn format_candidate_row(index: usize, candidate: &str, short_code: Option<&str>)
     }
 }
 
-pub(super) fn composition_lines(engine: &Engine, options: DisplayOptions) -> Vec<String> {
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct CandidateDocument {
+    pub(super) heading: String,
+    pub(super) page: Option<String>,
+    pub(super) candidates: Vec<CandidateEntry>,
+    pub(super) hint: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CandidateEntry {
+    pub(super) index: usize,
+    pub(super) text: String,
+    pub(super) short_code: Option<String>,
+    pub(super) pronunciation: Option<String>,
+}
+
+impl CandidateDocument {
+    fn accessibility_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.heading.clone()];
+        if let Some(page) = &self.page {
+            lines.push(page.clone());
+        }
+        lines.extend(self.candidates.iter().map(|candidate| {
+            let mut line = format_candidate_row(
+                candidate.index,
+                &candidate.text,
+                candidate.short_code.as_deref(),
+            );
+            if let Some(pronunciation) = &candidate.pronunciation {
+                line.push_str("  注:");
+                line.push_str(pronunciation);
+            }
+            line
+        }));
+        if let Some(hint) = &self.hint {
+            lines.push(hint.clone());
+        }
+        lines
+    }
+
+    fn accessibility_text(&self) -> String {
+        self.accessibility_lines().join("\r\n")
+    }
+}
+
+pub(super) fn candidate_document(engine: &Engine, options: DisplayOptions) -> CandidateDocument {
     let query_kind = engine.query_kind();
     let display = engine.composition_display();
     let heading = match query_kind {
@@ -503,7 +554,10 @@ pub(super) fn composition_lines(engine: &Engine, options: DisplayOptions) -> Vec
         QueryKind::SameSound => format!("同音：{display}"),
         QueryKind::Zhuyin => format!("注音：{display}"),
     };
-    let mut lines = vec![heading];
+    let mut document = CandidateDocument {
+        heading,
+        ..CandidateDocument::default()
+    };
 
     let (page, page_count) = engine.candidate_page_info();
     if page_count > 1 {
@@ -512,7 +566,7 @@ pub(super) fn composition_lines(engine: &Engine, options: DisplayOptions) -> Vec
         } else {
             "Shift+Space 翻頁"
         };
-        lines.push(format!(
+        document.page = Some(format!(
             "第 {} / {} 頁（{page_hint}）",
             page + 1,
             page_count
@@ -521,24 +575,24 @@ pub(super) fn composition_lines(engine: &Engine, options: DisplayOptions) -> Vec
 
     match query_kind {
         QueryKind::SameSound if !engine.pinyin_available() => {
-            lines.push("未載入 pinyi.txt；Esc 取消。".to_owned());
+            document.hint = Some("未載入 pinyi.txt；Esc 取消。".to_owned());
         }
         QueryKind::SameSound => {
-            append_candidate_rows(&mut lines, engine, options);
-            lines.push("空白查詢／翻頁；數字選字；Esc 取消。".to_owned());
+            append_candidate_rows(&mut document.candidates, engine, options);
+            document.hint = Some("空白查詢／翻頁；數字選字；Esc 取消。".to_owned());
         }
         QueryKind::Zhuyin if !engine.pinyin_available() => {
-            lines.push("未載入 pinyi.txt；Esc 取消。".to_owned());
+            document.hint = Some("未載入 pinyi.txt；Esc 取消。".to_owned());
         }
         QueryKind::Zhuyin => {
             if engine
                 .visible_candidates()
                 .is_some_and(|candidates| !candidates.is_empty())
             {
-                append_candidate_rows(&mut lines, engine, options);
-                lines.push("數字選字；空白選字；Esc 取消。".to_owned());
+                append_candidate_rows(&mut document.candidates, engine, options);
+                document.hint = Some("數字選字；空白選字；Esc 取消。".to_owned());
             } else {
-                lines.push("輸入聲調或按空白查詢；Esc 取消。".to_owned());
+                document.hint = Some("輸入聲調或按空白查詢；Esc 取消。".to_owned());
             }
         }
         QueryKind::Liu if engine.code().is_some_and(|code| code.starts_with(",,,")) => {
@@ -546,58 +600,67 @@ pub(super) fn composition_lines(engine: &Engine, options: DisplayOptions) -> Vec
                 .visible_candidates()
                 .is_some_and(|candidates| !candidates.is_empty())
             {
-                append_candidate_rows(&mut lines, engine, options);
-                lines.push("數字選字；空白選字；Esc 取消。".to_owned());
+                append_candidate_rows(&mut document.candidates, engine, options);
+                document.hint = Some("數字選字；空白選字；Esc 取消。".to_owned());
             } else {
-                lines.push("保留命令；Esc 取消。".to_owned());
+                document.hint = Some("保留命令；Esc 取消。".to_owned());
             }
         }
         QueryKind::Liu => {
             if let Some(candidates) = engine.visible_candidates() {
                 for (index, candidate) in candidates.iter().take(6).enumerate() {
-                    lines.push(candidate_row(engine, index, candidate, options));
+                    document
+                        .candidates
+                        .push(candidate_entry(engine, index, candidate, options));
                 }
                 if candidates.is_empty() {
-                    lines.push("無候選；Enter 提交原碼，Esc 取消。".to_owned());
+                    document.hint = Some("無候選；Enter 提交原碼，Esc 取消。".to_owned());
                 }
             } else {
-                lines.push("無候選；Enter 提交原碼，Esc 取消。".to_owned());
+                document.hint = Some("無候選；Enter 提交原碼，Esc 取消。".to_owned());
             }
         }
     }
 
-    lines
+    document
 }
 
-fn append_candidate_rows(lines: &mut Vec<String>, engine: &Engine, options: DisplayOptions) {
+#[cfg(test)]
+pub(super) fn composition_lines(engine: &Engine, options: DisplayOptions) -> Vec<String> {
+    candidate_document(engine, options).accessibility_lines()
+}
+
+fn append_candidate_rows(rows: &mut Vec<CandidateEntry>, engine: &Engine, options: DisplayOptions) {
     if let Some(candidates) = engine.visible_candidates() {
         for (index, candidate) in candidates.iter().take(6).enumerate() {
-            lines.push(candidate_row(engine, index, candidate, options));
+            rows.push(candidate_entry(engine, index, candidate, options));
         }
     }
 }
 
-fn candidate_row(
+fn candidate_entry(
     engine: &Engine,
     index: usize,
     candidate: &str,
     options: DisplayOptions,
-) -> String {
+) -> CandidateEntry {
     let short_code = options
         .show_short_code
         .then(|| engine.shortest_code_for(candidate))
-        .flatten();
-    let mut line = format_candidate_row(index, candidate, short_code);
-    if options.show_pronunciation {
-        if let Some(pronunciations) = engine
-            .pronunciations_for(candidate)
-            .filter(|readings| !readings.is_empty())
-        {
-            line.push_str("  注:");
-            line.push_str(&pronunciations.join("／"));
-        }
+        .flatten()
+        .map(str::to_owned);
+    let pronunciation = options
+        .show_pronunciation
+        .then(|| engine.pronunciations_for(candidate))
+        .flatten()
+        .filter(|readings| !readings.is_empty())
+        .map(|readings| readings.join("／"));
+    CandidateEntry {
+        index,
+        text: candidate.to_owned(),
+        short_code,
+        pronunciation,
     }
-    line
 }
 
 pub(super) unsafe fn create(instance: HINSTANCE, owner: HWND) -> (HWND, HWND) {
@@ -641,6 +704,10 @@ pub(super) unsafe fn create(instance: HINSTANCE, owner: HWND) -> (HWND, HWND) {
             std::ptr::null(),
         )
     };
+    if label == 0 || !render::install(window, label) {
+        unsafe { DestroyWindow(window) };
+        return (0, 0);
+    }
     (window, label)
 }
 
@@ -667,20 +734,22 @@ pub(super) fn refresh(runtime: &Runtime) {
         .active_diagnostics()
         .map(|_| unsafe { IsWindowVisible(runtime.candidate_window) != 0 });
 
-    let wide_text = timing::measure(
+    let document = timing::measure(
         diagnostic_timing.as_mut(),
         timing::RefreshPhase::TextComposition,
-        |_| {
-            let lines = composition_lines(&runtime.engine, runtime.display_options);
-            let text = lines.join("\r\n");
-            wide(&text)
-        },
+        |_| candidate_document(&runtime.engine, runtime.display_options),
     );
-    timing::measure(
+    let accessibility_text = document.accessibility_text();
+    let wide_text = wide(&accessibility_text);
+    let document_changed = render::update_document(runtime.candidate_label, &document);
+    let text_changed = timing::measure(
         diagnostic_timing.as_mut(),
         timing::RefreshPhase::LabelText,
         |_| set_label_text_if_changed(runtime.candidate_label, &wide_text),
     );
+    if document_changed && !text_changed {
+        render::invalidate(runtime.candidate_label);
+    }
 
     let (point, has_cursor, work_area, geometry) = timing::measure(
         diagnostic_timing.as_mut(),
@@ -699,8 +768,13 @@ pub(super) fn refresh(runtime: &Runtime) {
             if let Some(area) = work_area {
                 maximum = cap_popup_geometry(maximum, area);
             }
-            let geometry =
-                fit_geometry_for_refresh(runtime.candidate_label, &wide_text, maximum, work_area);
+            let geometry = fit_document_geometry_for_refresh(
+                runtime.candidate_label,
+                &wide_text,
+                &document,
+                maximum,
+                work_area,
+            );
             (point, has_cursor, work_area, geometry)
         },
     );
@@ -786,18 +860,10 @@ fn fit_popup_geometry(
     maximum
 }
 
-fn fit_geometry_to_label_text(
+fn fit_document_geometry_for_refresh(
     label: HWND,
     text: &[u16],
-    maximum: PopupGeometry,
-) -> Option<PopupGeometry> {
-    let (text_width, text_height) = measure_static_text(label, text, maximum.label_width)?;
-    Some(fit_popup_geometry(maximum, text_width, text_height))
-}
-
-fn fit_geometry_for_refresh(
-    label: HWND,
-    text: &[u16],
+    document: &CandidateDocument,
     maximum: PopupGeometry,
     work_area: Option<WorkArea>,
 ) -> PopupGeometry {
@@ -810,15 +876,21 @@ fn fit_geometry_for_refresh(
             work_area,
             font,
             dpi,
+            document: Some(document.clone()),
         };
         return GEOMETRY_CACHE
             .with_borrow_mut(|cache| {
-                cache.get_or_measure(key, || fit_geometry_to_label_text(label, text, maximum))
+                cache.get_or_measure(key, || {
+                    render::measure_document(label, document, maximum.label_width)
+                        .map(|(width, height)| fit_popup_geometry(maximum, width, height))
+                })
             })
             .unwrap_or(maximum);
     }
     invalidate_geometry_cache(label);
-    fit_geometry_to_label_text(label, text, maximum).unwrap_or(maximum)
+    render::measure_document(label, document, maximum.label_width)
+        .map(|(width, height)| fit_popup_geometry(maximum, width, height))
+        .unwrap_or(maximum)
 }
 
 fn label_dpi(label: HWND) -> Option<(i32, i32)> {
@@ -867,79 +939,6 @@ fn invalidate_render_caches(label: HWND) {
             *cached = None;
         }
     });
-}
-
-fn measure_static_text(label: HWND, text: &[u16], maximum_width: i32) -> Option<(i32, i32)> {
-    if label == 0 || text.is_empty() || text.len() > i32::MAX as usize {
-        return None;
-    }
-    let text_length = text.len() - usize::from(text.last() == Some(&0));
-    if text_length == 0 {
-        return None;
-    }
-
-    let device_context = unsafe { GetDC(label) };
-    if device_context == 0 {
-        return None;
-    }
-
-    let font = unsafe { SendMessageW(label, WM_GETFONT, 0, 0) as HFONT };
-    let previous_font = if font == 0 {
-        0
-    } else {
-        unsafe { SelectObject(device_context, font as HGDIOBJ) }
-    };
-    let font_selected = font == 0 || (previous_font != 0 && previous_font as isize != -1);
-    let measurement = if font_selected {
-        unsafe {
-            measure_static_text_in_dc(device_context, text, text_length, maximum_width.max(1))
-        }
-    } else {
-        None
-    };
-    if previous_font != 0 && previous_font as isize != -1 {
-        unsafe { SelectObject(device_context, previous_font) };
-    }
-    unsafe { ReleaseDC(label, device_context) };
-    measurement
-}
-
-unsafe fn measure_static_text_in_dc(
-    device_context: HDC,
-    text: &[u16],
-    text_length: usize,
-    maximum_width: i32,
-) -> Option<(i32, i32)> {
-    let length = i32::try_from(text_length).ok()?;
-    let measure = |width, flags| {
-        let mut bounds = RECT {
-            left: 0,
-            top: 0,
-            right: width,
-            bottom: 0,
-        };
-        let height = unsafe {
-            DrawTextW(
-                device_context,
-                text.as_ptr(),
-                length,
-                &mut bounds,
-                DT_CALCRECT | flags,
-            )
-        };
-        (height > 0 && bounds.bottom > 0).then_some(bounds)
-    };
-
-    // DrawText measures all explicit lines together. Only constrained text
-    // needs another pass to calculate the wrapped height.
-    let natural = measure(0, 0)?;
-    let width = natural.right.max(1).min(maximum_width);
-    let layout = if natural.right > maximum_width {
-        measure(width, DT_WORDBREAK)?
-    } else {
-        natural
-    };
-    (layout.right <= maximum_width).then_some((width, layout.bottom))
 }
 
 #[cfg(test)]
