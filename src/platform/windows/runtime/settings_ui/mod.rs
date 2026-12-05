@@ -1,14 +1,14 @@
 use std::{mem::size_of, ptr::null};
 
 use liuflow::core::{
-    engine::{Mode, OutputScript},
+    engine::{Command, Mode, OutputScript},
     width::CharacterWidth,
 };
 use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, RECT},
     Graphics::Gdi::{CreateFontIndirectW, DEFAULT_GUI_FONT, DeleteObject, GetStockObject, HFONT},
     UI::{
-        Input::KeyboardAndMouse::EnableWindow,
+        Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus},
         WindowsAndMessaging::{
             BM_SETCHECK, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_ERR,
             CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, GetClientRect, NONCLIENTMETRICSW,
@@ -43,6 +43,13 @@ pub(super) const ID_OPEN_DICTIONARY: usize = 1017;
 pub(super) const ID_DIAGNOSTICS: usize = 1018;
 pub(super) const ID_ABOUT: usize = 1019;
 pub(super) const ID_FINISH: usize = 1020;
+pub(super) const ID_CANDIDATE_ZOOM_DECREASE: usize = 1021;
+pub(super) const ID_CANDIDATE_ZOOM_PERCENT: usize = 1022;
+pub(super) const ID_CANDIDATE_ZOOM_INCREASE: usize = 1023;
+pub(super) const ID_CANDIDATE_MAX_WIDTH: usize = 1024;
+
+const STATIC_STYLE_CENTER: u32 = 0x0001;
+const STATIC_STYLE_CENTER_IMAGE: u32 = 0x0200;
 
 pub(super) const BN_CLICKED: usize = 0;
 pub(super) const CBN_SELCHANGE: usize = 1;
@@ -157,6 +164,8 @@ struct View {
     allow_width_switch: bool,
     show_short_code: bool,
     show_pronunciation: bool,
+    candidate_width: i32,
+    candidate_zoom_steps: i32,
     candidate_opacity_percent: i32,
     typing_sound_enabled: bool,
     typing_sound_volume_percent: i32,
@@ -179,6 +188,8 @@ impl View {
             allow_width_switch: runtime.allow_width_switch,
             show_short_code: runtime.display_options.show_short_code,
             show_pronunciation: runtime.display_options.show_pronunciation,
+            candidate_width: runtime.candidate_width,
+            candidate_zoom_steps: runtime.candidate_zoom_steps,
             candidate_opacity_percent: runtime.candidate_opacity_percent,
             typing_sound_enabled: runtime.typing_sound_enabled,
             typing_sound_volume_percent: runtime.typing_sound_volume_percent,
@@ -200,6 +211,8 @@ pub(super) struct Refresh {
     checks: Vec<(HWND, bool)>,
     combos: Vec<(HWND, i32)>,
     enabled_controls: Vec<(HWND, bool)>,
+    focus_fallbacks: Vec<(HWND, HWND)>,
+    candidate_zoom_label: Option<(HWND, String)>,
     compatibility_status: Option<(HWND, String)>,
     diagnostics_label: Option<(HWND, String)>,
 }
@@ -215,7 +228,19 @@ impl Refresh {
             unsafe { SendMessageW(control, CB_SETCURSEL, selection as usize, 0) };
         }
         for (control, enabled) in self.enabled_controls {
+            if !enabled && unsafe { GetFocus() } == control {
+                if let Some((_, fallback)) = self
+                    .focus_fallbacks
+                    .iter()
+                    .find(|(disabled, _)| *disabled == control)
+                {
+                    unsafe { SetFocus(*fallback) };
+                }
+            }
             unsafe { EnableWindow(control, i32::from(enabled)) };
+        }
+        if let Some((control, label)) = self.candidate_zoom_label {
+            unsafe { SetWindowTextW(control, wide(&label).as_ptr()) };
         }
         if let Some((control, status)) = self.compatibility_status {
             unsafe { SetWindowTextW(control, wide(&status).as_ptr()) };
@@ -243,6 +268,10 @@ pub(super) struct Window {
     width_shortcut: HWND,
     short_code: HWND,
     pronunciation: HWND,
+    candidate_zoom_decrease: HWND,
+    candidate_zoom_percent: HWND,
+    candidate_zoom_increase: HWND,
+    candidate_max_width: HWND,
     candidate_opacity: HWND,
     sound_enabled: HWND,
     sound_volume: HWND,
@@ -274,6 +303,10 @@ impl Window {
             width_shortcut: 0,
             short_code: 0,
             pronunciation: 0,
+            candidate_zoom_decrease: 0,
+            candidate_zoom_percent: 0,
+            candidate_zoom_increase: 0,
+            candidate_max_width: 0,
             candidate_opacity: 0,
             sound_enabled: 0,
             sound_volume: 0,
@@ -540,9 +573,76 @@ impl Window {
         create_label(
             instance,
             parent,
-            "候選窗不透明度",
+            "候選窗縮放",
             434,
             63,
+            154,
+            22,
+            scale,
+            font.handle,
+        );
+        let candidate_zoom_decrease = create_button(
+            instance,
+            parent,
+            "−縮小",
+            ID_CANDIDATE_ZOOM_DECREASE,
+            602,
+            60,
+            54,
+            scale,
+            font.handle,
+        );
+        let candidate_zoom_percent = create_centered_label(
+            instance,
+            parent,
+            "100%",
+            ID_CANDIDATE_ZOOM_PERCENT,
+            660,
+            60,
+            46,
+            32,
+            scale,
+            font.handle,
+        );
+        let candidate_zoom_increase = create_button(
+            instance,
+            parent,
+            "＋放大",
+            ID_CANDIDATE_ZOOM_INCREASE,
+            710,
+            60,
+            58,
+            scale,
+            font.handle,
+        );
+        create_label(
+            instance,
+            parent,
+            "最大寬度",
+            434,
+            98,
+            154,
+            22,
+            scale,
+            font.handle,
+        );
+        let candidate_max_width = create_combo(
+            instance,
+            parent,
+            ID_CANDIDATE_MAX_WIDTH,
+            602,
+            96,
+            168,
+            92,
+            scale,
+            font.handle,
+        );
+        create_label(
+            instance,
+            parent,
+            "候選窗不透明度",
+            434,
+            130,
             154,
             22,
             scale,
@@ -553,7 +653,7 @@ impl Window {
             parent,
             ID_CANDIDATE_OPACITY,
             602,
-            60,
+            128,
             168,
             220,
             scale,
@@ -564,7 +664,7 @@ impl Window {
             parent,
             "0% 完全透明；100% 完全不透明。",
             434,
-            90,
+            156,
             352,
             28,
             scale,
@@ -577,7 +677,7 @@ impl Window {
             "啟用打字音",
             ID_SOUND_ENABLED,
             434,
-            138,
+            184,
             150,
             scale,
             font.handle,
@@ -587,7 +687,7 @@ impl Window {
             parent,
             "播放音量",
             434,
-            172,
+            218,
             154,
             22,
             scale,
@@ -598,7 +698,7 @@ impl Window {
             parent,
             ID_SOUND_VOLUME,
             602,
-            168,
+            216,
             168,
             220,
             scale,
@@ -682,6 +782,10 @@ impl Window {
             mode_switch,
             short_code,
             pronunciation,
+            candidate_zoom_decrease,
+            candidate_zoom_percent,
+            candidate_zoom_increase,
+            candidate_max_width,
             candidate_opacity,
             sound_enabled,
             sound_volume,
@@ -701,6 +805,7 @@ impl Window {
             || !fill_combo(output_script, &SCRIPT_ITEMS)
             || !fill_combo(character_width, &WIDTH_ITEMS)
             || !fill_combo(mode_switch, &MODE_SWITCH_ITEMS)
+            || !fill_combo(candidate_max_width, &CANDIDATE_WIDTH_ITEMS)
             || !fill_percent_combo(candidate_opacity)
             || !fill_percent_combo(sound_volume)
         {
@@ -724,6 +829,10 @@ impl Window {
             width_shortcut,
             short_code,
             pronunciation,
+            candidate_zoom_decrease,
+            candidate_zoom_percent,
+            candidate_zoom_increase,
+            candidate_max_width,
             candidate_opacity,
             sound_enabled,
             sound_volume,
@@ -822,6 +931,34 @@ impl Window {
                 .combos
                 .push((self.mode_switch, mode_switch_index(current.mode_switch)));
         }
+        if previous.map_or(true, |old| old.candidate_width != current.candidate_width) {
+            refresh.combos.push((
+                self.candidate_max_width,
+                candidate_width_index(current.candidate_width),
+            ));
+        }
+        if previous.map_or(true, |old| {
+            old.candidate_zoom_steps != current.candidate_zoom_steps
+        }) {
+            refresh.candidate_zoom_label = Some((
+                self.candidate_zoom_percent,
+                format!("{}%", current.candidate_zoom_steps * 10),
+            ));
+            refresh.enabled_controls.push((
+                self.candidate_zoom_decrease,
+                current.candidate_zoom_steps > super::candidate::MIN_ZOOM_STEPS,
+            ));
+            refresh.enabled_controls.push((
+                self.candidate_zoom_increase,
+                current.candidate_zoom_steps < super::candidate::MAX_ZOOM_STEPS,
+            ));
+            refresh
+                .focus_fallbacks
+                .push((self.candidate_zoom_decrease, self.candidate_zoom_increase));
+            refresh
+                .focus_fallbacks
+                .push((self.candidate_zoom_increase, self.candidate_zoom_decrease));
+        }
         if previous.map_or(true, |old| {
             old.candidate_opacity_percent != current.candidate_opacity_percent
         }) {
@@ -855,6 +992,7 @@ impl Window {
         (!refresh.checks.is_empty()
             || !refresh.combos.is_empty()
             || !refresh.enabled_controls.is_empty()
+            || refresh.candidate_zoom_label.is_some()
             || refresh.compatibility_status.is_some()
             || refresh.diagnostics_label.is_some())
         .then_some(refresh)
@@ -898,6 +1036,12 @@ pub(super) fn action_for(
             ID_WIDTH_SHORTCUT => Some(UiCommand::ToggleWidthShortcut),
             ID_SHORT_CODE => Some(UiCommand::ToggleShortCode),
             ID_PRONUNCIATION => Some(UiCommand::TogglePronunciation),
+            ID_CANDIDATE_ZOOM_DECREASE => {
+                Some(UiCommand::ChangeCandidateZoom(Command::DecreaseZoom))
+            }
+            ID_CANDIDATE_ZOOM_INCREASE => {
+                Some(UiCommand::ChangeCandidateZoom(Command::IncreaseZoom))
+            }
             ID_SOUND_ENABLED => Some(UiCommand::ToggleTypingSound),
             ID_OPEN_DICTIONARY => Some(UiCommand::OpenCustomDictionary),
             ID_DIAGNOSTICS => Some(UiCommand::ToggleDiagnostics),
@@ -942,6 +1086,9 @@ pub(super) fn action_for(
             _ => None,
         },
         ID_CANDIDATE_OPACITY => percent_selection(index).map(UiCommand::SetCandidateOpacity),
+        ID_CANDIDATE_MAX_WIDTH => {
+            candidate_width_selection(index).map(UiCommand::SetCandidateWidth)
+        }
         ID_SOUND_VOLUME => percent_selection(index).map(UiCommand::SetTypingSoundVolume),
         _ => None,
     }
@@ -955,6 +1102,32 @@ const MODE_ITEMS: [&str; 2] = ["中文", "英文"];
 const SCRIPT_ITEMS: [&str; 2] = ["繁體", "簡體"];
 const WIDTH_ITEMS: [&str; 2] = ["半形", "全形"];
 const MODE_SWITCH_ITEMS: [&str; 2] = ["短按 Shift", "Ctrl+Space"];
+const CANDIDATE_WIDTH_ITEMS: [&str; 3] = ["窄", "標準", "寬"];
+
+fn candidate_width_selection(index: i32) -> Option<i32> {
+    match index {
+        0 => Some(super::candidate::SHORT_POPUP_WIDTH),
+        1 => Some(super::candidate::DEFAULT_POPUP_WIDTH),
+        2 => Some(super::candidate::LONG_POPUP_WIDTH),
+        _ => None,
+    }
+}
+
+fn candidate_width_index(width: i32) -> i32 {
+    match width {
+        super::candidate::SHORT_POPUP_WIDTH => 0,
+        super::candidate::DEFAULT_POPUP_WIDTH => 1,
+        super::candidate::LONG_POPUP_WIDTH => 2,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn candidate_width_item(index: i32) -> Option<&'static str> {
+    CANDIDATE_WIDTH_ITEMS
+        .get(usize::try_from(index).ok()?)
+        .copied()
+}
 
 #[cfg(test)]
 pub(super) fn mode_item(index: i32) -> Option<&'static str> {
@@ -1156,6 +1329,34 @@ fn create_label(
         width,
         height,
         0,
+        scale,
+        font,
+    )
+}
+
+fn create_centered_label(
+    instance: HINSTANCE,
+    parent: HWND,
+    text: &str,
+    id: usize,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    scale: f32,
+    font: isize,
+) -> HWND {
+    create_control(
+        instance,
+        parent,
+        "STATIC",
+        text,
+        WS_CHILD | WS_VISIBLE | STATIC_STYLE_CENTER | STATIC_STYLE_CENTER_IMAGE,
+        x,
+        y,
+        width,
+        height,
+        id,
         scale,
         font,
     )

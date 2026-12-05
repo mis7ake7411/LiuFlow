@@ -1,13 +1,13 @@
 use super::super::{ModeSwitchShortcut, UiCommand};
 use super::{
-    BN_CLICKED, CBN_SELCHANGE, ID_ABOUT, ID_CANDIDATE_OPACITY, ID_CHARACTER_WIDTH,
-    ID_COMPATIBILITY, ID_DIAGNOSTICS, ID_EXIT, ID_FINISH, ID_GAME_MODE, ID_INPUT_MODE,
-    ID_MIXED_INPUT, ID_MODE_SHORTCUT, ID_OPEN_DICTIONARY, ID_OUTPUT_SCRIPT, ID_PRONUNCIATION,
-    ID_SHORT_CODE, ID_SOUND_ENABLED, ID_SOUND_VOLUME, ID_STARTUP_MODE, ID_TOGGLE,
-    ID_WIDTH_SHORTCUT, action_for,
+    BN_CLICKED, CBN_SELCHANGE, ID_ABOUT, ID_CANDIDATE_MAX_WIDTH, ID_CANDIDATE_OPACITY,
+    ID_CANDIDATE_ZOOM_DECREASE, ID_CANDIDATE_ZOOM_INCREASE, ID_CHARACTER_WIDTH, ID_COMPATIBILITY,
+    ID_DIAGNOSTICS, ID_EXIT, ID_FINISH, ID_GAME_MODE, ID_INPUT_MODE, ID_MIXED_INPUT,
+    ID_MODE_SHORTCUT, ID_OPEN_DICTIONARY, ID_OUTPUT_SCRIPT, ID_PRONUNCIATION, ID_SHORT_CODE,
+    ID_SOUND_ENABLED, ID_SOUND_VOLUME, ID_STARTUP_MODE, ID_TOGGLE, ID_WIDTH_SHORTCUT, action_for,
 };
 use liuflow::core::{
-    engine::{Mode, OutputScript},
+    engine::{Command, Mode, OutputScript},
     width::CharacterWidth,
 };
 use windows_sys::Win32::{
@@ -292,11 +292,36 @@ fn assert_native_layout(parent: isize, controls: &super::Window, width: i32, hei
         &[
             super::ID_SHORT_CODE,
             super::ID_PRONUNCIATION,
+            super::ID_CANDIDATE_ZOOM_DECREASE,
+            super::ID_CANDIDATE_ZOOM_PERCENT,
+            super::ID_CANDIDATE_ZOOM_INCREASE,
+            super::ID_CANDIDATE_MAX_WIDTH,
             super::ID_CANDIDATE_OPACITY,
             super::ID_SOUND_ENABLED,
             super::ID_SOUND_VOLUME,
         ],
         "candidate and sound settings",
+    );
+
+    let zoom_button = control_rect(parent, super::ID_CANDIDATE_ZOOM_DECREASE);
+    let zoom_percent = control_rect(parent, super::ID_CANDIDATE_ZOOM_PERCENT);
+    let zoom_increase = control_rect(parent, super::ID_CANDIDATE_ZOOM_INCREASE);
+    let max_width = control_rect(parent, super::ID_CANDIDATE_MAX_WIDTH);
+    let opacity = control_rect(parent, super::ID_CANDIDATE_OPACITY);
+    let sound = control_rect(parent, super::ID_SOUND_ENABLED);
+    let volume = control_rect(parent, super::ID_SOUND_VOLUME);
+    assert!(zoom_button.bottom + 3 <= max_width.top);
+    assert!(max_width.bottom <= opacity.top);
+    assert!(opacity.bottom <= sound.top);
+    assert!(sound.bottom <= volume.top);
+    assert!(
+        zoom_button.right <= zoom_percent.left
+            && zoom_percent.right <= zoom_increase.left
+            && zoom_increase.right <= options.right
+    );
+    assert_eq!(
+        (zoom_button.top, zoom_button.bottom),
+        (zoom_percent.top, zoom_percent.bottom)
     );
 
     let rows = [
@@ -315,6 +340,29 @@ fn assert_native_layout(parent: isize, controls: &super::Window, width: i32, hei
     assert!(finish.top >= status_group.bottom && finish.top == exit.top);
     assert!(
         finish.right <= exit.left && exit.right <= client.right && exit.bottom <= client.bottom
+    );
+}
+
+#[test]
+fn candidate_size_actions_map_to_zoom_commands_and_widths() {
+    assert_eq!(
+        action_for(ID_CANDIDATE_ZOOM_DECREASE, BN_CLICKED, None),
+        Some(UiCommand::ChangeCandidateZoom(Command::DecreaseZoom))
+    );
+    assert_eq!(
+        action_for(ID_CANDIDATE_ZOOM_INCREASE, BN_CLICKED, None),
+        Some(UiCommand::ChangeCandidateZoom(Command::IncreaseZoom))
+    );
+    for (index, width, label) in [(0, 320, "窄"), (1, 380, "標準"), (2, 500, "寬")] {
+        assert_eq!(
+            action_for(ID_CANDIDATE_MAX_WIDTH, CBN_SELCHANGE, Some(index)),
+            Some(UiCommand::SetCandidateWidth(width))
+        );
+        assert_eq!(super::candidate_width_item(index), Some(label));
+    }
+    assert_eq!(
+        action_for(ID_CANDIDATE_MAX_WIDTH, CBN_SELCHANGE, Some(3)),
+        None
     );
 }
 
@@ -341,6 +389,14 @@ fn native_settings_controls_exist_and_refresh_checks_selectors_and_dynamic_state
 
         let mut controls = super::Window::create(instance, parent)
             .expect("settings window should create every native control");
+        assert_eq!(
+            window_text(GetDlgItem(parent, super::ID_CANDIDATE_ZOOM_DECREASE as i32)),
+            "−縮小"
+        );
+        assert_eq!(
+            window_text(GetDlgItem(parent, super::ID_CANDIDATE_ZOOM_INCREASE as i32)),
+            "＋放大"
+        );
         for id in [
             super::ID_TOGGLE,
             super::ID_EXIT,
@@ -355,6 +411,10 @@ fn native_settings_controls_exist_and_refresh_checks_selectors_and_dynamic_state
             super::ID_WIDTH_SHORTCUT,
             super::ID_SHORT_CODE,
             super::ID_PRONUNCIATION,
+            super::ID_CANDIDATE_ZOOM_DECREASE,
+            super::ID_CANDIDATE_ZOOM_PERCENT,
+            super::ID_CANDIDATE_ZOOM_INCREASE,
+            super::ID_CANDIDATE_MAX_WIDTH,
             super::ID_CANDIDATE_OPACITY,
             super::ID_SOUND_ENABLED,
             super::ID_SOUND_VOLUME,
@@ -380,6 +440,7 @@ fn native_settings_controls_exist_and_refresh_checks_selectors_and_dynamic_state
             (super::ID_STARTUP_MODE, 2),
             (super::ID_OUTPUT_SCRIPT, 2),
             (super::ID_CHARACTER_WIDTH, 2),
+            (super::ID_CANDIDATE_MAX_WIDTH, 3),
             (super::ID_CANDIDATE_OPACITY, 11),
             (super::ID_SOUND_VOLUME, 11),
         ] {
@@ -387,7 +448,7 @@ fn native_settings_controls_exist_and_refresh_checks_selectors_and_dynamic_state
             assert_eq!(SendMessageW(control, CB_GETCOUNT, 0, 0), expected);
         }
 
-        let view = super::View {
+        let mut view = super::View {
             enabled: false,
             mode: Mode::English,
             mixed_input: true,
@@ -401,6 +462,8 @@ fn native_settings_controls_exist_and_refresh_checks_selectors_and_dynamic_state
             allow_width_switch: true,
             show_short_code: true,
             show_pronunciation: false,
+            candidate_width: 500,
+            candidate_zoom_steps: 12,
             candidate_opacity_percent: 70,
             typing_sound_enabled: true,
             typing_sound_volume_percent: 30,
@@ -478,6 +541,27 @@ fn native_settings_controls_exist_and_refresh_checks_selectors_and_dynamic_state
             ),
             3
         );
+        assert_eq!(
+            SendMessageW(
+                GetDlgItem(parent, super::ID_CANDIDATE_MAX_WIDTH as i32),
+                CB_GETCURSEL,
+                0,
+                0
+            ),
+            2
+        );
+        assert_eq!(
+            window_text(GetDlgItem(parent, super::ID_CANDIDATE_ZOOM_PERCENT as i32)),
+            "120%"
+        );
+        assert_eq!(
+            IsWindowEnabled(GetDlgItem(parent, super::ID_CANDIDATE_ZOOM_DECREASE as i32)),
+            1
+        );
+        assert_eq!(
+            IsWindowEnabled(GetDlgItem(parent, super::ID_CANDIDATE_ZOOM_INCREASE as i32)),
+            1
+        );
 
         let mut label = [0u16; 64];
         GetWindowTextW(
@@ -495,6 +579,52 @@ fn native_settings_controls_exist_and_refresh_checks_selectors_and_dynamic_state
             controls.prepare_refresh(view).is_none(),
             "unchanged state should not write controls again"
         );
+
+        view.candidate_width = 320;
+        view.candidate_zoom_steps = super::super::candidate::MIN_ZOOM_STEPS;
+        controls
+            .prepare_refresh(view)
+            .expect("minimum zoom and width should refresh when reopened")
+            .apply();
+        assert_eq!(
+            SendMessageW(
+                GetDlgItem(parent, super::ID_CANDIDATE_MAX_WIDTH as i32),
+                CB_GETCURSEL,
+                0,
+                0
+            ),
+            0
+        );
+        assert_eq!(
+            window_text(GetDlgItem(parent, super::ID_CANDIDATE_ZOOM_PERCENT as i32)),
+            "30%"
+        );
+        assert_eq!(
+            IsWindowEnabled(GetDlgItem(parent, super::ID_CANDIDATE_ZOOM_DECREASE as i32)),
+            0
+        );
+        assert_eq!(
+            IsWindowEnabled(GetDlgItem(parent, super::ID_CANDIDATE_ZOOM_INCREASE as i32)),
+            1
+        );
+
+        view.candidate_zoom_steps = super::super::candidate::MAX_ZOOM_STEPS;
+        controls
+            .prepare_refresh(view)
+            .expect("maximum zoom should refresh its controls")
+            .apply();
+        assert_eq!(
+            window_text(GetDlgItem(parent, super::ID_CANDIDATE_ZOOM_PERCENT as i32)),
+            "300%"
+        );
+        assert_eq!(
+            IsWindowEnabled(GetDlgItem(parent, super::ID_CANDIDATE_ZOOM_DECREASE as i32)),
+            1
+        );
+        assert_eq!(
+            IsWindowEnabled(GetDlgItem(parent, super::ID_CANDIDATE_ZOOM_INCREASE as i32)),
+            0
+        );
         DestroyWindow(parent);
         drop(controls);
     }
@@ -502,6 +632,16 @@ fn native_settings_controls_exist_and_refresh_checks_selectors_and_dynamic_state
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn window_text(control: isize) -> String {
+    let mut text = [0u16; 64];
+    unsafe { GetWindowTextW(control, text.as_mut_ptr(), text.len() as i32) };
+    let end = text
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(text.len());
+    String::from_utf16(&text[..end]).unwrap()
 }
 
 fn relative_rect(control: isize, parent: isize) -> RECT {

@@ -110,6 +110,8 @@ pub(super) enum UiCommand {
     ToggleWidthShortcut,
     ToggleCompatibilityInput,
     SetCandidateOpacity(i32),
+    SetCandidateWidth(i32),
+    ChangeCandidateZoom(Command),
     ToggleTypingSound,
     SetTypingSoundVolume(i32),
     OpenCustomDictionary,
@@ -1630,6 +1632,43 @@ fn cancel_selected_text_for_close(window: HWND) {
     unsafe { KillTimer(window, SELECTED_TEXT_TIMER_ID) };
 }
 
+fn set_candidate_width_state(runtime: &mut Runtime, width: i32) -> bool {
+    let changed = width != runtime.candidate_width;
+    runtime.candidate_width = width;
+    runtime.status = format!("候選窗最大寬度已設為 {width} px（以 100% 縮放計）。");
+    changed
+}
+
+fn adjust_candidate_zoom_state(
+    runtime: &mut Runtime,
+    command: Command,
+    set_zoom: impl FnOnce(&mut Runtime, i32) -> Result<(), ()>,
+) -> bool {
+    let current = runtime.candidate_zoom_steps;
+    let Some(next) = candidate::zoom_steps_after_command(current, command) else {
+        return false;
+    };
+    if next == current {
+        let bound = if command == Command::IncreaseZoom {
+            candidate::MAX_ZOOM_STEPS * 10
+        } else {
+            candidate::MIN_ZOOM_STEPS * 10
+        };
+        runtime.status = format!("候選視窗縮放已達 {bound}% 邊界。");
+        false
+    } else if set_zoom(runtime, next).is_ok() {
+        runtime.candidate_zoom_preference_steps = runtime.candidate_zoom_steps;
+        runtime.status = format!(
+            "候選視窗縮放已設為 {}%。",
+            runtime.candidate_zoom_steps * 10
+        );
+        true
+    } else {
+        runtime.status = "候選視窗字型建立失敗，縮放維持原設定。".to_owned();
+        false
+    }
+}
+
 fn execute_command(command: Command) {
     let mut show_about = false;
     let mut toggle_diagnostics = false;
@@ -1649,32 +1688,12 @@ fn execute_command(command: Command) {
             }
             Command::ShortWindow | Command::LongWindow => {
                 if let Some(width) = candidate::candidate_width_for_command(command) {
-                    save_preferences = width != runtime.candidate_width;
-                    runtime.candidate_width = width;
-                    runtime.status = format!("候選視窗寬度已設為 {width} px。");
+                    save_preferences = set_candidate_width_state(runtime, width);
                 }
             }
             Command::IncreaseZoom | Command::DecreaseZoom => {
-                let current = runtime.candidate_zoom_steps;
-                let next = candidate::zoom_steps_after_command(current, command)
-                    .expect("zoom command should have a zoom step");
-                if next == current {
-                    let bound = if command == Command::IncreaseZoom {
-                        candidate::MAX_ZOOM_STEPS * 10
-                    } else {
-                        candidate::MIN_ZOOM_STEPS * 10
-                    };
-                    runtime.status = format!("候選視窗縮放已達 {bound}% 邊界。");
-                } else if candidate::set_zoom(runtime, next).is_ok() {
-                    runtime.candidate_zoom_preference_steps = runtime.candidate_zoom_steps;
-                    save_preferences = true;
-                    runtime.status = format!(
-                        "候選視窗縮放已設為 {}%。",
-                        runtime.candidate_zoom_steps * 10
-                    );
-                } else {
-                    runtime.status = "候選視窗字型建立失敗，縮放維持原設定。".to_owned();
-                }
+                save_preferences =
+                    adjust_candidate_zoom_state(runtime, command, candidate::set_zoom);
             }
             Command::SimplifiedOutput | Command::TraditionalOutput => {
                 runtime.status = output_script_status(runtime.engine.output_script()).to_owned();
@@ -1742,6 +1761,16 @@ fn dispatch_ui_command(command: UiCommand, window: HWND) {
         }
         UiCommand::ToggleWidthShortcut => toggle_width_shortcut(),
         UiCommand::SetCandidateOpacity(percent) => set_candidate_opacity(percent),
+        UiCommand::SetCandidateWidth(width) => update_runtime_and_refresh(|runtime| {
+            if set_candidate_width_state(runtime, width) {
+                persist_preferences(runtime);
+            }
+        }),
+        UiCommand::ChangeCandidateZoom(command) => update_runtime_and_refresh(|runtime| {
+            if adjust_candidate_zoom_state(runtime, command, candidate::set_zoom) {
+                persist_preferences(runtime);
+            }
+        }),
         UiCommand::ToggleTypingSound => toggle_typing_sound(),
         UiCommand::SetTypingSoundVolume(percent) => set_typing_sound_volume(percent),
         UiCommand::OpenCustomDictionary => open_custom_dictionary_editor(),
