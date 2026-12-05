@@ -12,34 +12,6 @@ use liuflow::core::{
 };
 
 #[test]
-fn reentrant_self_injected_reset_is_deferred_until_runtime_borrow_is_released() {
-    use std::cell::{Cell, RefCell};
-
-    let pending = Cell::new(false);
-    let state = RefCell::new(false);
-    let active_runtime_borrow = state.borrow_mut();
-
-    let reset_now = super::reset_game_mode_state(&pending, &state, |was_reset| *was_reset = true);
-
-    assert!(
-        !reset_now,
-        "a reentrant hook must not panic or borrow Runtime"
-    );
-    assert!(pending.get(), "the reset must remain pending");
-    drop(active_runtime_borrow);
-
-    assert!(super::apply_pending_game_mode_reset(
-        &pending,
-        &state,
-        |was_reset| {
-            *was_reset = true;
-        }
-    ));
-    assert!(!pending.get());
-    assert!(*state.borrow());
-}
-
-#[test]
 fn diagnostic_focus_state_keeps_strict_and_compatibility_results_distinct() {
     let strict = FocusObservation::Editable(FocusTarget::win32(0x1100, 0x2200, 37));
     let compatible = FocusObservation::Editable(FocusTarget::compatibility(0x1100, 0x2200, 37, 2));

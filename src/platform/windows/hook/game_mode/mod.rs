@@ -1,3 +1,5 @@
+use std::cell::{Cell, RefCell};
+
 use windows_sys::Win32::Foundation::HWND;
 
 use super::super::{
@@ -8,6 +10,67 @@ use super::super::{
     runtime::Runtime,
 };
 use liuflow::core::engine::{Command, Key, Mode};
+
+thread_local! {
+    static PENDING_GAME_MODE_RESET: Cell<bool> = const { Cell::new(false) };
+}
+
+fn reset_game_mode_state<T>(
+    pending: &Cell<bool>,
+    state: &RefCell<T>,
+    reset: impl FnOnce(&mut T),
+) -> bool {
+    match state.try_borrow_mut() {
+        Ok(mut state) => {
+            reset(&mut state);
+            pending.set(false);
+            true
+        }
+        Err(_) => {
+            pending.set(true);
+            false
+        }
+    }
+}
+
+fn apply_pending_game_mode_reset<T>(
+    pending: &Cell<bool>,
+    state: &RefCell<T>,
+    reset: impl FnOnce(&mut T),
+) -> bool {
+    pending.get() && reset_game_mode_state(pending, state, reset)
+}
+
+pub(super) fn reset_runtime_game_mode_commands_if_available() {
+    PENDING_GAME_MODE_RESET.with(|pending| {
+        super::super::runtime::RUNTIME.with(|state| {
+            reset_game_mode_state(pending, state, |binding| {
+                if let Some(runtime) = binding.as_mut() {
+                    runtime.game_mode_commands.reset();
+                }
+            });
+        });
+    });
+}
+
+pub(super) fn apply_deferred_runtime_game_mode_reset() {
+    PENDING_GAME_MODE_RESET.with(|pending| {
+        if !pending.get() {
+            return;
+        }
+        super::super::runtime::RUNTIME.with(|state| {
+            apply_pending_game_mode_reset(pending, state, |binding| {
+                if let Some(runtime) = binding.as_mut() {
+                    runtime.game_mode_commands.reset();
+                }
+            });
+        });
+    });
+}
+
+pub(super) fn clear_pending_reset() {
+    PENDING_GAME_MODE_RESET.with(|pending| pending.set(false));
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum LockedKeyRoute {
