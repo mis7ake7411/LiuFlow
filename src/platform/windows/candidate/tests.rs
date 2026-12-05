@@ -1,6 +1,7 @@
 use std::mem::{size_of, zeroed};
 
-use windows_sys::Win32::Foundation::{POINT, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::UI::WindowsAndMessaging::{WINDOWPOS, WM_WINDOWPOSCHANGING};
 
 use super::{
     DEFAULT_POPUP_WIDTH, DEFAULT_ZOOM_STEPS, DeleteObject, DisplayOptions, GetObjectW,
@@ -15,11 +16,40 @@ use liuflow::core::{
     pinyin::PinyinDictionary,
 };
 
+thread_local! {
+    static WINDOWPOS_FLAGS: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
 #[test]
 fn candidate_shown_diagnostic_tracks_only_a_hidden_to_visible_transition() {
     assert!(super::super::diagnostics::instrumentation::candidate_shown_transition(false, true));
     assert!(!super::super::diagnostics::instrumentation::candidate_shown_transition(true, true));
     assert!(!super::super::diagnostics::instrumentation::candidate_shown_transition(false, false));
+}
+
+unsafe extern "system" fn capture_windowpos_flags(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    ref_data: usize,
+) -> LRESULT {
+    if message == WM_WINDOWPOSCHANGING {
+        let position = unsafe { &*(lparam as *const WINDOWPOS) };
+        if let Some(index) = match ref_data {
+            11 => Some(0),
+            12 => Some(1),
+            _ => None,
+        } {
+            WINDOWPOS_FLAGS.with(|flags| {
+                let mut current = flags.get();
+                current[index] = position.flags;
+                flags.set(current);
+            });
+        }
+    }
+    unsafe { windows_sys::Win32::UI::Shell::DefSubclassProc(window, message, wparam, lparam) }
 }
 
 const PINYIN_SOURCE: &str = "VERSION_0.01\n\
@@ -660,15 +690,15 @@ fn selected_font_height(label: windows_sys::Win32::Foundation::HWND) -> i32 {
     metrics.tmHeight
 }
 
-struct HiddenCandidateLabel {
-    window: windows_sys::Win32::Foundation::HWND,
-    label: windows_sys::Win32::Foundation::HWND,
+pub(super) struct HiddenCandidateLabel {
+    pub(super) window: windows_sys::Win32::Foundation::HWND,
+    pub(super) label: windows_sys::Win32::Foundation::HWND,
     base_font: HFONT,
     zoom_font: HFONT,
 }
 
 impl HiddenCandidateLabel {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let (window, label) = unsafe { super::create(0, 0) };
         let mut hidden = Self {
             window,
@@ -1043,12 +1073,14 @@ fn native_label_resize_is_skipped_when_current_and_repaired_after_external_resiz
     assert!(!super::resize_label_for_geometry(
         hidden.window,
         hidden.label,
-        geometry
+        geometry,
+        None
     ));
     assert!(!super::resize_label_for_geometry(
         hidden.window,
         hidden.label,
-        geometry
+        geometry,
+        None
     ));
 
     assert_ne!(
@@ -1068,7 +1100,8 @@ fn native_label_resize_is_skipped_when_current_and_repaired_after_external_resiz
     assert!(super::resize_label_for_geometry(
         hidden.window,
         hidden.label,
-        geometry
+        geometry,
+        None
     ));
     assert!(super::label_rect_matches(
         hidden.window,
@@ -1078,8 +1111,76 @@ fn native_label_resize_is_skipped_when_current_and_repaired_after_external_resiz
     assert!(!super::resize_label_for_geometry(
         hidden.window,
         hidden.label,
-        geometry
+        geometry,
+        None
     ));
+}
+
+#[test]
+fn typing_window_positions_defer_erasure_without_disabling_redraw() {
+    use windows_sys::Win32::UI::Shell::{RemoveWindowSubclass, SetWindowSubclass};
+
+    let hidden = HiddenCandidateLabel::new();
+    let geometry = popup_geometry(DEFAULT_POPUP_WIDTH, DEFAULT_ZOOM_STEPS);
+    let position = POINT { x: 40, y: 60 };
+    WINDOWPOS_FLAGS.with(|flags| flags.set([0; 2]));
+
+    assert_ne!(
+        unsafe {
+            super::SetWindowPos(
+                hidden.label,
+                0,
+                geometry.inset + 8,
+                geometry.inset + 4,
+                geometry.label_width - 12,
+                geometry.label_height - 10,
+                super::SWP_NOACTIVATE | super::SWP_NOZORDER,
+            )
+        },
+        0
+    );
+    assert_ne!(
+        unsafe { SetWindowSubclass(hidden.label, Some(capture_windowpos_flags), 11, 11,) },
+        0
+    );
+    assert!(super::resize_label_for_geometry(
+        hidden.window,
+        hidden.label,
+        geometry,
+        None
+    ));
+    unsafe { RemoveWindowSubclass(hidden.label, Some(capture_windowpos_flags), 11) };
+
+    assert_ne!(
+        unsafe { SetWindowSubclass(hidden.window, Some(capture_windowpos_flags), 12, 12,) },
+        0
+    );
+    assert!(super::present_popup_if_needed(
+        hidden.window,
+        Some(position),
+        geometry,
+        None
+    ));
+    unsafe { RemoveWindowSubclass(hidden.window, Some(capture_windowpos_flags), 12) };
+
+    let [child_flags, popup_flags] = WINDOWPOS_FLAGS.with(|flags| flags.get());
+    let defer_erasure = windows_sys::Win32::UI::WindowsAndMessaging::SWP_DEFERERASE;
+    let no_redraw = windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOREDRAW;
+    for (name, flags) in [("child", child_flags), ("popup", popup_flags)] {
+        assert_ne!(
+            flags & defer_erasure,
+            0,
+            "{name} SetWindowPos should defer erasure"
+        );
+        assert_eq!(
+            flags & no_redraw,
+            0,
+            "{name} SetWindowPos should keep ordinary redraw enabled"
+        );
+    }
+    assert_ne!(child_flags & super::SWP_NOACTIVATE, 0);
+    assert_ne!(child_flags & super::SWP_NOZORDER, 0);
+    assert_ne!(popup_flags & super::SWP_NOACTIVATE, 0);
 }
 
 #[test]
@@ -1091,7 +1192,8 @@ fn native_popup_presentation_is_skipped_when_current_and_repairs_external_change
     assert!(super::present_popup_if_needed(
         hidden.window,
         Some(position),
-        geometry
+        geometry,
+        None
     ));
     assert_eq!(
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hidden.window) },
@@ -1100,7 +1202,8 @@ fn native_popup_presentation_is_skipped_when_current_and_repairs_external_change
     assert!(!super::present_popup_if_needed(
         hidden.window,
         Some(position),
-        geometry
+        geometry,
+        None
     ));
     assert!(popup_matches(hidden.window, geometry, Some(position)));
 
@@ -1122,7 +1225,8 @@ fn native_popup_presentation_is_skipped_when_current_and_repairs_external_change
     assert!(super::present_popup_if_needed(
         hidden.window,
         Some(position),
-        geometry
+        geometry,
+        None
     ));
     assert!(popup_matches(hidden.window, geometry, Some(position)));
 
@@ -1143,7 +1247,8 @@ fn native_popup_presentation_is_skipped_when_current_and_repairs_external_change
     assert!(super::present_popup_if_needed(
         hidden.window,
         Some(position),
-        geometry
+        geometry,
+        None
     ));
     assert!(popup_matches(hidden.window, geometry, Some(position)));
 }
@@ -1203,7 +1308,8 @@ fn first_popup_presentation_positions_and_shows_without_activation() {
     assert!(super::present_popup_if_needed(
         hidden.window,
         Some(position),
-        geometry
+        geometry,
+        None
     ));
 
     assert_eq!(
@@ -1261,7 +1367,8 @@ fn popup_presentation_without_cursor_preserves_position_and_z_order() {
     assert!(super::present_popup_if_needed(
         hidden.window,
         None,
-        geometry
+        geometry,
+        None
     ));
 
     assert_eq!(
@@ -1286,7 +1393,8 @@ fn popup_presentation_without_cursor_preserves_position_and_z_order() {
     assert!(super::present_popup_if_needed(
         hidden.window,
         Some(position),
-        geometry
+        geometry,
+        None
     ));
     assert_ne!(
         unsafe { super::GetWindowLongPtrW(hidden.window, super::GWL_EXSTYLE) }

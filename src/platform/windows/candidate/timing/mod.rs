@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use super::super::diagnostics::{Event, Session};
 
-const PHASE_COUNT: usize = 6;
+const PHASE_COUNT: usize = 8;
 const PHASE_REPORT_THRESHOLD: Duration = Duration::from_millis(16);
 
 #[repr(usize)]
@@ -14,6 +14,8 @@ pub(super) enum RefreshPhase {
     ChildLayout,
     PopupPresent,
     ShownDiagnosticPids,
+    ChildSetWindowPos,
+    PopupSetWindowPos,
 }
 
 impl RefreshPhase {
@@ -27,7 +29,9 @@ impl RefreshPhase {
             Self::LabelText => Event::CandidateRefreshLabelText,
             Self::CursorWorkAreaMeasure => Event::CandidateRefreshCursorWorkAreaMeasure,
             Self::ChildLayout => Event::CandidateRefreshChildLayout,
+            Self::ChildSetWindowPos => Event::CandidateRefreshChildSetWindowPos,
             Self::PopupPresent => Event::CandidateRefreshPopupPresent,
+            Self::PopupSetWindowPos => Event::CandidateRefreshPopupSetWindowPos,
             Self::ShownDiagnosticPids => Event::CandidateRefreshShownDiagnosticPids,
         }
     }
@@ -38,7 +42,9 @@ const REFRESH_PHASES: [RefreshPhase; PHASE_COUNT] = [
     RefreshPhase::LabelText,
     RefreshPhase::CursorWorkAreaMeasure,
     RefreshPhase::ChildLayout,
+    RefreshPhase::ChildSetWindowPos,
     RefreshPhase::PopupPresent,
+    RefreshPhase::PopupSetWindowPos,
     RefreshPhase::ShownDiagnosticPids,
 ];
 
@@ -85,13 +91,6 @@ impl RefreshTiming {
         self.started.elapsed()
     }
 
-    fn measure<T>(&mut self, phase: RefreshPhase, operation: impl FnOnce() -> T) -> T {
-        let started = Instant::now();
-        let result = operation();
-        self.phases.record(phase, started.elapsed());
-        result
-    }
-
     pub(super) fn observe_phases(&self, session: &Session, total: Duration) {
         for (event, duration) in self.phases.reportable(total) {
             session.observe(event, None, None, duration);
@@ -100,13 +99,18 @@ impl RefreshTiming {
 }
 
 pub(super) fn measure<T>(
-    timing: &mut Option<RefreshTiming>,
+    timing: Option<&mut RefreshTiming>,
     phase: RefreshPhase,
-    operation: impl FnOnce() -> T,
+    operation: impl FnOnce(Option<&mut RefreshTiming>) -> T,
 ) -> T {
     match timing {
-        Some(timing) => timing.measure(phase, operation),
-        None => operation(),
+        Some(timing) => {
+            let started = Instant::now();
+            let result = operation(Some(&mut *timing));
+            timing.phases.record(phase, started.elapsed());
+            result
+        }
+        None => operation(None),
     }
 }
 

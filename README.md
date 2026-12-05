@@ -100,7 +100,9 @@ Backspace 可刪改，Esc 可取消。Enter 與短 Shift 不會將查詢命令�
 | `candidate_refresh_label_text` | 檢查並更新候選窗控制項的文字。 |
 | `candidate_refresh_cursor_work_area_measure` | 取得游標與螢幕工作區，計算容納候選文字需要的尺寸。 |
 | `candidate_refresh_child_layout` | 核對並調整候選窗內文字控制項的尺寸與位置。 |
+| `candidate_refresh_child_set_window_pos` | 調整文字控制項時才記錄 `SetWindowPos` 的耗時。上列 `candidate_refresh_child_layout` 已包含這段時間。 |
 | `candidate_refresh_popup_present` | 核對候選窗的位置、大小與顯示狀態，套用需要的變更或隱藏視窗。 |
+| `candidate_refresh_popup_set_window_pos` | 呼叫 `SetWindowPos` 顯示或調整候選窗時才記錄。上列 `candidate_refresh_popup_present` 已包含這段時間。 |
 | `candidate_refresh_shown_diagnostic_pids` | 候選窗剛出現且有輸入目標時，為診斷記錄取得程序識別碼。 |
 
 ### 相容輸入

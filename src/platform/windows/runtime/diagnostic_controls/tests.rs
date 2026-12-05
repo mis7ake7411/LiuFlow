@@ -128,14 +128,30 @@ fn slow_native_show_and_hide_record_the_phases_each_refresh_ran() {
     let log = fs::read_to_string(path).unwrap();
     let mut batches = Vec::new();
     let mut shown = 0;
+    let mut child_layout_us = None;
+    let mut child_set_window_pos_us = None;
+    let mut popup_present_us = None;
+    let mut popup_set_window_pos_us = None;
     for row in log.lines() {
         let columns: Vec<_> = row.split('\t').collect();
         match columns.get(3).copied() {
             Some("candidate_shown") => shown += 1,
             Some("candidate_refresh_return") => batches.push(Vec::new()),
             Some(phase) if phase.starts_with("candidate_refresh_") => {
+                if phase == "candidate_refresh_child_layout" && batches.len() == 1 {
+                    child_layout_us = Some(columns[4].parse::<u64>().unwrap());
+                }
+                if phase == "candidate_refresh_child_set_window_pos" && batches.len() == 1 {
+                    child_set_window_pos_us = Some(columns[4].parse::<u64>().unwrap());
+                }
                 if phase == "candidate_refresh_popup_present" {
                     assert!(columns[4].parse::<u64>().unwrap() >= 16_000);
+                    if batches.len() == 1 {
+                        popup_present_us = Some(columns[4].parse::<u64>().unwrap());
+                    }
+                }
+                if phase == "candidate_refresh_popup_set_window_pos" && batches.len() == 1 {
+                    popup_set_window_pos_us = Some(columns[4].parse::<u64>().unwrap());
                 }
                 batches.last_mut().unwrap().push(phase);
             }
@@ -151,9 +167,20 @@ fn slow_native_show_and_hide_record_the_phases_each_refresh_ran() {
             "candidate_refresh_label_text",
             "candidate_refresh_cursor_work_area_measure",
             "candidate_refresh_child_layout",
+            "candidate_refresh_child_set_window_pos",
             "candidate_refresh_popup_present",
+            "candidate_refresh_popup_set_window_pos",
             "candidate_refresh_shown_diagnostic_pids",
         ]
     );
     assert_eq!(batches[1], ["candidate_refresh_popup_present"]);
+    let child_layout_us = child_layout_us.expect("aggregate child timing should remain logged");
+    let child_set_window_pos_us =
+        child_set_window_pos_us.expect("native child layout should be timed separately");
+    assert!(child_set_window_pos_us <= child_layout_us);
+    let popup_present_us = popup_present_us.expect("aggregate popup timing should remain logged");
+    let popup_set_window_pos_us =
+        popup_set_window_pos_us.expect("native popup placement should be timed separately");
+    assert!(popup_set_window_pos_us >= 16_000);
+    assert!(popup_set_window_pos_us <= popup_present_us);
 }

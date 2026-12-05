@@ -15,7 +15,9 @@ pub(in crate::platform::windows) enum Event {
     CandidateRefreshLabelText,
     CandidateRefreshCursorWorkAreaMeasure,
     CandidateRefreshChildLayout,
+    CandidateRefreshChildSetWindowPos,
     CandidateRefreshPopupPresent,
+    CandidateRefreshPopupSetWindowPos,
     CandidateRefreshShownDiagnosticPids,
 }
 
@@ -72,7 +74,9 @@ impl Event {
                 "candidate_refresh_cursor_work_area_measure"
             }
             Self::CandidateRefreshChildLayout => "candidate_refresh_child_layout",
+            Self::CandidateRefreshChildSetWindowPos => "candidate_refresh_child_set_window_pos",
             Self::CandidateRefreshPopupPresent => "candidate_refresh_popup_present",
+            Self::CandidateRefreshPopupSetWindowPos => "candidate_refresh_popup_set_window_pos",
             Self::CandidateRefreshShownDiagnosticPids => "candidate_refresh_shown_diagnostic_pids",
         }
     }

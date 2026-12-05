@@ -140,12 +140,20 @@ fn writes_input_phase_timings_with_the_existing_tsv_columns() {
             Duration::from_micros(20),
         ),
         (
-            Event::CandidateRefreshPopupPresent,
+            Event::CandidateRefreshChildSetWindowPos,
             Duration::from_micros(21),
         ),
         (
-            Event::CandidateRefreshShownDiagnosticPids,
+            Event::CandidateRefreshPopupPresent,
             Duration::from_micros(22),
+        ),
+        (
+            Event::CandidateRefreshPopupSetWindowPos,
+            Duration::from_micros(23),
+        ),
+        (
+            Event::CandidateRefreshShownDiagnosticPids,
+            Duration::from_micros(24),
         ),
     ] {
         assert_eq!(
@@ -178,7 +186,9 @@ fn writes_input_phase_timings_with_the_existing_tsv_columns() {
         "candidate_refresh_label_text",
         "candidate_refresh_cursor_work_area_measure",
         "candidate_refresh_child_layout",
+        "candidate_refresh_child_set_window_pos",
         "candidate_refresh_popup_present",
+        "candidate_refresh_popup_set_window_pos",
         "candidate_refresh_shown_diagnostic_pids",
     ] {
         assert!(
