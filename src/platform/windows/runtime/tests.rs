@@ -625,49 +625,18 @@ fn invalid_custom_dictionary_does_not_replace_current_engine_entries() {
 
 #[test]
 fn mode_switch_shortcut_defaults_to_shift_and_can_be_changed_to_ctrl_space() {
-    let shortcut = ModeSwitchShortcut::default();
+    let mut runtime = test_runtime();
 
-    assert_eq!(shortcut, ModeSwitchShortcut::ShiftTap);
-    assert!(shortcut.shift_enabled());
-    assert_eq!(shortcut.toggle(), ModeSwitchShortcut::CtrlSpace);
-    assert!(!shortcut.toggle().shift_enabled());
-    assert_eq!(shortcut.toggle().toggle(), ModeSwitchShortcut::ShiftTap);
-}
+    assert_eq!(runtime.mode_switch, ModeSwitchShortcut::default());
+    assert!(runtime.mode_switch.shift_enabled());
 
-#[test]
-fn changing_shortcut_clears_composition_target_and_queued_commits() {
-    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
-        .expect("test dictionary should be valid");
-    let mut engine = Engine::new(dictionary);
-    engine.set_enabled(true);
-    assert_eq!(engine.process(Key::Character('a')), Action::Updated);
-    let focus = FocusTarget::win32(1, 2, 3);
-    let mut target = Some(focus);
-    let mut pending_commits = PendingCommitQueue::default();
-    pending_commits
-        .enqueue(
-            PendingCommit {
-                target: focus,
-                text: "a".to_owned(),
-            },
-            || Ok(()),
-        )
-        .expect("test commit should be queued");
-    let mut pending_commit_warning = Some("old warning".to_owned());
+    set_mode_switch_shortcut(&mut runtime, ModeSwitchShortcut::CtrlSpace);
+    assert_eq!(runtime.mode_switch, ModeSwitchShortcut::CtrlSpace);
+    assert!(!runtime.mode_switch.shift_enabled());
 
-    clear_shortcut_change_state(
-        &mut engine,
-        &mut target,
-        &mut pending_commits,
-        &mut pending_commit_warning,
-    );
-
-    assert!(engine.enabled());
-    assert_eq!(engine.mode(), Mode::Chinese);
-    assert_eq!(engine.code(), None);
-    assert_eq!(target, None);
-    assert_eq!(pending_commits.pop_front(), None);
-    assert_eq!(pending_commit_warning, None);
+    set_mode_switch_shortcut(&mut runtime, ModeSwitchShortcut::ShiftTap);
+    assert_eq!(runtime.mode_switch, ModeSwitchShortcut::ShiftTap);
+    assert!(runtime.mode_switch.shift_enabled());
 }
 
 #[test]
@@ -706,14 +675,95 @@ fn input_mode_change_cancels_selected_operation_through_the_existing_queue_clear
 }
 
 #[test]
-fn mode_switch_shortcut_change_cancels_selected_operation() {
+fn changing_shortcut_resets_composition_targets_queues_and_selected_work() {
     let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    let target = FocusTarget::win32(1, 2, 3);
+    runtime.target = Some(target);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target,
+                text: "待送文字".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+    runtime.pending_commit_warning = Some("舊佇列警告".to_owned());
+    runtime.send_queue.queued_status = Some("佇列狀態".to_owned());
     let cancelled = seed_selected_operation(&mut runtime);
+    assert!(
+        !runtime
+            .shift_taps
+            .update(VK_LSHIFT, true, 10, &mut runtime.modifier_keys_down,)
+    );
 
-    toggle_mode_switch_shortcut_state(&mut runtime);
+    set_mode_switch_shortcut(&mut runtime, ModeSwitchShortcut::CtrlSpace);
 
+    assert!(runtime.engine.enabled());
+    assert_eq!(runtime.engine.mode(), Mode::Chinese);
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.target, None);
+    assert_eq!(runtime.pending_commits.pop_front(), None);
+    assert_eq!(runtime.pending_commit_warning, None);
+    assert_eq!(runtime.send_queue.queued_status, None);
     assert!(cancelled.load(Ordering::Acquire));
     assert_eq!(runtime.mode_switch, ModeSwitchShortcut::CtrlSpace);
+    assert!(
+        !runtime
+            .shift_taps
+            .update(VK_LSHIFT, false, 20, &mut runtime.modifier_keys_down,)
+    );
+}
+
+#[test]
+fn unchanged_settings_selections_preserve_runtime_state_and_do_not_save() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    let target = FocusTarget::win32(1, 2, 3);
+    runtime.target = Some(target);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target,
+                text: "待送文字".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+    runtime.send_queue.queued_status = Some("佇列狀態".to_owned());
+    let selected_cancelled = seed_selected_operation(&mut runtime);
+    runtime.status = "既有狀態".to_owned();
+    runtime.allow_width_switch = false;
+
+    set_startup_mode(&mut runtime, Mode::Chinese);
+    set_mode_switch_shortcut(&mut runtime, ModeSwitchShortcut::ShiftTap);
+    set_character_width(&mut runtime, CharacterWidth::Half);
+
+    assert_eq!(runtime.status, "既有狀態");
+    assert_eq!(runtime.startup_mode, Mode::Chinese);
+    assert_eq!(runtime.mode_switch, ModeSwitchShortcut::ShiftTap);
+    assert_eq!(runtime.character_width, CharacterWidth::Half);
+    assert_eq!(runtime.engine.code(), Some("a"));
+    assert_eq!(runtime.target, Some(target));
+    assert!(!selected_cancelled.load(Ordering::Acquire));
+    assert_eq!(
+        runtime.pending_commits.pop_front(),
+        Some(PendingCommit {
+            target,
+            text: "待送文字".to_owned(),
+        })
+    );
+    assert_eq!(
+        runtime.send_queue.queued_status.as_deref(),
+        Some("佇列狀態")
+    );
+    assert_eq!(runtime.saved_settings, Settings::default());
+    assert_eq!(runtime.settings_warning, None);
 }
 
 #[test]
@@ -760,7 +810,7 @@ fn app_command_message_ids_round_trip_without_accepting_unknown_ids() {
 }
 
 #[test]
-fn startup_mode_preference_toggles_without_changing_current_input_or_queued_text() {
+fn startup_mode_preference_sets_without_changing_current_input_or_queued_text() {
     let mut runtime = test_runtime();
     runtime.engine.set_enabled(true);
     assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
@@ -776,7 +826,7 @@ fn startup_mode_preference_toggles_without_changing_current_input_or_queued_text
         .expect("test commit should be queued");
 
     assert_eq!(runtime.startup_mode, Mode::Chinese);
-    toggle_startup_mode_state(&mut runtime);
+    set_startup_mode(&mut runtime, Mode::English);
 
     assert_eq!(runtime.startup_mode, Mode::English);
     assert!(runtime.engine.enabled());

@@ -19,7 +19,7 @@ use liuflow::core::engine::{Mode, OutputScript};
 use liuflow::core::width::CharacterWidth;
 
 use super::icon;
-use super::runtime::WM_TRAY_CALLBACK;
+use super::runtime::{UiCommand, WM_TRAY_CALLBACK};
 
 const ICON_ID: u32 = 1;
 const ID_SHOW_MAIN_WINDOW: u32 = 4001;
@@ -33,31 +33,6 @@ const ID_TOGGLE_CHARACTER_WIDTH: u32 = 4014;
 const TASKBAR_CREATED: &[u16] = &[
     84, 97, 115, 107, 98, 97, 114, 67, 114, 101, 97, 116, 101, 100, 0,
 ];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum TrayCommand {
-    ToggleDiagnostics,
-    ShowMainWindow,
-    ToggleEnabled,
-    ToggleGameMode,
-    SelectChinese,
-    SelectEnglish,
-    SelectSimplifiedOutput,
-    SelectTraditionalOutput,
-    ToggleMixedInput,
-    ToggleStartupMode,
-    ToggleShortCode,
-    TogglePronunciation,
-    ToggleCharacterWidth,
-    ToggleWidthShortcut,
-    ToggleCompatibilityInput,
-    SetCandidateOpacity(i32),
-    ToggleTypingSound,
-    SetTypingSoundVolume(i32),
-    OpenCustomDictionary,
-    About,
-    Exit,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum RecordingState {
@@ -255,7 +230,7 @@ pub(super) fn is_context_menu_notification(lparam: isize) -> bool {
     icon_id == ICON_ID && (event == WM_CONTEXTMENU || event == WM_RBUTTONUP)
 }
 
-pub(super) fn show_context_menu(window: HWND, state: MenuState) -> Option<TrayCommand> {
+pub(super) fn show_context_menu(window: HWND, state: MenuState) -> Option<UiCommand> {
     let menu = build_context_menu(state)?;
 
     let mut cursor = POINT { x: 0, y: 0 };
@@ -339,16 +314,16 @@ fn menu_entries(state: MenuState) -> [MenuEntry; 11] {
     ]
 }
 
-pub(super) fn command_from_menu_id(id: u32) -> Option<TrayCommand> {
+pub(super) fn command_from_menu_id(id: u32) -> Option<UiCommand> {
     match id {
-        ID_SHOW_MAIN_WINDOW => Some(TrayCommand::ShowMainWindow),
-        ID_TOGGLE_ENABLED => Some(TrayCommand::ToggleEnabled),
-        ID_TOGGLE_GAME_MODE => Some(TrayCommand::ToggleGameMode),
-        ID_SELECT_CHINESE => Some(TrayCommand::SelectChinese),
-        ID_SELECT_ENGLISH => Some(TrayCommand::SelectEnglish),
-        ID_TOGGLE_MIXED_INPUT => Some(TrayCommand::ToggleMixedInput),
-        ID_TOGGLE_CHARACTER_WIDTH => Some(TrayCommand::ToggleCharacterWidth),
-        ID_EXIT => Some(TrayCommand::Exit),
+        ID_SHOW_MAIN_WINDOW => Some(UiCommand::ShowMainWindow),
+        ID_TOGGLE_ENABLED => Some(UiCommand::ToggleEnabled),
+        ID_TOGGLE_GAME_MODE => Some(UiCommand::ToggleGameMode),
+        ID_SELECT_CHINESE => Some(UiCommand::SetInputMode(Mode::Chinese)),
+        ID_SELECT_ENGLISH => Some(UiCommand::SetInputMode(Mode::English)),
+        ID_TOGGLE_MIXED_INPUT => Some(UiCommand::ToggleMixedInput),
+        ID_TOGGLE_CHARACTER_WIDTH => Some(UiCommand::ToggleCharacterWidth),
+        ID_EXIT => Some(UiCommand::Exit),
         _ => None,
     }
 }

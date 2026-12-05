@@ -43,7 +43,7 @@ use super::{
     },
     pinyin_files::{self, PinyinLoad},
     settings_files::{self, SettingsFile},
-    tray::{self, TrayCommand},
+    tray,
     typing_sound::{self, KeySoundQueue},
 };
 
@@ -93,14 +93,33 @@ impl Default for ModeSwitchShortcut {
     }
 }
 
-impl ModeSwitchShortcut {
-    fn toggle(self) -> Self {
-        match self {
-            Self::ShiftTap => Self::CtrlSpace,
-            Self::CtrlSpace => Self::ShiftTap,
-        }
-    }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum UiCommand {
+    ToggleDiagnostics,
+    ShowMainWindow,
+    ToggleEnabled,
+    ToggleGameMode,
+    SetInputMode(Mode),
+    SetOutputScript(OutputScript),
+    ToggleMixedInput,
+    SetStartupMode(Mode),
+    ToggleShortCode,
+    TogglePronunciation,
+    ToggleCharacterWidth,
+    SetCharacterWidth(CharacterWidth),
+    ToggleWidthShortcut,
+    ToggleCompatibilityInput,
+    SetCandidateOpacity(i32),
+    ToggleTypingSound,
+    SetTypingSoundVolume(i32),
+    OpenCustomDictionary,
+    SetModeSwitchShortcut(ModeSwitchShortcut),
+    About,
+    Hide,
+    Exit,
+}
 
+impl ModeSwitchShortcut {
     fn label(self) -> &'static str {
         match self {
             Self::ShiftTap => "Shift",
@@ -1053,7 +1072,12 @@ unsafe extern "system" fn window_proc(
                 let selection = (notification == settings_ui::CBN_SELCHANGE)
                     .then(|| unsafe { SendMessageW(control, CB_GETCURSEL, 0, 0) as i32 });
                 if let Some(action) = settings_ui::action_for(command_id, notification, selection) {
-                    dispatch_settings_action(action, window);
+                    RUNTIME.with(|state| {
+                        if let Some(runtime) = state.borrow_mut().as_mut() {
+                            settings_ui::invalidate_refresh(runtime);
+                        }
+                    });
+                    dispatch_ui_command(action, window);
                 }
             }
             0
@@ -1062,7 +1086,7 @@ unsafe extern "system" fn window_proc(
             if tray::is_context_menu_notification(lparam) {
                 if let Some(state) = tray_menu_state() {
                     if let Some(command) = tray::show_context_menu(window, state) {
-                        dispatch_tray_command(command, window);
+                        dispatch_ui_command(command, window);
                     }
                 }
             }
@@ -1694,88 +1718,49 @@ fn tray_menu_state() -> Option<tray::MenuState> {
     })
 }
 
-fn dispatch_tray_command(command: TrayCommand, window: HWND) {
+fn dispatch_ui_command(command: UiCommand, window: HWND) {
     match command {
-        TrayCommand::ToggleDiagnostics => diagnostic_controls::toggle(),
-        TrayCommand::ShowMainWindow => {
+        UiCommand::ToggleDiagnostics => diagnostic_controls::toggle(),
+        UiCommand::ShowMainWindow => {
             show_main_window(window);
             unsafe { SetForegroundWindow(window) };
         }
-        TrayCommand::ToggleEnabled => toggle_enabled(),
-        TrayCommand::ToggleCompatibilityInput => toggle_compatibility_input(),
-        TrayCommand::ToggleGameMode => toggle_game_mode(),
-        TrayCommand::SelectChinese => select_input_mode(Mode::Chinese),
-        TrayCommand::SelectEnglish => select_input_mode(Mode::English),
-        TrayCommand::SelectSimplifiedOutput => select_output_script(OutputScript::Simplified),
-        TrayCommand::SelectTraditionalOutput => select_output_script(OutputScript::Traditional),
-        TrayCommand::ToggleMixedInput => toggle_mixed_input(),
-        TrayCommand::ToggleStartupMode => toggle_startup_mode(),
-        TrayCommand::ToggleShortCode => toggle_short_code(),
-        TrayCommand::TogglePronunciation => toggle_pronunciation(),
-        TrayCommand::ToggleCharacterWidth => toggle_character_width(),
-        TrayCommand::ToggleWidthShortcut => toggle_width_shortcut(),
-        TrayCommand::SetCandidateOpacity(percent) => set_candidate_opacity(percent),
-        TrayCommand::ToggleTypingSound => toggle_typing_sound(),
-        TrayCommand::SetTypingSoundVolume(percent) => set_typing_sound_volume(percent),
-        TrayCommand::OpenCustomDictionary => open_custom_dictionary_editor(),
-        TrayCommand::About => show_about_dialog(),
-        TrayCommand::Exit => close_settings_window(window, true),
+        UiCommand::ToggleEnabled => toggle_enabled(),
+        UiCommand::ToggleCompatibilityInput => toggle_compatibility_input(),
+        UiCommand::ToggleGameMode => toggle_game_mode(),
+        UiCommand::SetInputMode(mode) => select_input_mode(mode),
+        UiCommand::SetOutputScript(script) => select_output_script(script),
+        UiCommand::ToggleMixedInput => toggle_mixed_input(),
+        UiCommand::SetStartupMode(mode) => {
+            update_runtime_and_refresh(|runtime| set_startup_mode(runtime, mode));
+        }
+        UiCommand::ToggleShortCode => toggle_short_code(),
+        UiCommand::TogglePronunciation => toggle_pronunciation(),
+        UiCommand::ToggleCharacterWidth => update_runtime_and_refresh(toggle_character_width_state),
+        UiCommand::SetCharacterWidth(width) => {
+            update_runtime_and_refresh(|runtime| set_character_width(runtime, width));
+        }
+        UiCommand::ToggleWidthShortcut => toggle_width_shortcut(),
+        UiCommand::SetCandidateOpacity(percent) => set_candidate_opacity(percent),
+        UiCommand::ToggleTypingSound => toggle_typing_sound(),
+        UiCommand::SetTypingSoundVolume(percent) => set_typing_sound_volume(percent),
+        UiCommand::OpenCustomDictionary => open_custom_dictionary_editor(),
+        UiCommand::SetModeSwitchShortcut(shortcut) => {
+            update_runtime_and_refresh(|runtime| set_mode_switch_shortcut(runtime, shortcut));
+        }
+        UiCommand::About => show_about_dialog(),
+        UiCommand::Hide => close_settings_window(window, false),
+        UiCommand::Exit => close_settings_window(window, true),
     }
 }
 
-fn dispatch_settings_action(action: settings_ui::Action, window: HWND) {
-    use settings_ui::Action;
+fn update_runtime_and_refresh(update: impl FnOnce(&mut Runtime)) {
     RUNTIME.with(|state| {
         if let Some(runtime) = state.borrow_mut().as_mut() {
-            settings_ui::invalidate_refresh(runtime);
+            update(runtime);
         }
     });
-
-    match action {
-        Action::Dispatch(command) => {
-            dispatch_tray_command(command, window);
-        }
-        Action::SetStartupMode(mode) => {
-            let changed = RUNTIME.with(|state| {
-                state
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.startup_mode != mode)
-            });
-            if changed {
-                dispatch_tray_command(TrayCommand::ToggleStartupMode, window);
-            } else {
-                refresh_window();
-            }
-        }
-        Action::SetModeSwitchShortcut(shortcut) => {
-            let changed = RUNTIME.with(|state| {
-                state
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.mode_switch != shortcut)
-            });
-            if changed {
-                toggle_mode_switch_shortcut();
-            } else {
-                refresh_window();
-            }
-        }
-        Action::SetCharacterWidth(width) => {
-            let changed = RUNTIME.with(|state| {
-                state
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.character_width != width)
-            });
-            if changed {
-                dispatch_tray_command(TrayCommand::ToggleCharacterWidth, window);
-            } else {
-                refresh_window();
-            }
-        }
-        Action::Hide => close_settings_window(window, false),
-    }
+    refresh_window();
 }
 
 fn close_settings_window(window: HWND, explicit_exit: bool) {
@@ -2244,25 +2229,16 @@ fn toggle_mixed_input_state(runtime: &mut Runtime) {
     };
 }
 
-fn toggle_startup_mode() {
-    RUNTIME.with(|state| {
-        if let Some(runtime) = state.borrow_mut().as_mut() {
-            toggle_startup_mode_state(runtime);
-            persist_preferences(runtime);
-        }
-    });
-    refresh_window();
-}
-
-fn toggle_startup_mode_state(runtime: &mut Runtime) {
-    runtime.startup_mode = match runtime.startup_mode {
-        Mode::Chinese => Mode::English,
-        Mode::English => Mode::Chinese,
-    };
+fn set_startup_mode(runtime: &mut Runtime, mode: Mode) {
+    if runtime.startup_mode == mode {
+        return;
+    }
+    runtime.startup_mode = mode;
     runtime.status = match runtime.startup_mode {
         Mode::Chinese => "下次啟動使用中文模式。".to_owned(),
         Mode::English => "下次啟動使用英文模式。".to_owned(),
     };
+    persist_preferences(runtime);
 }
 
 fn toggle_short_code() {
@@ -2303,21 +2279,20 @@ fn toggle_pronunciation_state(runtime: &mut Runtime) {
     };
 }
 
-fn toggle_character_width() {
-    RUNTIME.with(|state| {
-        if let Some(runtime) = state.borrow_mut().as_mut() {
-            toggle_character_width_state(runtime);
-        }
-    });
-    refresh_window();
-}
-
 pub(super) fn toggle_character_width_state(runtime: &mut Runtime) {
-    runtime.selected_text.cancel();
-    runtime.character_width = match runtime.character_width {
+    let width = match runtime.character_width {
         CharacterWidth::Half => CharacterWidth::Full,
         CharacterWidth::Full => CharacterWidth::Half,
     };
+    set_character_width(runtime, width);
+}
+
+fn set_character_width(runtime: &mut Runtime, width: CharacterWidth) {
+    if runtime.character_width == width {
+        return;
+    }
+    runtime.selected_text.cancel();
+    runtime.character_width = width;
     runtime.status = match runtime.character_width {
         CharacterWidth::Half => "輸入寬度已切換為半形。".to_owned(),
         CharacterWidth::Full => "輸入寬度已切換為全形。".to_owned(),
@@ -2344,19 +2319,10 @@ fn toggle_width_shortcut_state(runtime: &mut Runtime) {
     };
 }
 
-fn toggle_mode_switch_shortcut() {
-    RUNTIME.with(|state| {
-        let mut state = state.borrow_mut();
-        let Some(runtime) = state.as_mut() else {
-            return;
-        };
-        toggle_mode_switch_shortcut_state(runtime);
-        persist_preferences(runtime);
-    });
-    refresh_window();
-}
-
-fn toggle_mode_switch_shortcut_state(runtime: &mut Runtime) {
+fn set_mode_switch_shortcut(runtime: &mut Runtime, shortcut: ModeSwitchShortcut) {
+    if runtime.mode_switch == shortcut {
+        return;
+    }
     runtime.shift_taps.invalidate_pending();
     runtime.selected_text.cancel();
     runtime.send_queue.clear();
@@ -2366,13 +2332,14 @@ fn toggle_mode_switch_shortcut_state(runtime: &mut Runtime) {
         &mut runtime.pending_commits,
         &mut runtime.pending_commit_warning,
     );
-    runtime.mode_switch = runtime.mode_switch.toggle();
+    runtime.mode_switch = shortcut;
     runtime.status = match runtime.mode_switch {
         ModeSwitchShortcut::ShiftTap => "模式切換鍵已設為 Shift；組字與待送文字已清除。".to_owned(),
         ModeSwitchShortcut::CtrlSpace => {
             "模式切換鍵已設為 Ctrl+Space；組字與待送文字已清除。".to_owned()
         }
     };
+    persist_preferences(runtime);
 }
 
 fn is_button_click(wparam: WPARAM, lparam: LPARAM, button: HWND) -> bool {

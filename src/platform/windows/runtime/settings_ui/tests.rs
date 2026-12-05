@@ -1,7 +1,6 @@
-use super::super::ModeSwitchShortcut;
-use super::super::tray::TrayCommand;
+use super::super::{ModeSwitchShortcut, UiCommand};
 use super::{
-    Action, BN_CLICKED, CBN_SELCHANGE, ID_ABOUT, ID_CANDIDATE_OPACITY, ID_CHARACTER_WIDTH,
+    BN_CLICKED, CBN_SELCHANGE, ID_ABOUT, ID_CANDIDATE_OPACITY, ID_CHARACTER_WIDTH,
     ID_COMPATIBILITY, ID_DIAGNOSTICS, ID_EXIT, ID_FINISH, ID_GAME_MODE, ID_INPUT_MODE,
     ID_MIXED_INPUT, ID_MODE_SHORTCUT, ID_OPEN_DICTIONARY, ID_OUTPUT_SCRIPT, ID_PRONUNCIATION,
     ID_SHORT_CODE, ID_SOUND_ENABLED, ID_SOUND_VOLUME, ID_STARTUP_MODE, ID_TOGGLE,
@@ -23,71 +22,78 @@ use windows_sys::Win32::{
 #[test]
 fn native_controls_map_to_existing_preference_commands() {
     let button_actions = [
-        (ID_TOGGLE, TrayCommand::ToggleEnabled),
-        (ID_MIXED_INPUT, TrayCommand::ToggleMixedInput),
-        (ID_COMPATIBILITY, TrayCommand::ToggleCompatibilityInput),
-        (ID_GAME_MODE, TrayCommand::ToggleGameMode),
-        (ID_WIDTH_SHORTCUT, TrayCommand::ToggleWidthShortcut),
-        (ID_SHORT_CODE, TrayCommand::ToggleShortCode),
-        (ID_PRONUNCIATION, TrayCommand::TogglePronunciation),
-        (ID_SOUND_ENABLED, TrayCommand::ToggleTypingSound),
-        (ID_OPEN_DICTIONARY, TrayCommand::OpenCustomDictionary),
-        (ID_DIAGNOSTICS, TrayCommand::ToggleDiagnostics),
-        (ID_ABOUT, TrayCommand::About),
-        (ID_EXIT, TrayCommand::Exit),
+        (ID_TOGGLE, UiCommand::ToggleEnabled),
+        (ID_MIXED_INPUT, UiCommand::ToggleMixedInput),
+        (ID_COMPATIBILITY, UiCommand::ToggleCompatibilityInput),
+        (ID_GAME_MODE, UiCommand::ToggleGameMode),
+        (ID_WIDTH_SHORTCUT, UiCommand::ToggleWidthShortcut),
+        (ID_SHORT_CODE, UiCommand::ToggleShortCode),
+        (ID_PRONUNCIATION, UiCommand::TogglePronunciation),
+        (ID_SOUND_ENABLED, UiCommand::ToggleTypingSound),
+        (ID_OPEN_DICTIONARY, UiCommand::OpenCustomDictionary),
+        (ID_DIAGNOSTICS, UiCommand::ToggleDiagnostics),
+        (ID_ABOUT, UiCommand::About),
+        (ID_EXIT, UiCommand::Exit),
     ];
 
     for (id, command) in button_actions {
         assert_eq!(
             action_for(id, BN_CLICKED, None),
-            Some(Action::Dispatch(command)),
+            Some(command),
             "button control {id} should dispatch its existing command"
         );
     }
-    assert_eq!(action_for(ID_FINISH, BN_CLICKED, None), Some(Action::Hide));
+    assert_eq!(
+        action_for(ID_FINISH, BN_CLICKED, None),
+        Some(UiCommand::Hide)
+    );
 }
 
 #[test]
 fn selectors_map_each_choice_without_losing_mode_or_script_direction() {
     assert_eq!(
         action_for(ID_INPUT_MODE, CBN_SELCHANGE, Some(0)),
-        Some(Action::Dispatch(TrayCommand::SelectChinese))
+        Some(UiCommand::SetInputMode(Mode::Chinese))
     );
     assert_eq!(
         action_for(ID_INPUT_MODE, CBN_SELCHANGE, Some(1)),
-        Some(Action::Dispatch(TrayCommand::SelectEnglish))
+        Some(UiCommand::SetInputMode(Mode::English))
     );
     assert_eq!(
         action_for(ID_OUTPUT_SCRIPT, CBN_SELCHANGE, Some(0)),
-        Some(Action::Dispatch(TrayCommand::SelectTraditionalOutput))
+        Some(UiCommand::SetOutputScript(OutputScript::Traditional))
     );
     assert_eq!(
         action_for(ID_OUTPUT_SCRIPT, CBN_SELCHANGE, Some(1)),
-        Some(Action::Dispatch(TrayCommand::SelectSimplifiedOutput))
+        Some(UiCommand::SetOutputScript(OutputScript::Simplified))
     );
     assert_eq!(
         action_for(ID_CHARACTER_WIDTH, CBN_SELCHANGE, Some(0)),
-        Some(Action::SetCharacterWidth(CharacterWidth::Half))
+        Some(UiCommand::SetCharacterWidth(CharacterWidth::Half))
     );
     assert_eq!(
         action_for(ID_CHARACTER_WIDTH, CBN_SELCHANGE, Some(1)),
-        Some(Action::SetCharacterWidth(CharacterWidth::Full))
+        Some(UiCommand::SetCharacterWidth(CharacterWidth::Full))
     );
     assert_eq!(
         action_for(ID_STARTUP_MODE, CBN_SELCHANGE, Some(0)),
-        Some(Action::SetStartupMode(Mode::Chinese))
+        Some(UiCommand::SetStartupMode(Mode::Chinese))
     );
     assert_eq!(
         action_for(ID_STARTUP_MODE, CBN_SELCHANGE, Some(1)),
-        Some(Action::SetStartupMode(Mode::English))
+        Some(UiCommand::SetStartupMode(Mode::English))
     );
     assert_eq!(
         action_for(ID_MODE_SHORTCUT, CBN_SELCHANGE, Some(0)),
-        Some(Action::SetModeSwitchShortcut(ModeSwitchShortcut::ShiftTap))
+        Some(UiCommand::SetModeSwitchShortcut(
+            ModeSwitchShortcut::ShiftTap
+        ))
     );
     assert_eq!(
         action_for(ID_MODE_SHORTCUT, CBN_SELCHANGE, Some(1)),
-        Some(Action::SetModeSwitchShortcut(ModeSwitchShortcut::CtrlSpace))
+        Some(UiCommand::SetModeSwitchShortcut(
+            ModeSwitchShortcut::CtrlSpace
+        ))
     );
 }
 
@@ -96,15 +102,11 @@ fn percentage_selectors_expose_every_ten_percent_value_including_edges() {
     for index in 0..=10 {
         assert_eq!(
             action_for(ID_CANDIDATE_OPACITY, CBN_SELCHANGE, Some(index)),
-            Some(Action::Dispatch(TrayCommand::SetCandidateOpacity(
-                index * 10
-            )))
+            Some(UiCommand::SetCandidateOpacity(index * 10))
         );
         assert_eq!(
             action_for(ID_SOUND_VOLUME, CBN_SELCHANGE, Some(index)),
-            Some(Action::Dispatch(TrayCommand::SetTypingSoundVolume(
-                index * 10
-            )))
+            Some(UiCommand::SetTypingSoundVolume(index * 10))
         );
     }
     assert_eq!(

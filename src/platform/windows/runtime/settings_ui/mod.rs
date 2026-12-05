@@ -18,7 +18,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::{ModeSwitchShortcut, Runtime, compatibility, tray::TrayCommand};
+use super::{ModeSwitchShortcut, Runtime, UiCommand, compatibility};
 
 #[cfg(test)]
 mod tests;
@@ -46,15 +46,6 @@ pub(super) const ID_FINISH: usize = 1020;
 
 pub(super) const BN_CLICKED: usize = 0;
 pub(super) const CBN_SELCHANGE: usize = 1;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Action {
-    Dispatch(TrayCommand),
-    SetStartupMode(Mode),
-    SetModeSwitchShortcut(ModeSwitchShortcut),
-    SetCharacterWidth(CharacterWidth),
-    Hide,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CloseAction {
@@ -849,22 +840,26 @@ fn diagnostics_label(state: super::tray::RecordingState) -> &'static str {
     }
 }
 
-pub(super) fn action_for(id: usize, notification: usize, selection: Option<i32>) -> Option<Action> {
+pub(super) fn action_for(
+    id: usize,
+    notification: usize,
+    selection: Option<i32>,
+) -> Option<UiCommand> {
     if notification == BN_CLICKED {
         return match id {
-            ID_TOGGLE => Some(Action::Dispatch(TrayCommand::ToggleEnabled)),
-            ID_EXIT => Some(Action::Dispatch(TrayCommand::Exit)),
-            ID_MIXED_INPUT => Some(Action::Dispatch(TrayCommand::ToggleMixedInput)),
-            ID_COMPATIBILITY => Some(Action::Dispatch(TrayCommand::ToggleCompatibilityInput)),
-            ID_GAME_MODE => Some(Action::Dispatch(TrayCommand::ToggleGameMode)),
-            ID_WIDTH_SHORTCUT => Some(Action::Dispatch(TrayCommand::ToggleWidthShortcut)),
-            ID_SHORT_CODE => Some(Action::Dispatch(TrayCommand::ToggleShortCode)),
-            ID_PRONUNCIATION => Some(Action::Dispatch(TrayCommand::TogglePronunciation)),
-            ID_SOUND_ENABLED => Some(Action::Dispatch(TrayCommand::ToggleTypingSound)),
-            ID_OPEN_DICTIONARY => Some(Action::Dispatch(TrayCommand::OpenCustomDictionary)),
-            ID_DIAGNOSTICS => Some(Action::Dispatch(TrayCommand::ToggleDiagnostics)),
-            ID_ABOUT => Some(Action::Dispatch(TrayCommand::About)),
-            ID_FINISH => Some(Action::Hide),
+            ID_TOGGLE => Some(UiCommand::ToggleEnabled),
+            ID_EXIT => Some(UiCommand::Exit),
+            ID_MIXED_INPUT => Some(UiCommand::ToggleMixedInput),
+            ID_COMPATIBILITY => Some(UiCommand::ToggleCompatibilityInput),
+            ID_GAME_MODE => Some(UiCommand::ToggleGameMode),
+            ID_WIDTH_SHORTCUT => Some(UiCommand::ToggleWidthShortcut),
+            ID_SHORT_CODE => Some(UiCommand::ToggleShortCode),
+            ID_PRONUNCIATION => Some(UiCommand::TogglePronunciation),
+            ID_SOUND_ENABLED => Some(UiCommand::ToggleTypingSound),
+            ID_OPEN_DICTIONARY => Some(UiCommand::OpenCustomDictionary),
+            ID_DIAGNOSTICS => Some(UiCommand::ToggleDiagnostics),
+            ID_ABOUT => Some(UiCommand::About),
+            ID_FINISH => Some(UiCommand::Hide),
             _ => None,
         };
     }
@@ -875,34 +870,36 @@ pub(super) fn action_for(id: usize, notification: usize, selection: Option<i32>)
     let index = selection?;
     match id {
         ID_INPUT_MODE => match index {
-            0 => Some(Action::Dispatch(TrayCommand::SelectChinese)),
-            1 => Some(Action::Dispatch(TrayCommand::SelectEnglish)),
+            0 => Some(UiCommand::SetInputMode(Mode::Chinese)),
+            1 => Some(UiCommand::SetInputMode(Mode::English)),
             _ => None,
         },
         ID_MODE_SHORTCUT => match index {
-            0 => Some(Action::SetModeSwitchShortcut(ModeSwitchShortcut::ShiftTap)),
-            1 => Some(Action::SetModeSwitchShortcut(ModeSwitchShortcut::CtrlSpace)),
+            0 => Some(UiCommand::SetModeSwitchShortcut(
+                ModeSwitchShortcut::ShiftTap,
+            )),
+            1 => Some(UiCommand::SetModeSwitchShortcut(
+                ModeSwitchShortcut::CtrlSpace,
+            )),
             _ => None,
         },
         ID_STARTUP_MODE => match index {
-            0 => Some(Action::SetStartupMode(Mode::Chinese)),
-            1 => Some(Action::SetStartupMode(Mode::English)),
+            0 => Some(UiCommand::SetStartupMode(Mode::Chinese)),
+            1 => Some(UiCommand::SetStartupMode(Mode::English)),
             _ => None,
         },
         ID_OUTPUT_SCRIPT => match index {
-            0 => Some(Action::Dispatch(TrayCommand::SelectTraditionalOutput)),
-            1 => Some(Action::Dispatch(TrayCommand::SelectSimplifiedOutput)),
+            0 => Some(UiCommand::SetOutputScript(OutputScript::Traditional)),
+            1 => Some(UiCommand::SetOutputScript(OutputScript::Simplified)),
             _ => None,
         },
         ID_CHARACTER_WIDTH => match index {
-            0 => Some(Action::SetCharacterWidth(CharacterWidth::Half)),
-            1 => Some(Action::SetCharacterWidth(CharacterWidth::Full)),
+            0 => Some(UiCommand::SetCharacterWidth(CharacterWidth::Half)),
+            1 => Some(UiCommand::SetCharacterWidth(CharacterWidth::Full)),
             _ => None,
         },
-        ID_CANDIDATE_OPACITY => percent_selection(index)
-            .map(|percent| Action::Dispatch(TrayCommand::SetCandidateOpacity(percent))),
-        ID_SOUND_VOLUME => percent_selection(index)
-            .map(|percent| Action::Dispatch(TrayCommand::SetTypingSoundVolume(percent))),
+        ID_CANDIDATE_OPACITY => percent_selection(index).map(UiCommand::SetCandidateOpacity),
+        ID_SOUND_VOLUME => percent_selection(index).map(UiCommand::SetTypingSoundVolume),
         _ => None,
     }
 }

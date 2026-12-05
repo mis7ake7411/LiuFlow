@@ -1,3 +1,4 @@
+use super::super::runtime::UiCommand;
 use super::*;
 use liuflow::core::width::CharacterWidth;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -106,14 +107,14 @@ fn native_tray_menu_has_only_compact_runtime_controls_settings_and_exit() {
     );
 
     for (id, command) in [
-        (ID_TOGGLE_ENABLED, TrayCommand::ToggleEnabled),
-        (ID_SELECT_CHINESE, TrayCommand::SelectChinese),
-        (ID_SELECT_ENGLISH, TrayCommand::SelectEnglish),
-        (ID_TOGGLE_MIXED_INPUT, TrayCommand::ToggleMixedInput),
-        (ID_TOGGLE_CHARACTER_WIDTH, TrayCommand::ToggleCharacterWidth),
-        (ID_TOGGLE_GAME_MODE, TrayCommand::ToggleGameMode),
-        (ID_SHOW_MAIN_WINDOW, TrayCommand::ShowMainWindow),
-        (ID_EXIT, TrayCommand::Exit),
+        (ID_TOGGLE_ENABLED, UiCommand::ToggleEnabled),
+        (ID_SELECT_CHINESE, UiCommand::SetInputMode(Mode::Chinese)),
+        (ID_SELECT_ENGLISH, UiCommand::SetInputMode(Mode::English)),
+        (ID_TOGGLE_MIXED_INPUT, UiCommand::ToggleMixedInput),
+        (ID_TOGGLE_CHARACTER_WIDTH, UiCommand::ToggleCharacterWidth),
+        (ID_TOGGLE_GAME_MODE, UiCommand::ToggleGameMode),
+        (ID_SHOW_MAIN_WINDOW, UiCommand::ShowMainWindow),
+        (ID_EXIT, UiCommand::Exit),
     ] {
         assert_eq!(command_from_menu_id(id), Some(command));
     }
