@@ -8,8 +8,8 @@ mod tests;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::platform::windows) struct CounterExhausted;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Stage {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::platform::windows) enum Stage {
     Queued,
     Running,
     Committing,
@@ -150,6 +150,13 @@ impl OperationGate {
 
     pub(in crate::platform::windows) fn active_id(&self) -> Option<usize> {
         self.active.as_ref().map(|operation| operation.id)
+    }
+
+    pub(in crate::platform::windows) fn stage(&self, id: usize) -> Option<Stage> {
+        self.active
+            .as_ref()
+            .filter(|operation| operation.id == id)
+            .map(|operation| operation.stage)
     }
 }
 

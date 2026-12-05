@@ -1,4 +1,7 @@
-#[derive(Debug, Default)]
+const RAW_CODE_PREFIX: &str = "';";
+const MAX_CODE_LENGTH: usize = 4;
+
+#[derive(Debug)]
 pub(crate) struct PhoneticComposition {
     initial: Option<char>,
     medial: Option<char>,
@@ -6,6 +9,21 @@ pub(crate) struct PhoneticComposition {
     tone: Option<char>,
     ready: bool,
     code: String,
+}
+
+impl Default for PhoneticComposition {
+    fn default() -> Self {
+        let mut code = String::with_capacity(RAW_CODE_PREFIX.len() + MAX_CODE_LENGTH);
+        code.push_str(RAW_CODE_PREFIX);
+        Self {
+            initial: None,
+            medial: None,
+            final_sound: None,
+            tone: None,
+            ready: false,
+            code,
+        }
+    }
 }
 
 impl PhoneticComposition {
@@ -67,11 +85,15 @@ impl PhoneticComposition {
     }
 
     pub(crate) fn code(&self) -> &str {
+        &self.code[RAW_CODE_PREFIX.len()..]
+    }
+
+    pub(crate) fn raw_code(&self) -> &str {
         &self.code
     }
 
     fn refresh_code(&mut self) {
-        self.code.clear();
+        self.code.truncate(RAW_CODE_PREFIX.len());
         self.code.extend(
             [self.initial, self.medial, self.final_sound, self.tone]
                 .into_iter()

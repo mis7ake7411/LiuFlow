@@ -17,6 +17,15 @@ use super::{
     dispatch_mouse_callback, is_mouse_activity, wait_for_worker,
 };
 
+impl MouseStamp {
+    pub(in crate::platform::windows) fn inactive_for_test() -> Self {
+        Self {
+            state: Arc::new(SharedState::new()),
+            epoch: 0,
+        }
+    }
+}
+
 #[test]
 fn mouse_stamp_is_clone_and_send() {
     fn assert_clone_send<T: Clone + Send>() {}

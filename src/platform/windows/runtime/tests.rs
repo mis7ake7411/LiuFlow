@@ -78,7 +78,7 @@ fn send_diagnostics_record_typed_results_without_text_or_partial_counts() {
     }
 }
 
-pub(super) fn test_runtime() -> Runtime {
+pub(in crate::platform::windows) fn test_runtime() -> Runtime {
     let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
         .expect("test dictionary should be valid");
     Runtime {
@@ -625,49 +625,18 @@ fn invalid_custom_dictionary_does_not_replace_current_engine_entries() {
 
 #[test]
 fn mode_switch_shortcut_defaults_to_shift_and_can_be_changed_to_ctrl_space() {
-    let shortcut = ModeSwitchShortcut::default();
+    let mut runtime = test_runtime();
 
-    assert_eq!(shortcut, ModeSwitchShortcut::ShiftTap);
-    assert!(shortcut.shift_enabled());
-    assert_eq!(shortcut.toggle(), ModeSwitchShortcut::CtrlSpace);
-    assert!(!shortcut.toggle().shift_enabled());
-    assert_eq!(shortcut.toggle().toggle(), ModeSwitchShortcut::ShiftTap);
-}
+    assert_eq!(runtime.mode_switch, ModeSwitchShortcut::default());
+    assert!(runtime.mode_switch.shift_enabled());
 
-#[test]
-fn changing_shortcut_clears_composition_target_and_queued_commits() {
-    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
-        .expect("test dictionary should be valid");
-    let mut engine = Engine::new(dictionary);
-    engine.set_enabled(true);
-    assert_eq!(engine.process(Key::Character('a')), Action::Updated);
-    let focus = FocusTarget::win32(1, 2, 3);
-    let mut target = Some(focus);
-    let mut pending_commits = PendingCommitQueue::default();
-    pending_commits
-        .enqueue(
-            PendingCommit {
-                target: focus,
-                text: "a".to_owned(),
-            },
-            || Ok(()),
-        )
-        .expect("test commit should be queued");
-    let mut pending_commit_warning = Some("old warning".to_owned());
+    set_mode_switch_shortcut(&mut runtime, ModeSwitchShortcut::CtrlSpace);
+    assert_eq!(runtime.mode_switch, ModeSwitchShortcut::CtrlSpace);
+    assert!(!runtime.mode_switch.shift_enabled());
 
-    clear_shortcut_change_state(
-        &mut engine,
-        &mut target,
-        &mut pending_commits,
-        &mut pending_commit_warning,
-    );
-
-    assert!(engine.enabled());
-    assert_eq!(engine.mode(), Mode::Chinese);
-    assert_eq!(engine.code(), None);
-    assert_eq!(target, None);
-    assert_eq!(pending_commits.pop_front(), None);
-    assert_eq!(pending_commit_warning, None);
+    set_mode_switch_shortcut(&mut runtime, ModeSwitchShortcut::ShiftTap);
+    assert_eq!(runtime.mode_switch, ModeSwitchShortcut::ShiftTap);
+    assert!(runtime.mode_switch.shift_enabled());
 }
 
 #[test]
@@ -706,14 +675,95 @@ fn input_mode_change_cancels_selected_operation_through_the_existing_queue_clear
 }
 
 #[test]
-fn mode_switch_shortcut_change_cancels_selected_operation() {
+fn changing_shortcut_resets_composition_targets_queues_and_selected_work() {
     let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    let target = FocusTarget::win32(1, 2, 3);
+    runtime.target = Some(target);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target,
+                text: "待送文字".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+    runtime.pending_commit_warning = Some("舊佇列警告".to_owned());
+    runtime.send_queue.queued_status = Some("佇列狀態".to_owned());
     let cancelled = seed_selected_operation(&mut runtime);
+    assert!(
+        !runtime
+            .shift_taps
+            .update(VK_LSHIFT, true, 10, &mut runtime.modifier_keys_down,)
+    );
 
-    toggle_mode_switch_shortcut_state(&mut runtime);
+    set_mode_switch_shortcut(&mut runtime, ModeSwitchShortcut::CtrlSpace);
 
+    assert!(runtime.engine.enabled());
+    assert_eq!(runtime.engine.mode(), Mode::Chinese);
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.target, None);
+    assert_eq!(runtime.pending_commits.pop_front(), None);
+    assert_eq!(runtime.pending_commit_warning, None);
+    assert_eq!(runtime.send_queue.queued_status, None);
     assert!(cancelled.load(Ordering::Acquire));
     assert_eq!(runtime.mode_switch, ModeSwitchShortcut::CtrlSpace);
+    assert!(
+        !runtime
+            .shift_taps
+            .update(VK_LSHIFT, false, 20, &mut runtime.modifier_keys_down,)
+    );
+}
+
+#[test]
+fn unchanged_settings_selections_preserve_runtime_state_and_do_not_save() {
+    let mut runtime = test_runtime();
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    let target = FocusTarget::win32(1, 2, 3);
+    runtime.target = Some(target);
+    runtime
+        .pending_commits
+        .enqueue(
+            PendingCommit {
+                target,
+                text: "待送文字".to_owned(),
+            },
+            || Ok(()),
+        )
+        .expect("test commit should be queued");
+    runtime.send_queue.queued_status = Some("佇列狀態".to_owned());
+    let selected_cancelled = seed_selected_operation(&mut runtime);
+    runtime.status = "既有狀態".to_owned();
+    runtime.allow_width_switch = false;
+
+    set_startup_mode(&mut runtime, Mode::Chinese);
+    set_mode_switch_shortcut(&mut runtime, ModeSwitchShortcut::ShiftTap);
+    set_character_width(&mut runtime, CharacterWidth::Half);
+
+    assert_eq!(runtime.status, "既有狀態");
+    assert_eq!(runtime.startup_mode, Mode::Chinese);
+    assert_eq!(runtime.mode_switch, ModeSwitchShortcut::ShiftTap);
+    assert_eq!(runtime.character_width, CharacterWidth::Half);
+    assert_eq!(runtime.engine.code(), Some("a"));
+    assert_eq!(runtime.target, Some(target));
+    assert!(!selected_cancelled.load(Ordering::Acquire));
+    assert_eq!(
+        runtime.pending_commits.pop_front(),
+        Some(PendingCommit {
+            target,
+            text: "待送文字".to_owned(),
+        })
+    );
+    assert_eq!(
+        runtime.send_queue.queued_status.as_deref(),
+        Some("佇列狀態")
+    );
+    assert_eq!(runtime.saved_settings, Settings::default());
+    assert_eq!(runtime.settings_warning, None);
 }
 
 #[test]
@@ -760,7 +810,7 @@ fn app_command_message_ids_round_trip_without_accepting_unknown_ids() {
 }
 
 #[test]
-fn startup_mode_preference_toggles_without_changing_current_input_or_queued_text() {
+fn startup_mode_preference_sets_without_changing_current_input_or_queued_text() {
     let mut runtime = test_runtime();
     runtime.engine.set_enabled(true);
     assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
@@ -776,7 +826,7 @@ fn startup_mode_preference_toggles_without_changing_current_input_or_queued_text
         .expect("test commit should be queued");
 
     assert_eq!(runtime.startup_mode, Mode::Chinese);
-    toggle_startup_mode_state(&mut runtime);
+    set_startup_mode(&mut runtime, Mode::English);
 
     assert_eq!(runtime.startup_mode, Mode::English);
     assert!(runtime.engine.enabled());
@@ -874,9 +924,11 @@ fn candidate_opacity_startup_failure_retains_the_loaded_preference_for_later_sav
     runtime.settings_warning = loaded.warning;
     apply_startup_settings(&mut runtime, &loaded.settings);
 
-    assert!(!apply_candidate_opacity(&mut runtime, 30, |_, _| {
-        Err("SetLayeredWindowAttributes failed (5)".to_owned())
-    }));
+    assert!(!candidate_settings::apply_opacity(
+        &mut runtime,
+        30,
+        |_, _| { Err("SetLayeredWindowAttributes failed (5)".to_owned()) }
+    ));
 
     assert_eq!(runtime.candidate_opacity_percent, 30);
     assert_eq!(runtime.candidate_applied_opacity_percent, None);
@@ -895,6 +947,130 @@ fn candidate_opacity_startup_failure_retains_the_loaded_preference_for_later_sav
 }
 
 #[test]
+fn candidate_size_preferences_save_successful_changes_without_clearing_input_state() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let loaded = super::super::settings_files::load(&executable);
+    let mut runtime = test_runtime();
+    runtime.settings_file = loaded.file;
+    runtime.saved_settings = loaded.settings.clone();
+    runtime.settings_warning = loaded.warning;
+    runtime.engine = Engine::new(
+        Dictionary::from_json_str(r#"{"chardefs":{"a":["甲","乙","丙","丁","戊","己","庚"]}}"#)
+            .expect("multi-page dictionary should be valid"),
+    );
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    assert_eq!(runtime.engine.process(Key::NextPage), Action::Updated);
+    let target = FocusTarget::win32(7, 8, 9);
+    runtime.target = Some(target);
+    let pending = PendingCommit {
+        target,
+        text: "待送出的文字".to_owned(),
+    };
+    runtime
+        .pending_commits
+        .enqueue(pending, || Ok(()))
+        .expect("test commit should be queued");
+    let before = (
+        runtime.engine.enabled(),
+        runtime.engine.mode(),
+        runtime.engine.code().map(str::to_owned),
+        runtime.engine.candidate_page_info(),
+        runtime.target,
+    );
+
+    assert!(candidate_settings::set_width_and_persist(
+        &mut runtime,
+        candidate::SHORT_POPUP_WIDTH
+    ));
+    assert_eq!(
+        runtime.status,
+        "候選窗最大寬度已設為 320 px（以 100% 縮放計）。"
+    );
+    let saved_after_width = super::super::settings_files::load(&executable).settings;
+    assert_eq!(saved_after_width.candidate_width, 320);
+    assert!(candidate_settings::adjust_zoom_and_persist(
+        &mut runtime,
+        Command::IncreaseZoom,
+        |runtime, next| {
+            runtime.candidate_zoom_steps = next;
+            Ok(())
+        }
+    ));
+    assert_eq!(runtime.candidate_width, 320);
+    assert_eq!(runtime.candidate_zoom_steps, 11);
+    assert_eq!(runtime.candidate_zoom_preference_steps, 11);
+    assert_eq!(
+        (
+            runtime.engine.enabled(),
+            runtime.engine.mode(),
+            runtime.engine.code().map(str::to_owned),
+            runtime.engine.candidate_page_info(),
+            runtime.target,
+        ),
+        before
+    );
+    let pending = runtime
+        .pending_commits
+        .pop_front()
+        .expect("candidate size settings should preserve queued commits");
+    assert_eq!(pending.target, target);
+    assert_eq!(pending.text, "待送出的文字");
+
+    let saved = super::super::settings_files::load(&executable).settings;
+    assert_eq!(saved.candidate_width, 320);
+    assert_eq!(saved.candidate_zoom_steps, 11);
+}
+
+#[test]
+fn failed_or_bounded_candidate_zoom_keeps_actual_and_saved_preferences() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let loaded = super::super::settings_files::load(&executable);
+    let mut runtime = test_runtime();
+    runtime.settings_file = loaded.file;
+    runtime.saved_settings = loaded.settings.clone();
+    runtime.settings_warning = loaded.warning;
+    runtime.candidate_zoom_preference_steps = 14;
+    let mut attempted = Vec::new();
+
+    assert!(!candidate_settings::adjust_zoom_and_persist(
+        &mut runtime,
+        Command::IncreaseZoom,
+        |runtime, next| {
+            attempted.push(next);
+            assert_eq!(runtime.candidate_zoom_steps, candidate::DEFAULT_ZOOM_STEPS);
+            Err(())
+        }
+    ));
+    assert_eq!(attempted, [11]);
+    assert_eq!(runtime.candidate_zoom_steps, candidate::DEFAULT_ZOOM_STEPS);
+    assert_eq!(runtime.candidate_zoom_preference_steps, 14);
+    assert_eq!(runtime.saved_settings, Settings::default());
+    assert!(!executable.with_file_name("liuflow.json").exists());
+    assert_eq!(runtime.status, "候選視窗字型建立失敗，縮放維持原設定。");
+
+    runtime.candidate_zoom_steps = candidate::MIN_ZOOM_STEPS;
+    assert!(!candidate_settings::adjust_zoom_and_persist(
+        &mut runtime,
+        Command::DecreaseZoom,
+        |_, _| panic!("a bounded zoom change must not create a font")
+    ));
+    assert_eq!(runtime.status, "候選視窗縮放已達 30% 邊界。");
+    runtime.candidate_zoom_steps = candidate::MAX_ZOOM_STEPS;
+    assert!(!candidate_settings::adjust_zoom_and_persist(
+        &mut runtime,
+        Command::IncreaseZoom,
+        |_, _| panic!("a bounded zoom change must not create a font")
+    ));
+    assert_eq!(runtime.status, "候選視窗縮放已達 300% 邊界。");
+    assert_eq!(runtime.candidate_zoom_preference_steps, 14);
+    assert_eq!(runtime.saved_settings, Settings::default());
+    assert!(!executable.with_file_name("liuflow.json").exists());
+}
+
+#[test]
 fn candidate_opacity_selection_saves_successful_values_including_zero() {
     let directory = ReloadTestDirectory::new();
     let executable = directory.path().join("liuflow.exe");
@@ -906,7 +1082,7 @@ fn candidate_opacity_selection_saves_successful_values_including_zero() {
     runtime.candidate_opacity_warning = Some("previous opacity warning".to_owned());
     let mut applied = Vec::new();
 
-    assert!(select_candidate_opacity(
+    assert!(candidate_settings::select_opacity(
         &mut runtime,
         30,
         |window, percent| {
@@ -926,7 +1102,7 @@ fn candidate_opacity_selection_saves_successful_values_including_zero() {
         30
     );
 
-    assert!(select_candidate_opacity(
+    assert!(candidate_settings::select_opacity(
         &mut runtime,
         0,
         |window, percent| {
@@ -957,9 +1133,11 @@ fn candidate_opacity_failure_does_not_save_a_failed_ui_selection() {
     runtime.startup_mode = Mode::English;
     runtime.status = "保留既有狀態".to_owned();
 
-    assert!(!select_candidate_opacity(&mut runtime, 30, |_, _| {
-        Err("native error".to_owned())
-    }));
+    assert!(!candidate_settings::select_opacity(
+        &mut runtime,
+        30,
+        |_, _| { Err("native error".to_owned()) }
+    ));
 
     assert_eq!(runtime.candidate_opacity_percent, 100);
     assert_eq!(runtime.candidate_applied_opacity_percent, None);
@@ -979,26 +1157,42 @@ fn candidate_opacity_cache_skips_confirmed_value_and_retries_after_failure() {
     let mut runtime = test_runtime();
     let mut calls = 0;
 
-    assert!(apply_candidate_opacity(&mut runtime, 100, |_, _| {
-        calls += 1;
-        Ok(())
-    }));
-    assert!(apply_candidate_opacity(&mut runtime, 100, |_, _| {
-        calls += 1;
-        Ok(())
-    }));
+    assert!(candidate_settings::apply_opacity(
+        &mut runtime,
+        100,
+        |_, _| {
+            calls += 1;
+            Ok(())
+        }
+    ));
+    assert!(candidate_settings::apply_opacity(
+        &mut runtime,
+        100,
+        |_, _| {
+            calls += 1;
+            Ok(())
+        }
+    ));
     assert_eq!(calls, 1);
 
-    assert!(!apply_candidate_opacity(&mut runtime, 30, |_, _| {
-        calls += 1;
-        Err("temporary failure".to_owned())
-    }));
+    assert!(!candidate_settings::apply_opacity(
+        &mut runtime,
+        30,
+        |_, _| {
+            calls += 1;
+            Err("temporary failure".to_owned())
+        }
+    ));
     assert_eq!(runtime.candidate_opacity_percent, 100);
     assert_eq!(runtime.candidate_applied_opacity_percent, None);
-    assert!(apply_candidate_opacity(&mut runtime, 30, |_, _| {
-        calls += 1;
-        Ok(())
-    }));
+    assert!(candidate_settings::apply_opacity(
+        &mut runtime,
+        30,
+        |_, _| {
+            calls += 1;
+            Ok(())
+        }
+    ));
     assert_eq!(calls, 3);
     assert_eq!(runtime.candidate_opacity_percent, 30);
     assert_eq!(runtime.candidate_applied_opacity_percent, Some(30));
@@ -1032,7 +1226,11 @@ fn candidate_opacity_application_preserves_composition_page_target_queue_and_mod
         runtime.target,
     );
 
-    assert!(apply_candidate_opacity(&mut runtime, 50, |_, _| Ok(())));
+    assert!(candidate_settings::apply_opacity(
+        &mut runtime,
+        50,
+        |_, _| Ok(())
+    ));
 
     assert_eq!(
         (

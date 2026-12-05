@@ -22,7 +22,7 @@ use crate::platform::windows::{
     },
     selection::{
         jobs::{self, Completion, ConversionKind, JobInput, SubmitError, Worker},
-        operation_gate::{OperationGate, Ticket},
+        operation_gate::{OperationGate, Stage, Ticket},
     },
     send_text::{PreparedText, SendError},
 };
@@ -57,7 +57,6 @@ struct PendingOperation {
     script: OutputScript,
     mouse: Option<MouseStamp>,
     receiver: Option<Receiver<Completion>>,
-    committing: bool,
 }
 
 pub(in crate::platform::windows) struct CommitTask {
@@ -102,6 +101,12 @@ pub(in crate::platform::windows) enum SubmissionReadiness {
     AlreadyStarted,
     Stale,
     Expired,
+}
+
+enum SubmissionPhase<'a> {
+    Stale,
+    Queued(&'a PendingOperation),
+    Started,
 }
 
 pub(in crate::platform::windows) fn conversion_kind(command: Command) -> Option<ConversionKind> {
@@ -155,25 +160,33 @@ impl State {
         id: usize,
         command: Command,
     ) -> SubmissionReadiness {
+        match self.submission_phase(id, command) {
+            SubmissionPhase::Stale => return SubmissionReadiness::Stale,
+            SubmissionPhase::Started => return SubmissionReadiness::AlreadyStarted,
+            SubmissionPhase::Queued(pending) => {
+                if pending.ticket.cancelled().load(Ordering::Acquire) {
+                    return SubmissionReadiness::Stale;
+                }
+                if Instant::now() >= pending.ticket.deadline() {
+                    return SubmissionReadiness::Expired;
+                }
+                return SubmissionReadiness::Ready;
+            }
+        }
+    }
+
+    fn submission_phase(&self, id: usize, command: Command) -> SubmissionPhase<'_> {
         let Some(pending) = self.pending.as_ref() else {
-            return SubmissionReadiness::Stale;
+            return SubmissionPhase::Stale;
         };
-        if pending.ticket.id() != id
-            || pending.command != command
-            || self.gate.active_id() != Some(id)
-        {
-            return SubmissionReadiness::Stale;
+        if pending.ticket.id() != id || pending.command != command {
+            return SubmissionPhase::Stale;
         }
-        if pending.receiver.is_some() || pending.committing {
-            return SubmissionReadiness::AlreadyStarted;
+        match self.gate.stage(id) {
+            Some(Stage::Queued) => SubmissionPhase::Queued(pending),
+            Some(Stage::Running | Stage::Committing) => SubmissionPhase::Started,
+            None => SubmissionPhase::Stale,
         }
-        if pending.ticket.cancelled().load(Ordering::Acquire) {
-            return SubmissionReadiness::Stale;
-        }
-        if Instant::now() >= pending.ticket.deadline() {
-            return SubmissionReadiness::Expired;
-        }
-        SubmissionReadiness::Ready
     }
 
     pub(in crate::platform::windows) fn capture_mouse_stamp(&self) -> Option<MouseStamp> {
@@ -258,7 +271,6 @@ impl State {
             script,
             mouse: Some(mouse),
             receiver: None,
-            committing: false,
         });
         Ok(id)
     }
@@ -268,17 +280,10 @@ impl State {
         id: usize,
         command: Command,
     ) -> SubmissionResult {
-        let Some(pending) = self.pending.as_ref() else {
-            return SubmissionResult::Stale;
-        };
-        if pending.ticket.id() != id
-            || pending.command != command
-            || self.gate.active_id() != Some(id)
-        {
-            return SubmissionResult::Stale;
-        }
-        if pending.receiver.is_some() || pending.committing {
-            return SubmissionResult::AlreadyStarted;
+        match self.submission_phase(id, command) {
+            SubmissionPhase::Stale => return SubmissionResult::Stale,
+            SubmissionPhase::Started => return SubmissionResult::AlreadyStarted,
+            SubmissionPhase::Queued(_) => {}
         }
         if !self.gate.mark_running(id) {
             let _ = self.finish_matching(id);
@@ -359,7 +364,7 @@ impl State {
             return CompletionAction::Ignored;
         };
         let id = pending.ticket.id();
-        if completion.id != id || self.gate.active_id() != Some(id) || pending.committing {
+        if completion.id != id || self.gate.stage(id) != Some(Stage::Running) {
             return CompletionAction::Ignored;
         }
 
@@ -392,7 +397,6 @@ impl State {
                     .as_mut()
                     .expect("matching operation is present");
                 pending.receiver = None;
-                pending.committing = true;
                 CompletionAction::Commit(CommitTask {
                     id,
                     target: pending.target,

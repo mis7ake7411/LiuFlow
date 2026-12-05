@@ -1,36 +1,15 @@
 use super::super::input::keyboard::{CtrlSpaceKeyTracker, KeyModifiers, KeyboardEventOrigin};
+use super::ordinary_key::{
+    clear_full_width_key, input_focus_decision, process_with_width_fallback,
+    record_full_width_key_result, shift_space_decision, should_consume_width_repeat,
+};
 use super::*;
-use liuflow::core::dictionary::Dictionary;
 use liuflow::core::pinyin::PinyinDictionary;
 use liuflow::core::width::{CharacterWidth, ShiftSpaceAction};
-
-#[test]
-fn reentrant_self_injected_reset_is_deferred_until_runtime_borrow_is_released() {
-    use std::cell::{Cell, RefCell};
-
-    let pending = Cell::new(false);
-    let state = RefCell::new(false);
-    let active_runtime_borrow = state.borrow_mut();
-
-    let reset_now = super::reset_game_mode_state(&pending, &state, |was_reset| *was_reset = true);
-
-    assert!(
-        !reset_now,
-        "a reentrant hook must not panic or borrow Runtime"
-    );
-    assert!(pending.get(), "the reset must remain pending");
-    drop(active_runtime_borrow);
-
-    assert!(super::apply_pending_game_mode_reset(
-        &pending,
-        &state,
-        |was_reset| {
-            *was_reset = true;
-        }
-    ));
-    assert!(!pending.get());
-    assert!(*state.borrow());
-}
+use liuflow::core::{
+    dictionary::Dictionary,
+    engine::{Action, Engine, Key},
+};
 
 #[test]
 fn diagnostic_focus_state_keeps_strict_and_compatibility_results_distinct() {
@@ -124,65 +103,6 @@ fn selected_operation_cancels_on_nonself_keydowns_except_physical_finishing_repe
         true,
         false,
     ));
-}
-
-#[test]
-fn shift_tap_with_changed_composition_focus_cancels_without_switching_mode() {
-    let target = FocusTarget::win32(1, 2, 3);
-    let changed = FocusTarget::win32(1, 4, 3);
-
-    assert_eq!(
-        shift_toggle_decision(true, Some(target), Some(changed)),
-        ShiftToggleDecision::CancelComposition
-    );
-    assert_eq!(
-        shift_toggle_decision(true, Some(target), Some(target)),
-        ShiftToggleDecision::ToggleMode
-    );
-    assert_eq!(
-        shift_toggle_decision(false, None, None),
-        ShiftToggleDecision::ToggleMode
-    );
-    assert_eq!(
-        shift_toggle_decision(true, None, None),
-        ShiftToggleDecision::CancelComposition
-    );
-}
-
-#[test]
-fn ctrl_space_mode_switch_discards_raw_code_and_clears_composition() {
-    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
-        .expect("test dictionary should be valid");
-    let mut engine = Engine::new(dictionary);
-    engine.set_enabled(true);
-    assert_eq!(engine.process(Key::Character('a')), Action::Updated);
-    assert_eq!(engine.code(), Some("a"));
-    let target = FocusTarget::win32(1, 2, 3);
-
-    assert_eq!(
-        apply_ctrl_space_mode_switch(&mut engine, Some(target), Some(target)),
-        CtrlSpaceModeSwitchOutcome::Toggled
-    );
-    assert_eq!(engine.mode(), Mode::English);
-    assert_eq!(engine.code(), None);
-}
-
-#[test]
-fn ctrl_space_cancels_composition_without_switching_after_focus_changes() {
-    let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
-        .expect("test dictionary should be valid");
-    let mut engine = Engine::new(dictionary);
-    engine.set_enabled(true);
-    assert_eq!(engine.process(Key::Character('a')), Action::Updated);
-    let target = FocusTarget::win32(1, 2, 3);
-    let changed_target = FocusTarget::win32(1, 4, 3);
-
-    assert_eq!(
-        apply_ctrl_space_mode_switch(&mut engine, Some(target), Some(changed_target)),
-        CtrlSpaceModeSwitchOutcome::CancelledComposition
-    );
-    assert_eq!(engine.mode(), Mode::Chinese);
-    assert_eq!(engine.code(), None);
 }
 
 #[test]
@@ -357,170 +277,113 @@ fn consumed_ctrl_space_release_clears_width_marker_but_keeps_swallow_state() {
 }
 
 #[test]
-fn excluded_key_events_preserve_only_previously_swallowed_pairs() {
+fn unavailable_key_events_preserve_only_previously_swallowed_pairs() {
     let mut swallowed_keys = [false; 256];
     let mut command_key_repeat = super::super::runtime::CommandKeyRepeatState::default();
     let mut ctrl_space_keys = CtrlSpaceKeyTracker::default();
     let mut game_mode_commands =
         super::super::input::game_mode::GameModeCommandRecognizer::default();
 
-    assert!(!excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        b'A' as usize,
-        b'A' as u16,
-        true,
-    ));
-    assert!(!excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        b'A' as usize,
-        b'A' as u16,
-        false,
-    ));
+    macro_rules! key_event {
+        ($virtual_key:expr, $is_down:expr) => {
+            unavailable_key_event_consumed(
+                &mut swallowed_keys,
+                &mut command_key_repeat,
+                &mut ctrl_space_keys,
+                &mut game_mode_commands,
+                $virtual_key as u32,
+                $is_down,
+            )
+        };
+    }
+
+    assert!(!key_event!(b'A', true));
+    assert!(!key_event!(b'A', false));
 
     swallowed_keys[b'B' as usize] = true;
-    assert!(excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        b'B' as usize,
-        b'B' as u16,
-        true,
-    ));
-    assert!(excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        b'B' as usize,
-        b'B' as u16,
-        false,
-    ));
+    assert!(key_event!(b'B', true));
+    assert!(key_event!(b'B', false));
     assert!(!swallowed_keys[b'B' as usize]);
+    assert!(!key_event!(b'B', true));
+    assert!(!key_event!(b'B', false));
 
     command_key_repeat.begin(b'C' as usize);
-    assert!(excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        b'C' as usize,
-        b'C' as u16,
-        true,
-    ));
-    assert!(excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        b'C' as usize,
-        b'C' as u16,
-        false,
-    ));
+    assert!(!key_event!(b'D', true));
+    assert!(!key_event!(b'D', false));
+    assert!(key_event!(b'C', true));
+    assert!(key_event!(b'C', true));
+    assert!(key_event!(b'C', false));
+    assert!(!command_key_repeat.swallows_keydown(b'C' as usize));
+    assert!(!key_event!(b'C', true));
+    assert!(!key_event!(b'C', false));
+
+    let space = VK_SPACE as u32;
+    let space_index = space as usize;
+    assert_eq!(
+        ctrl_space_keys.update(true, true, true),
+        CtrlSpaceAction::ToggleMode
+    );
+    assert!(key_event!(space, true));
+    assert!(key_event!(space, true));
+    assert!(key_event!(space, false));
+    assert!(!key_event!(space, true));
+    assert!(!key_event!(space, false));
 
     assert_eq!(
         ctrl_space_keys.update(true, true, true),
         CtrlSpaceAction::ToggleMode
     );
-    assert!(excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        VK_SPACE as usize,
-        VK_SPACE,
-        true,
-    ));
-    assert!(excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        VK_SPACE as usize,
-        VK_SPACE,
-        false,
-    ));
-    assert!(!excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        VK_SPACE as usize,
-        VK_SPACE,
-        true,
-    ));
-    assert!(!excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        VK_SPACE as usize,
-        VK_SPACE,
-        false,
-    ));
+    swallowed_keys[space_index] = true;
+    command_key_repeat.begin(space_index);
+    assert!(key_event!(space, true));
+    assert!(key_event!(space, false));
+    assert!(!swallowed_keys[space_index]);
+    assert!(!command_key_repeat.swallows_keydown(space_index));
+    assert!(!key_event!(space, true));
+    assert!(!key_event!(space, false));
+
+    assert!(!key_event!(256, true));
+    assert!(!key_event!(256, false));
 }
 
 #[test]
-fn excluded_shift_events_invalidate_taps_on_both_down_and_up_edges() {
-    const VK_LSHIFT: u16 = 0xA0;
-    let mut shift_taps = ShiftTapTracker::default();
-    let mut modifiers = [false; 256];
+fn unavailable_key_release_releases_game_mode_recognizer_key() {
+    let mut swallowed_keys = [false; 256];
+    let mut command_key_repeat = super::super::runtime::CommandKeyRepeatState::default();
+    let mut ctrl_space_keys = CtrlSpaceKeyTracker::default();
+    let mut game_mode_commands =
+        super::super::input::game_mode::GameModeCommandRecognizer::default();
+    let focus = Some(super::super::input::focus::FocusTarget::win32(1, 2, 3));
 
-    assert!(!update_modifier_event(
-        &mut shift_taps,
-        &mut modifiers,
-        VK_LSHIFT,
-        true,
-        100,
-        true,
-    ));
-    assert!(!update_modifier_event(
-        &mut shift_taps,
-        &mut modifiers,
-        VK_LSHIFT,
-        false,
-        110,
+    assert!(game_mode_commands.begin_lock_suffix(1, focus, Key::Character('l'), b'L' as u16,));
+    assert!(!unavailable_key_event_consumed(
+        &mut swallowed_keys,
+        &mut command_key_repeat,
+        &mut ctrl_space_keys,
+        &mut game_mode_commands,
+        b'L' as u32,
         false,
     ));
-
-    assert!(!update_modifier_event(
-        &mut shift_taps,
-        &mut modifiers,
-        VK_LSHIFT,
-        true,
-        200,
-        false,
-    ));
-    assert!(!update_modifier_event(
-        &mut shift_taps,
-        &mut modifiers,
-        VK_LSHIFT,
-        false,
-        210,
+    assert!(!game_mode_commands.observe_lock_suffix_keydown(
+        1,
+        focus,
+        b'L' as u16,
+        Key::Character('o'),
         true,
     ));
-
-    assert!(!update_modifier_event(
-        &mut shift_taps,
-        &mut modifiers,
-        VK_LSHIFT,
+    assert!(!game_mode_commands.observe_lock_suffix_keydown(
+        1,
+        focus,
+        b'C' as u16,
+        Key::Character('c'),
         true,
-        300,
-        false,
     ));
-    assert!(update_modifier_event(
-        &mut shift_taps,
-        &mut modifiers,
-        VK_LSHIFT,
-        false,
-        310,
-        false,
+    assert!(game_mode_commands.observe_lock_suffix_keydown(
+        1,
+        focus,
+        b'K' as u16,
+        Key::Character('k'),
+        true,
     ));
 }
 

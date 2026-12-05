@@ -5,6 +5,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$dictionaryPathProvided = $PSBoundParameters.ContainsKey('DictionaryPath')
+$pinyinPathProvided = $PSBoundParameters.ContainsKey('PinyinPath')
 
 function Get-NormalizedFullPath {
     param([Parameter(Mandatory = $true)][string]$Path)
@@ -162,24 +164,18 @@ function Assert-LicenseDirectoryContents {
 function Assert-PortableContents {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][bool]$RequireComplete,
-        [Parameter(Mandatory = $true)][bool]$IncludePinyin
+        [Parameter(Mandatory = $true)][bool]$RequireComplete
     )
 
     Assert-SafeDirectChildPath -Path $Path -Parent $releaseDirectory -Description 'Portable package directory' -ExpectedKind Directory
     $entries = @(Get-ChildItem -LiteralPath $Path -Force)
-    $expectedNames = @('liuflow.exe', 'liu.json')
-    if ($IncludePinyin) {
-        $expectedNames += 'pinyi.txt'
-    }
-    $expectedNames += 'licenses'
+    $expectedNames = @('liuflow.exe', 'liu.json', 'pinyi.txt', 'liuflow.json', 'licenses')
 
     if ($RequireComplete -and
-        ($entries.Count -lt 2 -or $entries.Count -gt $expectedNames.Count -or
-            -not ($entries.Name -ccontains 'liuflow.exe') -or
-            -not ($entries.Name -ccontains 'liu.json'))) {
+        (-not ($entries.Name -ccontains 'liuflow.exe') -or
+            (-not ($entries.Name -ccontains 'liu.json') -and -not ($entries.Name -ccontains 'licenses')))) {
         $entryNames = ($entries | ForEach-Object { $_.Name }) -join ', '
-        throw "Existing portable package must contain liuflow.exe, liu.json and only the explicitly requested optional files; found: $entryNames. Supply -PinyinPath explicitly when replacing a package that contains pinyi.txt."
+        throw "Existing portable package must contain liuflow.exe and either liu.json or a complete licenses directory; found: $entryNames"
     }
 
     foreach ($entry in $entries) {
@@ -203,6 +199,26 @@ function Assert-PortableContents {
     }
 }
 
+function Copy-ExistingPackageFileToStaging {
+    param(
+        [Parameter(Mandatory = $true)][string]$BackupDirectory,
+        [Parameter(Mandatory = $true)][string]$StagingDirectory,
+        [Parameter(Mandatory = $true)][string]$FileName,
+        [Parameter(Mandatory = $true)][string]$Description
+    )
+
+    $sourcePath = Join-Path $BackupDirectory $FileName
+    if (-not (Test-Path -LiteralPath $sourcePath)) {
+        return
+    }
+
+    Assert-SafeDirectChildPath -Path $sourcePath -Parent $BackupDirectory -Description $Description -ExpectedKind File
+    Assert-SafeDirectChildPath -Path $StagingDirectory -Parent $releaseDirectory -Description 'Staging directory' -ExpectedKind Directory
+    $destinationPath = Join-Path $StagingDirectory $FileName
+    Assert-SafeDirectChildPath -Path $destinationPath -Parent $StagingDirectory -Description "Staged $Description" -ExpectedKind File
+    [IO.File]::Copy($sourcePath, $destinationPath)
+}
+
 $projectRoot = Get-NormalizedFullPath (Split-Path -Parent $PSScriptRoot)
 $targetDirectory = Join-Path $projectRoot 'target'
 $releaseDirectory = Join-Path $targetDirectory 'release'
@@ -215,19 +231,24 @@ $packageMutex = $null
 $packageMutexAcquired = $false
 $packageExecutableGate = $null
 $locationPushed = $false
+$dictionaryFullPath = $null
 $pinyinFullPath = $null
 
 try {
-    if ([string]::IsNullOrWhiteSpace($DictionaryPath)) {
-        throw 'Dictionary path is required. Usage: .\scripts\package-windows.ps1 -DictionaryPath <path>'
+    if ($dictionaryPathProvided) {
+        if ([string]::IsNullOrWhiteSpace($DictionaryPath)) {
+            throw 'Dictionary path cannot be empty. Omit -DictionaryPath to preserve the existing portable dictionary.'
+        }
+        if (-not (Test-Path -LiteralPath $DictionaryPath -PathType Leaf)) {
+            throw "Dictionary file does not exist or is not a file: $DictionaryPath"
+        }
+        $dictionaryFullPath = (Resolve-Path -LiteralPath $DictionaryPath -ErrorAction Stop).ProviderPath
     }
 
-    if (-not (Test-Path -LiteralPath $DictionaryPath -PathType Leaf)) {
-        throw "Dictionary file does not exist or is not a file: $DictionaryPath"
-    }
-
-    $dictionaryFullPath = (Resolve-Path -LiteralPath $DictionaryPath -ErrorAction Stop).ProviderPath
-    if (-not [string]::IsNullOrWhiteSpace($PinyinPath)) {
+    if ($pinyinPathProvided) {
+        if ([string]::IsNullOrWhiteSpace($PinyinPath)) {
+            throw 'Pinyin path cannot be empty. Omit -PinyinPath to preserve the existing portable pinyi.txt.'
+        }
         if (-not (Test-Path -LiteralPath $PinyinPath -PathType Leaf)) {
             throw "Pinyin file does not exist or is not a file: $PinyinPath"
         }
@@ -268,7 +289,9 @@ try {
     Assert-SafeDirectChildPath -Path $stagingDirectory -Parent $releaseDirectory -Description 'Staging directory' -ExpectedKind Directory
     New-Item -ItemType Directory -Path $stagingDirectory -ErrorAction Stop | Out-Null
     Copy-Item -LiteralPath $executablePath -Destination (Join-Path $stagingDirectory 'liuflow.exe') -ErrorAction Stop
-    Copy-Item -LiteralPath $dictionaryFullPath -Destination (Join-Path $stagingDirectory 'liu.json') -ErrorAction Stop
+    if ($dictionaryFullPath) {
+        Copy-Item -LiteralPath $dictionaryFullPath -Destination (Join-Path $stagingDirectory 'liu.json') -ErrorAction Stop
+    }
     if ($pinyinFullPath) {
         Copy-Item -LiteralPath $pinyinFullPath -Destination (Join-Path $stagingDirectory 'pinyi.txt') -ErrorAction Stop
     }
@@ -278,14 +301,16 @@ try {
     Copy-Item -LiteralPath $licenseSources.NoticesPath -Destination (Join-Path $stagingLicensesPath 'THIRD_PARTY_NOTICES.md') -ErrorAction Stop
     Copy-Item -LiteralPath $licenseSources.ApacheLicensePath -Destination (Join-Path $stagingLicensesPath 'Apache-2.0.txt') -ErrorAction Stop
 
-    if (-not (Test-Path -LiteralPath (Join-Path $stagingDirectory 'liuflow.exe') -PathType Leaf) -or
-        -not (Test-Path -LiteralPath (Join-Path $stagingDirectory 'liu.json') -PathType Leaf)) {
-        throw 'The staged package is missing liuflow.exe or liu.json.'
+    if (-not (Test-Path -LiteralPath (Join-Path $stagingDirectory 'liuflow.exe') -PathType Leaf)) {
+        throw 'The staged package is missing liuflow.exe.'
+    }
+    if ($dictionaryFullPath -and -not (Test-Path -LiteralPath (Join-Path $stagingDirectory 'liu.json') -PathType Leaf)) {
+        throw 'The staged package is missing the explicitly requested liu.json.'
     }
     if ($pinyinFullPath -and -not (Test-Path -LiteralPath (Join-Path $stagingDirectory 'pinyi.txt') -PathType Leaf)) {
         throw 'The staged package is missing the explicitly requested pinyi.txt.'
     }
-    Assert-PortableContents -Path $stagingDirectory -RequireComplete $true -IncludePinyin ([bool]$pinyinFullPath)
+    Assert-PortableContents -Path $stagingDirectory -RequireComplete $true
 
     $mutexHashProvider = [Security.Cryptography.SHA256]::Create()
     try {
@@ -308,7 +333,7 @@ try {
 
     Assert-SafeDirectChildPath -Path $portableDirectory -Parent $releaseDirectory -Description 'Portable package directory' -ExpectedKind Directory
     if (Test-Path -LiteralPath $portableDirectory) {
-        Assert-PortableContents -Path $portableDirectory -RequireComplete $true -IncludePinyin ([bool]$pinyinFullPath)
+        Assert-PortableContents -Path $portableDirectory -RequireComplete $true
 
         $backupDirectory = Join-Path $releaseDirectory ('portable.backup-' + [guid]::NewGuid().ToString('N'))
         Assert-SafeDirectChildPath -Path $backupDirectory -Parent $releaseDirectory -Description 'Portable backup directory' -ExpectedKind Directory
@@ -318,7 +343,7 @@ try {
 
         [IO.Directory]::Move($portableDirectory, $backupDirectory)
         $oldPackageParked = $true
-        Assert-PortableContents -Path $backupDirectory -RequireComplete $true -IncludePinyin ([bool]$pinyinFullPath)
+        Assert-PortableContents -Path $backupDirectory -RequireComplete $true
 
         $packageExecutablePath = Join-Path $backupDirectory 'liuflow.exe'
         try {
@@ -331,7 +356,17 @@ try {
         catch {
             throw "Cannot safely replace the existing portable package because liuflow.exe is running or is not writable. Close LiuFlow or make the package writable, then retry. The original package will be restored if the destination remains available. Details: $($_.Exception.Message)"
         }
+
+        Copy-ExistingPackageFileToStaging -BackupDirectory $backupDirectory -StagingDirectory $stagingDirectory -FileName 'liuflow.json' -Description 'portable settings file'
+        if (-not $dictionaryPathProvided) {
+            Copy-ExistingPackageFileToStaging -BackupDirectory $backupDirectory -StagingDirectory $stagingDirectory -FileName 'liu.json' -Description 'portable dictionary'
+        }
+        if (-not $pinyinPathProvided) {
+            Copy-ExistingPackageFileToStaging -BackupDirectory $backupDirectory -StagingDirectory $stagingDirectory -FileName 'pinyi.txt' -Description 'portable pinyi data'
+        }
     }
+
+    Assert-PortableContents -Path $stagingDirectory -RequireComplete $true
 
     if (Test-Path -LiteralPath $portableDirectory) {
         throw "The portable destination appeared during replacement and was left untouched: $portableDirectory"
@@ -346,7 +381,7 @@ try {
     if ($oldPackageParked) {
         try {
             Assert-SafeDirectChildPath -Path $backupDirectory -Parent $releaseDirectory -Description 'Portable backup directory' -ExpectedKind Directory
-            Assert-PortableContents -Path $backupDirectory -RequireComplete $true -IncludePinyin ([bool]$pinyinFullPath)
+            Assert-PortableContents -Path $backupDirectory -RequireComplete $true
             Remove-Item -LiteralPath (Join-Path $backupDirectory 'liuflow.exe') -Force -ErrorAction Stop
             if ($null -ne $packageExecutableGate) {
                 $packageExecutableGate.Dispose()
@@ -403,7 +438,7 @@ catch {
     if ($stagingDirectory -and (Test-Path -LiteralPath $stagingDirectory)) {
         try {
             Assert-SafeDirectChildPath -Path $stagingDirectory -Parent $releaseDirectory -Description 'Staging directory' -ExpectedKind Directory
-            Assert-PortableContents -Path $stagingDirectory -RequireComplete $false -IncludePinyin ([bool]$pinyinFullPath)
+            Assert-PortableContents -Path $stagingDirectory -RequireComplete $false
             Remove-Item -LiteralPath $stagingDirectory -Recurse -Force -ErrorAction Stop
         }
         catch {

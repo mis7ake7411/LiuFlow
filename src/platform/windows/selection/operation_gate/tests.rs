@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use super::{CounterExhausted, OperationGate};
+use super::{CounterExhausted, OperationGate, Stage};
 
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(30)
@@ -31,17 +31,22 @@ fn stage_transitions_are_one_way_and_commit_can_be_claimed_only_once() {
     let mut gate = OperationGate::default();
     let ticket = gate.begin(100, deadline()).expect("operation starts");
 
+    assert_eq!(gate.stage(ticket.id()), Some(Stage::Queued));
+    assert_eq!(gate.stage(ticket.id() + 1), None);
     assert!(!gate.claim_commit(ticket.id(), true));
     assert!(gate.mark_running(ticket.id()));
+    assert_eq!(gate.stage(ticket.id()), Some(Stage::Running));
     assert!(!gate.mark_running(ticket.id()));
     assert!(!gate.claim_commit(ticket.id(), false));
     assert!(!gate.is_committing(ticket.id(), true));
     assert!(gate.claim_commit(ticket.id(), true));
+    assert_eq!(gate.stage(ticket.id()), Some(Stage::Committing));
     assert!(!gate.claim_commit(ticket.id(), true));
     assert!(gate.is_committing(ticket.id(), true));
     assert!(!gate.is_committing(ticket.id(), false));
 
     assert!(gate.finish(ticket.id()));
+    assert_eq!(gate.stage(ticket.id()), None);
     assert_cancelled(&ticket);
     assert!(!gate.is_committing(ticket.id(), true));
 }

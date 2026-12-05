@@ -7,6 +7,39 @@ use std::sync::Arc;
 const CANDIDATES_PER_PAGE: usize = 6;
 const RESERVED_PREFIX_MAX_BYTES: usize = 32;
 
+#[derive(Debug)]
+enum Composition {
+    Empty,
+    Liu(String),
+    SameSound {
+        code: String,
+        expanded_candidates: Option<Vec<String>>,
+    },
+    Zhuyin(PhoneticComposition),
+    MissingPinyinZhuyin(String),
+}
+
+impl Composition {
+    fn code(&self) -> Option<&str> {
+        match self {
+            Self::Empty => None,
+            Self::Liu(code) | Self::SameSound { code, .. } | Self::MissingPinyinZhuyin(code) => {
+                Some(code)
+            }
+            Self::Zhuyin(phonetic) => Some(phonetic.raw_code()),
+        }
+    }
+
+    fn code_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::Liu(code) | Self::SameSound { code, .. } | Self::MissingPinyinZhuyin(code) => {
+                Some(code)
+            }
+            Self::Empty | Self::Zhuyin(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Key {
     Character(char),
@@ -72,9 +105,7 @@ pub struct Engine {
     output_script: OutputScript,
     mixed_input: bool,
     pinyin_dictionary: Option<PinyinDictionary>,
-    phonetic: Option<PhoneticComposition>,
-    expanded_same_sound: Option<Vec<String>>,
-    code: Option<String>,
+    composition: Composition,
     candidate_page: usize,
 }
 
@@ -87,9 +118,7 @@ impl Engine {
             output_script: OutputScript::Traditional,
             mixed_input: false,
             pinyin_dictionary: None,
-            phonetic: None,
-            expanded_same_sound: None,
-            code: None,
+            composition: Composition::Empty,
             candidate_page: 0,
         }
     }
@@ -138,8 +167,7 @@ impl Engine {
     /// Switches input mode and returns any Chinese raw code that was composing.
     pub fn toggle_mode(&mut self) -> Option<String> {
         let previous_code = if self.mode == Mode::Chinese {
-            self.code
-                .as_deref()
+            self.code()
                 .filter(|code| !is_reserved_prefix(code))
                 .map(str::to_owned)
         } else {
@@ -168,27 +196,23 @@ impl Engine {
     }
 
     pub fn query_kind(&self) -> QueryKind {
-        match self.code.as_deref() {
-            Some(code) if code.starts_with("';") => QueryKind::Zhuyin,
-            Some(code) if code.starts_with('\'') => QueryKind::SameSound,
-            _ => QueryKind::Liu,
+        match &self.composition {
+            Composition::Empty | Composition::Liu(_) => QueryKind::Liu,
+            Composition::SameSound { .. } => QueryKind::SameSound,
+            Composition::Zhuyin(_) | Composition::MissingPinyinZhuyin(_) => QueryKind::Zhuyin,
         }
     }
 
     pub fn composition_display(&self) -> String {
-        match self.query_kind() {
-            QueryKind::Zhuyin => self
-                .code
-                .as_deref()
-                .and_then(|code| code.strip_prefix("';"))
-                .map(|code| {
-                    self.pinyin_dictionary
-                        .as_ref()
-                        .map(|dictionary| dictionary.display_code(code))
-                        .unwrap_or_default()
-                })
+        match &self.composition {
+            Composition::Empty => String::new(),
+            Composition::Liu(code) | Composition::SameSound { code, .. } => code.clone(),
+            Composition::Zhuyin(phonetic) => self
+                .pinyin_dictionary
+                .as_ref()
+                .map(|dictionary| dictionary.display_code(phonetic.code()))
                 .unwrap_or_default(),
-            QueryKind::Liu | QueryKind::SameSound => self.code.clone().unwrap_or_default(),
+            Composition::MissingPinyinZhuyin(_) => String::new(),
         }
     }
 
@@ -199,34 +223,38 @@ impl Engine {
     }
 
     pub fn code(&self) -> Option<&str> {
-        self.code.as_deref()
+        self.composition.code()
     }
 
     pub fn candidates(&self) -> Option<&[String]> {
-        if let Some(phonetic) = &self.phonetic {
-            if !phonetic.is_ready() {
-                return None;
+        match &self.composition {
+            Composition::Empty => None,
+            Composition::Zhuyin(phonetic) => {
+                if !phonetic.is_ready() {
+                    return None;
+                }
+                self.pinyin_dictionary.as_ref()?.lookup(phonetic.code())
             }
-            return self.pinyin_dictionary.as_ref()?.lookup(phonetic.code());
-        }
-
-        let code = self.code.as_deref()?;
-        if code.starts_with("';") {
-            return None;
-        }
-        if let Some(seed_code) = code.strip_prefix('\'') {
-            if self.pinyin_dictionary.is_none() {
-                return None;
+            Composition::Liu(code) => {
+                if code.starts_with(",,,") && code != ",,," {
+                    return None;
+                }
+                self.dictionary.lookup(code)
             }
-            return self
-                .expanded_same_sound
-                .as_deref()
-                .or_else(|| self.dictionary.lookup(seed_code));
+            Composition::SameSound {
+                code,
+                expanded_candidates,
+            } => {
+                if self.pinyin_dictionary.is_none() {
+                    return None;
+                }
+                let seed_code = code.strip_prefix('\'')?;
+                expanded_candidates
+                    .as_deref()
+                    .or_else(|| self.dictionary.lookup(seed_code))
+            }
+            Composition::MissingPinyinZhuyin(_) => None,
         }
-        if is_reserved_prefix(code) && code != ",,," {
-            return None;
-        }
-        self.dictionary.lookup(code)
     }
 
     pub fn visible_candidates(&self) -> Option<&[String]> {
@@ -264,69 +292,28 @@ impl Engine {
             return Action::PassThrough;
         }
 
-        if self.phonetic.is_some() {
-            return self.process_phonetic_key(key);
+        if let Some(action) = self.process_phonetic_key(key) {
+            return action;
         }
 
         match key {
-            Key::Character(';')
-                if self.code.as_deref() == Some("'") && self.pinyin_dictionary.is_some() =>
-            {
-                self.code = Some("';".to_owned());
-                self.phonetic = Some(PhoneticComposition::default());
-                self.expanded_same_sound = None;
+            Key::Character(';') if self.code() == Some("'") => {
+                self.composition = if self.pinyin_dictionary.is_some() {
+                    Composition::Zhuyin(PhoneticComposition::default())
+                } else {
+                    Composition::MissingPinyinZhuyin("';".to_owned())
+                };
                 self.candidate_page = 0;
                 Action::Updated
             }
             Key::Character(character)
                 if is_raw_code_character(character)
-                    || (matches!(character, '+' | '-') && self.code.as_deref() == Some(",,,")) =>
+                    || (matches!(character, '+' | '-') && self.code() == Some(",,,")) =>
             {
-                self.candidate_page = 0;
-                let code = self.code.get_or_insert_with(String::new);
-                let reserved_prefix = is_reserved_prefix(code)
-                    || (code.is_empty() && character == '\'')
-                    || (code == ",," && character == ',');
-                let max_length = if reserved_prefix {
-                    RESERVED_PREFIX_MAX_BYTES
-                } else {
-                    5
-                };
-                if code.len() >= max_length && (!self.mixed_input || reserved_prefix) {
-                    return Action::Updated;
-                }
-                code.push(character);
-                self.expanded_same_sound = None;
-                if let Some(command) = comma_command(code) {
-                    match command {
-                        Command::SimplifiedOutput => {
-                            self.output_script = OutputScript::Simplified;
-                        }
-                        Command::TraditionalOutput => {
-                            self.output_script = OutputScript::Traditional;
-                        }
-                        _ => {}
-                    }
-                    self.clear_composition();
-                    return Action::Command(command);
-                }
-                Action::Updated
+                self.input_code_character(character)
             }
             Key::Digit(digit) => self.commit_visible_candidate(digit as usize),
-            Key::Backspace => {
-                let Some(code) = self.code.as_mut() else {
-                    return Action::PassThrough;
-                };
-                code.pop();
-                self.candidate_page = 0;
-                self.expanded_same_sound = None;
-                if code.is_empty() {
-                    self.code = None;
-                    Action::Cancelled
-                } else {
-                    Action::Updated
-                }
-            }
+            Key::Backspace => self.backspace_code(),
             Key::Space => {
                 if self.query_kind() == QueryKind::SameSound {
                     self.expand_or_advance_same_sound()
@@ -337,7 +324,7 @@ impl Engine {
             Key::NextPage => self.next_candidate_page(),
             Key::Enter => self.commit_raw_code(),
             Key::Escape => {
-                if self.code.is_some() {
+                if self.code().is_some() {
                     self.clear_composition();
                     Action::Cancelled
                 } else {
@@ -346,7 +333,7 @@ impl Engine {
             }
             Key::Shortcut => Action::PassThrough,
             Key::Character(_) | Key::Other => {
-                if self.code.is_some() {
+                if self.code().is_some() {
                     self.clear_composition();
                     Action::CancelledPassThrough
                 } else {
@@ -356,15 +343,111 @@ impl Engine {
         }
     }
 
+    fn input_code_character(&mut self, character: char) -> Action {
+        self.candidate_page = 0;
+        if matches!(&self.composition, Composition::Empty) {
+            self.composition = if character == '\'' {
+                Composition::SameSound {
+                    code: String::new(),
+                    expanded_candidates: None,
+                }
+            } else {
+                Composition::Liu(String::new())
+            };
+        }
+
+        {
+            let Some(code) = self.composition.code_mut() else {
+                return Action::Updated;
+            };
+            let reserved_prefix = is_reserved_prefix(code)
+                || (code.is_empty() && character == '\'')
+                || (code == ",," && character == ',');
+            let max_length = if reserved_prefix {
+                RESERVED_PREFIX_MAX_BYTES
+            } else {
+                5
+            };
+            if code.len() >= max_length && (!self.mixed_input || reserved_prefix) {
+                return Action::Updated;
+            }
+            code.push(character);
+        }
+
+        if let Composition::SameSound {
+            expanded_candidates,
+            ..
+        } = &mut self.composition
+        {
+            *expanded_candidates = None;
+        }
+
+        if let Some(command) = self.code().and_then(comma_command) {
+            match command {
+                Command::SimplifiedOutput => {
+                    self.output_script = OutputScript::Simplified;
+                }
+                Command::TraditionalOutput => {
+                    self.output_script = OutputScript::Traditional;
+                }
+                _ => {}
+            }
+            self.clear_composition();
+            return Action::Command(command);
+        }
+        Action::Updated
+    }
+
+    fn backspace_code(&mut self) -> Action {
+        let mut same_sound_code = None;
+        let is_empty = match &mut self.composition {
+            Composition::Empty | Composition::Zhuyin(_) => return Action::PassThrough,
+            Composition::Liu(code) => {
+                code.pop();
+                code.is_empty()
+            }
+            Composition::SameSound {
+                code,
+                expanded_candidates,
+            } => {
+                code.pop();
+                *expanded_candidates = None;
+                code.is_empty()
+            }
+            Composition::MissingPinyinZhuyin(code) => {
+                code.pop();
+                if code == "'" {
+                    same_sound_code = Some(std::mem::take(code));
+                    false
+                } else {
+                    code.is_empty()
+                }
+            }
+        };
+        self.candidate_page = 0;
+        if is_empty {
+            self.composition = Composition::Empty;
+            Action::Cancelled
+        } else if let Some(code) = same_sound_code {
+            self.composition = Composition::SameSound {
+                code,
+                expanded_candidates: None,
+            };
+            Action::Updated
+        } else {
+            Action::Updated
+        }
+    }
+
     fn commit_first_candidate(&mut self) -> Action {
-        if self.code.is_none() {
+        if self.code().is_none() {
             return Action::PassThrough;
         }
         let candidate = self
             .visible_candidates()
             .and_then(|candidates| candidates.first())
             .cloned();
-        if candidate.is_none() && self.code.as_deref().is_some_and(is_reserved_prefix) {
+        if candidate.is_none() && self.code().is_some_and(is_reserved_prefix) {
             return Action::Updated;
         }
         self.clear_composition();
@@ -379,7 +462,7 @@ impl Engine {
             .and_then(|candidates| candidates.get(index))
             .cloned()
         else {
-            return if self.code.as_deref().is_some_and(is_reserved_prefix) {
+            return if self.code().is_some_and(is_reserved_prefix) {
                 Action::Updated
             } else {
                 Action::PassThrough
@@ -390,7 +473,7 @@ impl Engine {
     }
 
     fn next_candidate_page(&mut self) -> Action {
-        if self.code.is_none() {
+        if self.code().is_none() {
             return Action::PassThrough;
         }
         let page_count = self
@@ -404,7 +487,13 @@ impl Engine {
     }
 
     fn expand_or_advance_same_sound(&mut self) -> Action {
-        if self.expanded_same_sound.is_some() {
+        if matches!(
+            &self.composition,
+            Composition::SameSound {
+                expanded_candidates: Some(_),
+                ..
+            }
+        ) {
             return self.next_candidate_page();
         }
 
@@ -419,80 +508,68 @@ impl Engine {
             return Action::Updated;
         };
 
-        self.expanded_same_sound = Some(
-            dictionary
-                .same_sound_candidates(&seed)
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-        );
+        let expanded_candidates = dictionary
+            .same_sound_candidates(&seed)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if let Composition::SameSound {
+            expanded_candidates: cached_candidates,
+            ..
+        } = &mut self.composition
+        {
+            *cached_candidates = Some(expanded_candidates);
+        }
         self.candidate_page = 0;
         Action::Updated
     }
 
-    fn process_phonetic_key(&mut self, key: Key) -> Action {
-        match key {
+    fn process_phonetic_key(&mut self, key: Key) -> Option<Action> {
+        let Composition::Zhuyin(phonetic) = &mut self.composition else {
+            return None;
+        };
+
+        Some(match key {
+            Key::Digit(digit) if phonetic.is_ready() => {
+                self.commit_visible_candidate(digit as usize)
+            }
             Key::Digit(digit) => {
-                if self
-                    .phonetic
-                    .as_ref()
-                    .is_some_and(PhoneticComposition::is_ready)
-                {
-                    return self.commit_phonetic_candidate(digit as usize);
-                }
                 if digit <= 9 {
-                    self.input_phonetic_key(char::from(b'0' + digit));
+                    phonetic.input_key(char::from(b'0' + digit));
+                    self.candidate_page = 0;
                 }
                 Action::Updated
             }
+            Key::Character(_) if phonetic.is_ready() => Action::Updated,
             Key::Character(character) => {
-                if self
-                    .phonetic
-                    .as_ref()
-                    .is_some_and(PhoneticComposition::is_ready)
-                {
-                    return Action::Updated;
-                }
-                self.input_phonetic_key(character);
+                phonetic.input_key(character);
+                self.candidate_page = 0;
                 Action::Updated
             }
             Key::Backspace => {
-                let removed = self
-                    .phonetic
-                    .as_mut()
-                    .is_some_and(PhoneticComposition::backspace);
-                self.candidate_page = 0;
-                self.expanded_same_sound = None;
-                if removed {
-                    self.sync_phonetic_code();
-                } else {
-                    self.phonetic = None;
-                    self.code = Some("'".to_owned());
+                if !phonetic.backspace() {
+                    self.composition = Composition::SameSound {
+                        code: "'".to_owned(),
+                        expanded_candidates: None,
+                    };
                 }
+                self.candidate_page = 0;
                 Action::Updated
             }
+            Key::Space if phonetic.is_ready() => {
+                let candidate = self
+                    .visible_candidates()
+                    .and_then(|candidates| candidates.first())
+                    .cloned();
+                self.clear_composition();
+                candidate
+                    .map(|candidate| Action::Commit(self.output_text(candidate)))
+                    .unwrap_or(Action::Cancelled)
+            }
             Key::Space => {
-                if self
-                    .phonetic
-                    .as_ref()
-                    .is_some_and(PhoneticComposition::is_ready)
-                {
-                    let candidate = self
-                        .visible_candidates()
-                        .and_then(|candidates| candidates.first())
-                        .cloned();
-                    self.clear_composition();
-                    candidate
-                        .map(|candidate| Action::Commit(self.output_text(candidate)))
-                        .unwrap_or(Action::Cancelled)
-                } else {
-                    if let Some(phonetic) = self.phonetic.as_mut() {
-                        phonetic.complete_first_tone();
-                    }
-                    self.sync_phonetic_code();
-                    self.candidate_page = 0;
-                    Action::Updated
-                }
+                phonetic.complete_first_tone();
+                self.candidate_page = 0;
+                Action::Updated
             }
             Key::NextPage => self.next_candidate_page(),
             Key::Enter => Action::Updated,
@@ -500,49 +577,26 @@ impl Engine {
                 self.clear_composition();
                 Action::Cancelled
             }
-            Key::Shortcut => Action::PassThrough,
             Key::Other => {
                 self.clear_composition();
                 Action::CancelledPassThrough
             }
-        }
-    }
-
-    fn input_phonetic_key(&mut self, key: char) {
-        if let Some(phonetic) = self.phonetic.as_mut() {
-            phonetic.input_key(key);
-        }
-        self.sync_phonetic_code();
-        self.candidate_page = 0;
-    }
-
-    fn sync_phonetic_code(&mut self) {
-        if let Some(phonetic) = &self.phonetic {
-            self.code = Some(format!("';{}", phonetic.code()));
-        }
-    }
-
-    fn commit_phonetic_candidate(&mut self, index: usize) -> Action {
-        if index >= CANDIDATES_PER_PAGE {
-            return Action::Updated;
-        }
-        let candidate = self
-            .visible_candidates()
-            .and_then(|candidates| candidates.get(index))
-            .cloned();
-        let Some(candidate) = candidate else {
-            return Action::Updated;
-        };
-        self.clear_composition();
-        Action::Commit(self.output_text(candidate))
+            Key::Shortcut => Action::PassThrough,
+        })
     }
 
     fn commit_raw_code(&mut self) -> Action {
-        if self.code.as_deref().is_some_and(is_reserved_prefix) {
-            return Action::Updated;
-        }
-        let Some(code) = self.code.take() else {
-            return Action::PassThrough;
+        let code = match &mut self.composition {
+            Composition::Empty => return Action::PassThrough,
+            Composition::Liu(code) => {
+                if is_reserved_prefix(code) {
+                    return Action::Updated;
+                }
+                std::mem::take(code)
+            }
+            Composition::SameSound { .. }
+            | Composition::Zhuyin(_)
+            | Composition::MissingPinyinZhuyin(_) => return Action::Updated,
         };
         self.clear_composition();
         Action::Commit(self.output_text(code))
@@ -556,10 +610,8 @@ impl Engine {
     }
 
     fn clear_composition(&mut self) {
-        self.code = None;
+        self.composition = Composition::Empty;
         self.candidate_page = 0;
-        self.phonetic = None;
-        self.expanded_same_sound = None;
     }
 }
 

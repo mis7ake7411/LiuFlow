@@ -780,6 +780,46 @@ fn zhuyin_escape_enter_settings_and_missing_data_never_commit_raw_prefixes() {
 }
 
 #[test]
+fn missing_pinyin_zhuyin_prefix_keeps_raw_editing_and_reserved_code_rules() {
+    let mut engine = engine();
+    engine.set_mixed_input(true);
+    assert!(!engine.pinyin_available());
+
+    assert_eq!(engine.process(Key::Character('\'')), Action::Updated);
+    assert_eq!(engine.process(Key::Character(';')), Action::Updated);
+    assert_eq!(
+        engine.query_kind(),
+        liuflow::core::engine::QueryKind::Zhuyin
+    );
+    assert_eq!(engine.code(), Some("';"));
+    assert_eq!(engine.candidates(), None);
+    assert_eq!(engine.process(Key::Backspace), Action::Updated);
+    assert_eq!(
+        engine.query_kind(),
+        liuflow::core::engine::QueryKind::SameSound
+    );
+    assert_eq!(engine.code(), Some("'"));
+    assert_eq!(engine.process(Key::Character(';')), Action::Updated);
+    assert_eq!(engine.code(), Some("';"));
+
+    for _ in 0..31 {
+        assert_eq!(engine.process(Key::Character('a')), Action::Updated);
+    }
+    let capped_code = format!("';{}", "a".repeat(30));
+    assert_eq!(engine.code(), Some(capped_code.as_str()));
+    assert_eq!(engine.process(Key::Character('a')), Action::Updated);
+    assert_eq!(engine.code(), Some(capped_code.as_str()));
+    assert_eq!(engine.process(Key::Digit(0)), Action::Updated);
+    assert_eq!(engine.process(Key::Enter), Action::Updated);
+
+    assert_eq!(
+        engine.process(Key::Character('!')),
+        Action::CancelledPassThrough
+    );
+    assert_eq!(engine.code(), None);
+}
+
+#[test]
 fn mode_enable_output_and_dictionary_settings_clear_phonetic_composition() {
     let mut engine = engine_with_pinyin();
     engine.process(Key::Character('\''));

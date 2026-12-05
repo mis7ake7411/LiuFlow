@@ -24,10 +24,36 @@ if (-not [IO.File]::Exists($powerShellExecutable)) {
     throw 'Could not resolve the current PowerShell executable for the packaging fixture.'
 }
 function Invoke-FixturePackager {
+    param(
+        [switch]$OmitDictionary,
+        [switch]$OmitPinyin,
+        [string]$DictionarySourcePath,
+        [string]$PinyinSourcePath,
+        [switch]$EmptyDictionaryPath,
+        [switch]$EmptyPinyinPath
+    )
+
     $previousErrorActionPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $output = @(& $powerShellExecutable -NoProfile -ExecutionPolicy Bypass -File $fixtureScript -DictionaryPath $dictionaryPath 2>&1)
+        $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fixtureScript)
+        if (-not $OmitDictionary) {
+            if ($EmptyDictionaryPath) { $dictionarySource = '' }
+            elseif ($PSBoundParameters.ContainsKey('DictionarySourcePath')) { $dictionarySource = $DictionarySourcePath }
+            else { $dictionarySource = $dictionaryPath }
+            $arguments += @('-DictionaryPath', $dictionarySource)
+        }
+        if (-not $OmitPinyin) {
+            $hasPinyinSource = $EmptyPinyinPath -or $PSBoundParameters.ContainsKey('PinyinSourcePath') -or
+                (Test-Path -LiteralPath $pinyinPath -PathType Leaf)
+            if ($hasPinyinSource) {
+                if ($EmptyPinyinPath) { $pinyinSource = '' }
+                elseif ($PSBoundParameters.ContainsKey('PinyinSourcePath')) { $pinyinSource = $PinyinSourcePath }
+                else { $pinyinSource = $pinyinPath }
+                $arguments += @('-PinyinPath', $pinyinSource)
+            }
+        }
+        $output = @(& $powerShellExecutable @arguments 2>&1)
         $exitCode = $LASTEXITCODE
     }
     finally {
@@ -40,6 +66,7 @@ $testRoot = Join-Path $tempParent ('liuflow-package-replacement-' + [guid]::NewG
 $fixtureRoot = Join-Path $testRoot 'fixture'
 $fixtureScript = Join-Path $fixtureRoot 'scripts/package-windows.ps1'
 $dictionaryPath = Join-Path $testRoot 'new-dictionary.json'
+$pinyinPath = Join-Path $testRoot 'new-pinyi.txt'
 $portablePath = Join-Path $fixtureRoot 'target/release/portable'
 $runningProcess = $null
 try {
@@ -77,6 +104,9 @@ try {
     }
     if ([IO.File]::ReadAllText((Join-Path $portablePath 'liu.json')) -ne '{"fixture":"old"}') {
         throw 'Initial fixture package did not contain the old dictionary.'
+    }
+    if ([IO.File]::Exists((Join-Path $portablePath 'liuflow.json'))) {
+        throw 'A fresh fixture package generated liuflow.json without an existing settings file.'
     }
 
     [IO.File]::WriteAllText($dictionaryPath, '{"fixture":"new"}', [Text.Encoding]::UTF8)
@@ -161,6 +191,38 @@ try {
     $runningProcess.Dispose()
     $runningProcess = $null
 
+    [IO.File]::WriteAllText($pinyinPath, "VERSION_0.01`na b z 6 3`nㄅ ㄆ ㄗ ˊ ˇ`na 甲 乙 丙 丁 戊 己 庚`n", [Text.Encoding]::UTF8)
+    $pinyinOnlyResult = Invoke-FixturePackager
+    if ($pinyinOnlyResult.ExitCode -ne 0) {
+        throw ("A replacement with explicitly requested pinyi.txt failed." + [Environment]::NewLine + $pinyinOnlyResult.Output)
+    }
+    if ([IO.File]::Exists((Join-Path $portablePath 'liuflow.json')) -or
+        [IO.File]::ReadAllText((Join-Path $portablePath 'pinyi.txt')) -ne [IO.File]::ReadAllText($pinyinPath)) {
+        throw 'The pinyin-only replacement generated settings or omitted the explicitly requested pinyi.txt.'
+    }
+    $pinyinFallbackResult = Invoke-FixturePackager -OmitDictionary -OmitPinyin
+    if ($pinyinFallbackResult.ExitCode -ne 0) {
+        throw ("A replacement without explicit paths failed to preserve the old dictionary and pinyi.txt." + [Environment]::NewLine + $pinyinFallbackResult.Output)
+    }
+    if ([IO.File]::ReadAllText((Join-Path $portablePath 'liu.json')) -ne '{"fixture":"new"}' -or
+        [IO.File]::ReadAllText((Join-Path $portablePath 'pinyi.txt')) -ne [IO.File]::ReadAllText($pinyinPath)) {
+        throw 'A replacement without explicit paths did not preserve the old dictionary and pinyi.txt.'
+    }
+
+    $settingsPath = Join-Path $portablePath 'liuflow.json'
+    $settingsBytes = [byte[]]@(0xEF, 0xBB, 0xBF, 0xFF, 0x00, 0xC3)
+    [IO.File]::WriteAllBytes($settingsPath, $settingsBytes)
+    $beforeSettingsLockAttempt = Get-PackageSnapshot -Path $portablePath
+    $settingsLock = [IO.File]::Open($settingsPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    try { $settingsLockResult = Invoke-FixturePackager }
+    finally { $settingsLock.Dispose() }
+    if ($settingsLockResult.ExitCode -eq 0 -or (Get-PackageSnapshot -Path $portablePath) -cne $beforeSettingsLockAttempt) {
+        throw ("A settings-file read lock changed or replaced the old package." + [Environment]::NewLine + $settingsLockResult.Output)
+    }
+    if (@(Get-ChildItem -LiteralPath (Join-Path $fixtureRoot 'target/release') -Directory -Filter 'portable.backup-*').Count -ne 0) {
+        throw 'A locked settings-file refusal left an unnecessary backup directory.'
+    }
+
     $cleanResult = Invoke-FixturePackager
     if ($cleanResult.ExitCode -ne 0) {
         throw ("Clean replacement failed with exit code $($cleanResult.ExitCode)." + [Environment]::NewLine + $cleanResult.Output)
@@ -168,6 +230,8 @@ try {
     foreach ($requiredPath in @(
         (Join-Path $portablePath 'liuflow.exe'),
         (Join-Path $portablePath 'liu.json'),
+        (Join-Path $portablePath 'pinyi.txt'),
+        (Join-Path $portablePath 'liuflow.json'),
         (Join-Path $portablePath 'licenses/THIRD_PARTY_NOTICES.md'),
         (Join-Path $portablePath 'licenses/Apache-2.0.txt')
     )) {
@@ -176,8 +240,36 @@ try {
     if ([IO.File]::ReadAllText((Join-Path $portablePath 'liu.json')) -ne '{"fixture":"new"}') {
         throw 'Clean replacement did not publish the requested dictionary.'
     }
+    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $portablePath 'liuflow.json'))) -cne [Convert]::ToBase64String($settingsBytes)) {
+        throw 'Clean replacement did not preserve the existing liuflow.json bytes exactly.'
+    }
+    if ([IO.File]::ReadAllText((Join-Path $portablePath 'pinyi.txt')) -ne [IO.File]::ReadAllText($pinyinPath)) {
+        throw 'Clean replacement did not publish the explicitly requested pinyi.txt.'
+    }
+    $settingsPinyinFallbackResult = Invoke-FixturePackager -OmitPinyin
+    if ($settingsPinyinFallbackResult.ExitCode -ne 0) {
+        throw ("A settings package failed to preserve old pinyi.txt when -PinyinPath was omitted." + [Environment]::NewLine + $settingsPinyinFallbackResult.Output)
+    }
+    if ([IO.File]::ReadAllText((Join-Path $portablePath 'pinyi.txt')) -ne [IO.File]::ReadAllText($pinyinPath) -or
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $portablePath 'liuflow.json'))) -cne [Convert]::ToBase64String($settingsBytes)) {
+        throw 'Omitting -PinyinPath did not preserve the old pinyi.txt and liuflow.json.'
+    }
     if (@(Get-ChildItem -LiteralPath (Join-Path $fixtureRoot 'target/release') -Directory -Filter 'portable.backup-*').Count -ne 0) {
         throw 'Clean replacement left an unnecessary backup directory.'
+    }
+
+    [IO.File]::WriteAllText($dictionaryPath, '{"fixture":"newer"}', [Text.Encoding]::UTF8)
+    [IO.File]::WriteAllBytes($settingsPath, [byte[]]@())
+    $emptySettingsResult = Invoke-FixturePackager
+    if ($emptySettingsResult.ExitCode -ne 0) {
+        throw ("Replacement with an empty existing settings file failed." + [Environment]::NewLine + $emptySettingsResult.Output)
+    }
+    if (-not [IO.File]::Exists((Join-Path $portablePath 'liuflow.json')) -or
+        ([IO.File]::ReadAllBytes((Join-Path $portablePath 'liuflow.json')).Length -ne 0)) {
+        throw 'Replacement did not preserve the existing empty liuflow.json file.'
+    }
+    if ([IO.File]::ReadAllText((Join-Path $portablePath 'liu.json')) -ne '{"fixture":"newer"}') {
+        throw 'Replacement with an empty settings file did not publish the requested dictionary.'
     }
     # An older default artifact must never replace the binary from this build.
     $alternateTarget = Join-Path $fixtureRoot 'other cargo target'
@@ -206,7 +298,126 @@ try {
     if ((Get-PackageSnapshot -Path $portablePath) -cne $beforeCustomRefusal) {
         throw ("A custom-file refusal changed the existing package." + [Environment]::NewLine + $customResult.Output)
     }
-    Write-Output 'PASS: mutex contention, a no-delete-sharing handle and a live old executable preserve the package; closing the app allows publication; the package contains the current Cargo artifact; custom files are preserved.'
+    Remove-Item -LiteralPath (Join-Path $portablePath 'custom.json') -Force -ErrorAction Stop
+    Remove-Item -LiteralPath $settingsPath -Force -ErrorAction Stop
+    New-Item -ItemType Directory -Path $settingsPath -ErrorAction Stop | Out-Null
+    $beforeSettingsDirectoryRefusal = Get-PackageSnapshot -Path $portablePath
+    $settingsDirectoryResult = Invoke-FixturePackager
+    if ($settingsDirectoryResult.ExitCode -eq 0 -or (Get-PackageSnapshot -Path $portablePath) -cne $beforeSettingsDirectoryRefusal) {
+        throw ("A directory at the liuflow.json path changed or replaced the old package." + [Environment]::NewLine + $settingsDirectoryResult.Output)
+    }
+    if (@(Get-ChildItem -LiteralPath (Join-Path $fixtureRoot 'target/release') -Directory -Filter 'portable.backup-*').Count -ne 0) {
+        throw 'A settings-directory refusal left an unnecessary backup directory.'
+    }
+
+    $portableFullPath = [IO.Path]::GetFullPath($portablePath)
+    if ([IO.Path]::GetDirectoryName($portableFullPath) -ne [IO.Path]::GetFullPath($releasePath)) {
+        throw "Refusing to reset an unsafe package fixture path: $portableFullPath"
+    }
+    Remove-Item -LiteralPath $portableFullPath -Recurse -Force -ErrorAction Stop
+    $noDictionaryResult = Invoke-FixturePackager -OmitDictionary -OmitPinyin
+    if ($noDictionaryResult.ExitCode -ne 0) {
+        throw ("First packaging without explicit dictionaries failed." + [Environment]::NewLine + $noDictionaryResult.Output)
+    }
+    foreach ($requiredPath in @(
+        (Join-Path $portablePath 'liuflow.exe'),
+        (Join-Path $portablePath 'licenses/THIRD_PARTY_NOTICES.md'),
+        (Join-Path $portablePath 'licenses/Apache-2.0.txt')
+    )) {
+        if (-not [IO.File]::Exists($requiredPath)) { throw "No-dictionary package omitted required file: $requiredPath" }
+    }
+    if ([IO.File]::Exists((Join-Path $portablePath 'liu.json')) -or [IO.File]::Exists((Join-Path $portablePath 'pinyi.txt'))) {
+        throw 'First packaging without explicit dictionaries generated a dictionary or pinyi.txt.'
+    }
+
+    $noDictionaryRepackResult = Invoke-FixturePackager -OmitDictionary -OmitPinyin
+    if ($noDictionaryRepackResult.ExitCode -ne 0) {
+        throw ("Repackaging a package without dictionaries failed." + [Environment]::NewLine + $noDictionaryRepackResult.Output)
+    }
+    if ([IO.File]::Exists((Join-Path $portablePath 'liu.json')) -or [IO.File]::Exists((Join-Path $portablePath 'pinyi.txt')) -or
+        -not [IO.File]::Exists((Join-Path $portablePath 'licenses/THIRD_PARTY_NOTICES.md')) -or
+        -not [IO.File]::Exists((Join-Path $portablePath 'licenses/Apache-2.0.txt'))) {
+        throw 'No-dictionary repack did not keep both dictionaries absent and include current licenses.'
+    }
+
+    Remove-Item -LiteralPath (Join-Path $portablePath 'licenses') -Recurse -Force -ErrorAction Stop
+    $beforeIncompletePackageAttempt = Get-PackageSnapshot -Path $portablePath
+    $incompletePackageResult = Invoke-FixturePackager -OmitDictionary -OmitPinyin
+    if ($incompletePackageResult.ExitCode -eq 0 -or (Get-PackageSnapshot -Path $portablePath) -cne $beforeIncompletePackageAttempt) {
+        throw ("A destination containing only liuflow.exe was replaced or changed." + [Environment]::NewLine + $incompletePackageResult.Output)
+    }
+
+    Remove-Item -LiteralPath $portablePath -Recurse -Force -ErrorAction Stop
+    $seedPackageResult = Invoke-FixturePackager
+    if ($seedPackageResult.ExitCode -ne 0) {
+        throw ("Could not seed a legacy package for the missing-licenses check." + [Environment]::NewLine + $seedPackageResult.Output)
+    }
+    Remove-Item -LiteralPath (Join-Path $portablePath 'licenses') -Recurse -Force -ErrorAction Stop
+    $legacyLicenseFallbackResult = Invoke-FixturePackager -OmitDictionary -OmitPinyin
+    if ($legacyLicenseFallbackResult.ExitCode -ne 0) {
+        throw ("A legacy package with liu.json and no licenses could not be repackaged." + [Environment]::NewLine + $legacyLicenseFallbackResult.Output)
+    }
+    if ([IO.File]::ReadAllText((Join-Path $portablePath 'liu.json')) -ne [IO.File]::ReadAllText($dictionaryPath) -or
+        [IO.File]::ReadAllText((Join-Path $portablePath 'pinyi.txt')) -ne [IO.File]::ReadAllText($pinyinPath) -or
+        -not [IO.File]::Exists((Join-Path $portablePath 'licenses/THIRD_PARTY_NOTICES.md')) -or
+        -not [IO.File]::Exists((Join-Path $portablePath 'licenses/Apache-2.0.txt'))) {
+        throw 'Repackaging a legacy package without licenses did not preserve its dictionaries and restore current licenses.'
+    }
+
+    $fallbackDictionaryBytes = [Text.Encoding]::UTF8.GetBytes('{"fallback":"dictionary"}')
+    $fallbackPinyinBytes = [Text.Encoding]::UTF8.GetBytes('fallback pinyi data')
+    [IO.File]::WriteAllBytes((Join-Path $portablePath 'liu.json'), $fallbackDictionaryBytes)
+    [IO.File]::WriteAllBytes((Join-Path $portablePath 'pinyi.txt'), $fallbackPinyinBytes)
+    $preserveBothResult = Invoke-FixturePackager -OmitDictionary -OmitPinyin
+    if ($preserveBothResult.ExitCode -ne 0) {
+        throw ("Repackaging without explicit paths did not use existing dictionaries." + [Environment]::NewLine + $preserveBothResult.Output)
+    }
+    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $portablePath 'liu.json'))) -cne [Convert]::ToBase64String($fallbackDictionaryBytes) -or
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $portablePath 'pinyi.txt'))) -cne [Convert]::ToBase64String($fallbackPinyinBytes)) {
+        throw 'Repackaging without explicit paths changed old dictionary bytes.'
+    }
+
+    [IO.File]::WriteAllText($dictionaryPath, '{"override":"dictionary"}', [Text.Encoding]::UTF8)
+    $dictionaryOverrideResult = Invoke-FixturePackager -OmitPinyin
+    if ($dictionaryOverrideResult.ExitCode -ne 0) {
+        throw ("An explicit dictionary override with pinyi fallback failed." + [Environment]::NewLine + $dictionaryOverrideResult.Output)
+    }
+    if ([IO.File]::ReadAllText((Join-Path $portablePath 'liu.json')) -ne '{"override":"dictionary"}' -or
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $portablePath 'pinyi.txt'))) -cne [Convert]::ToBase64String($fallbackPinyinBytes)) {
+        throw 'An explicit dictionary override did not retain the omitted old pinyi.txt.'
+    }
+
+    [IO.File]::WriteAllText($pinyinPath, 'explicit pinyi override', [Text.Encoding]::UTF8)
+    $pinyinOverrideResult = Invoke-FixturePackager -OmitDictionary
+    if ($pinyinOverrideResult.ExitCode -ne 0) {
+        throw ("An explicit pinyi override without a master dictionary path failed." + [Environment]::NewLine + $pinyinOverrideResult.Output)
+    }
+    if ([IO.File]::ReadAllText((Join-Path $portablePath 'liu.json')) -ne '{"override":"dictionary"}' -or
+        [IO.File]::ReadAllText((Join-Path $portablePath 'pinyi.txt')) -ne 'explicit pinyi override') {
+        throw 'An explicit pinyi-only override did not retain the old primary dictionary.'
+    }
+
+    $beforeInvalidDictionary = Get-PackageSnapshot -Path $portablePath
+    $invalidDictionaryResult = Invoke-FixturePackager -DictionarySourcePath (Join-Path $testRoot 'missing-dictionary.json') -OmitPinyin
+    if ($invalidDictionaryResult.ExitCode -eq 0 -or (Get-PackageSnapshot -Path $portablePath) -cne $beforeInvalidDictionary) {
+        throw ("A missing explicit dictionary path fell back to the old file or changed the package." + [Environment]::NewLine + $invalidDictionaryResult.Output)
+    }
+    $beforeInvalidPinyin = Get-PackageSnapshot -Path $portablePath
+    $invalidPinyinResult = Invoke-FixturePackager -OmitDictionary -PinyinSourcePath (Join-Path $testRoot 'missing-pinyi.txt')
+    if ($invalidPinyinResult.ExitCode -eq 0 -or (Get-PackageSnapshot -Path $portablePath) -cne $beforeInvalidPinyin) {
+        throw ("A missing explicit pinyi path fell back to the old file or changed the package." + [Environment]::NewLine + $invalidPinyinResult.Output)
+    }
+    $beforeEmptyDictionary = Get-PackageSnapshot -Path $portablePath
+    $emptyDictionaryResult = Invoke-FixturePackager -EmptyDictionaryPath -OmitPinyin
+    if ($emptyDictionaryResult.ExitCode -eq 0 -or (Get-PackageSnapshot -Path $portablePath) -cne $beforeEmptyDictionary) {
+        throw ("An explicit empty dictionary path fell back to the old file or changed the package." + [Environment]::NewLine + $emptyDictionaryResult.Output)
+    }
+    $beforeEmptyPinyin = Get-PackageSnapshot -Path $portablePath
+    $emptyPinyinResult = Invoke-FixturePackager -OmitDictionary -EmptyPinyinPath
+    if ($emptyPinyinResult.ExitCode -eq 0 -or (Get-PackageSnapshot -Path $portablePath) -cne $beforeEmptyPinyin) {
+        throw ("An explicit empty pinyi path fell back to the old file or changed the package." + [Environment]::NewLine + $emptyPinyinResult.Output)
+    }
+    Write-Output 'PASS: package locks, live-executable checks and invalid destinations preserve existing content; omitted dictionaries carry forward from the old package; explicit per-file overrides, empty or missing explicit paths, settings bytes, optional pinyi data, no-dictionary packages and legacy license layouts are covered.'
 }
 finally {
     if ($null -ne $runningProcess) {

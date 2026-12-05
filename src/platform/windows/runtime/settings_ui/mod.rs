@@ -1,14 +1,14 @@
 use std::{mem::size_of, ptr::null};
 
 use liuflow::core::{
-    engine::{Mode, OutputScript},
+    engine::{Command, Mode, OutputScript},
     width::CharacterWidth,
 };
 use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, RECT},
     Graphics::Gdi::{CreateFontIndirectW, DEFAULT_GUI_FONT, DeleteObject, GetStockObject, HFONT},
     UI::{
-        Input::KeyboardAndMouse::EnableWindow,
+        Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus},
         WindowsAndMessaging::{
             BM_SETCHECK, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_ERR,
             CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, GetClientRect, NONCLIENTMETRICSW,
@@ -18,7 +18,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::{ModeSwitchShortcut, Runtime, compatibility, tray::TrayCommand};
+use super::{ModeSwitchShortcut, Runtime, UiCommand, compatibility};
 
 #[cfg(test)]
 mod tests;
@@ -43,18 +43,16 @@ pub(super) const ID_OPEN_DICTIONARY: usize = 1017;
 pub(super) const ID_DIAGNOSTICS: usize = 1018;
 pub(super) const ID_ABOUT: usize = 1019;
 pub(super) const ID_FINISH: usize = 1020;
+pub(super) const ID_CANDIDATE_ZOOM_DECREASE: usize = 1021;
+pub(super) const ID_CANDIDATE_ZOOM_PERCENT: usize = 1022;
+pub(super) const ID_CANDIDATE_ZOOM_INCREASE: usize = 1023;
+pub(super) const ID_CANDIDATE_MAX_WIDTH: usize = 1024;
+
+const STATIC_STYLE_CENTER: u32 = 0x0001;
+const STATIC_STYLE_CENTER_IMAGE: u32 = 0x0200;
 
 pub(super) const BN_CLICKED: usize = 0;
 pub(super) const CBN_SELCHANGE: usize = 1;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Action {
-    Dispatch(TrayCommand),
-    SetStartupMode(Mode),
-    SetModeSwitchShortcut(ModeSwitchShortcut),
-    SetCharacterWidth(CharacterWidth),
-    Hide,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CloseAction {
@@ -96,7 +94,7 @@ struct ControlFont {
 }
 
 impl ControlFont {
-    fn system_message_font() -> Self {
+    fn system_message_font(bold: bool) -> Self {
         let mut metrics = unsafe { std::mem::zeroed::<NONCLIENTMETRICSW>() };
         metrics.cbSize = size_of::<NONCLIENTMETRICSW>() as u32;
         let loaded = unsafe {
@@ -108,6 +106,9 @@ impl ControlFont {
             ) != 0
         };
         if loaded {
+            if bold {
+                metrics.lfMessageFont.lfWeight = 600;
+            }
             let handle = unsafe { CreateFontIndirectW(&metrics.lfMessageFont) };
             if handle != 0 {
                 return Self {
@@ -163,6 +164,8 @@ struct View {
     allow_width_switch: bool,
     show_short_code: bool,
     show_pronunciation: bool,
+    candidate_width: i32,
+    candidate_zoom_steps: i32,
     candidate_opacity_percent: i32,
     typing_sound_enabled: bool,
     typing_sound_volume_percent: i32,
@@ -185,6 +188,8 @@ impl View {
             allow_width_switch: runtime.allow_width_switch,
             show_short_code: runtime.display_options.show_short_code,
             show_pronunciation: runtime.display_options.show_pronunciation,
+            candidate_width: runtime.candidate_width,
+            candidate_zoom_steps: runtime.candidate_zoom_steps,
             candidate_opacity_percent: runtime.candidate_opacity_percent,
             typing_sound_enabled: runtime.typing_sound_enabled,
             typing_sound_volume_percent: runtime.typing_sound_volume_percent,
@@ -206,6 +211,8 @@ pub(super) struct Refresh {
     checks: Vec<(HWND, bool)>,
     combos: Vec<(HWND, i32)>,
     enabled_controls: Vec<(HWND, bool)>,
+    focus_fallbacks: Vec<(HWND, HWND)>,
+    candidate_zoom_label: Option<(HWND, String)>,
     compatibility_status: Option<(HWND, String)>,
     diagnostics_label: Option<(HWND, String)>,
 }
@@ -221,7 +228,19 @@ impl Refresh {
             unsafe { SendMessageW(control, CB_SETCURSEL, selection as usize, 0) };
         }
         for (control, enabled) in self.enabled_controls {
+            if !enabled && unsafe { GetFocus() } == control {
+                if let Some((_, fallback)) = self
+                    .focus_fallbacks
+                    .iter()
+                    .find(|(disabled, _)| *disabled == control)
+                {
+                    unsafe { SetFocus(*fallback) };
+                }
+            }
             unsafe { EnableWindow(control, i32::from(enabled)) };
+        }
+        if let Some((control, label)) = self.candidate_zoom_label {
+            unsafe { SetWindowTextW(control, wide(&label).as_ptr()) };
         }
         if let Some((control, status)) = self.compatibility_status {
             unsafe { SetWindowTextW(control, wide(&status).as_ptr()) };
@@ -235,6 +254,8 @@ impl Refresh {
 pub(super) struct Window {
     pub(super) status_label: HWND,
     pub(super) compatibility_label: HWND,
+    #[cfg(test)]
+    tools_label: HWND,
     pub(super) enabled: HWND,
     pub(super) mode: HWND,
     pub(super) mixed_input: HWND,
@@ -247,20 +268,33 @@ pub(super) struct Window {
     width_shortcut: HWND,
     short_code: HWND,
     pronunciation: HWND,
+    candidate_zoom_decrease: HWND,
+    candidate_zoom_percent: HWND,
+    candidate_zoom_increase: HWND,
+    candidate_max_width: HWND,
     candidate_opacity: HWND,
     sound_enabled: HWND,
     sound_volume: HWND,
     diagnostics: HWND,
+    #[cfg(test)]
+    _sections: [HWND; 3],
     _font: ControlFont,
+    _heading_font: ControlFont,
     last_view: Option<View>,
 }
 
 impl Window {
     #[cfg(test)]
     pub(super) fn for_test() -> Self {
+        Self::empty(ControlFont::stock(), ControlFont::stock())
+    }
+
+    fn empty(font: ControlFont, heading_font: ControlFont) -> Self {
         Self {
             status_label: 0,
             compatibility_label: 0,
+            #[cfg(test)]
+            tools_label: 0,
             enabled: 0,
             mode: 0,
             mixed_input: 0,
@@ -273,433 +307,152 @@ impl Window {
             width_shortcut: 0,
             short_code: 0,
             pronunciation: 0,
+            candidate_zoom_decrease: 0,
+            candidate_zoom_percent: 0,
+            candidate_zoom_increase: 0,
+            candidate_max_width: 0,
             candidate_opacity: 0,
             sound_enabled: 0,
             sound_volume: 0,
             diagnostics: 0,
-            _font: ControlFont::stock(),
+            #[cfg(test)]
+            _sections: [0; 3],
+            _font: font,
+            _heading_font: heading_font,
             last_view: None,
         }
     }
 
     pub(super) fn create(instance: HINSTANCE, parent: HWND) -> Option<Self> {
         let scale = client_scale(parent);
-        let font = ControlFont::system_message_font();
-
-        let status_label = create_control(
+        let font = ControlFont::system_message_font(false);
+        let heading_font = ControlFont::system_message_font(true);
+        let controls = ControlBuilder {
             instance,
             parent,
-            "STATIC",
-            "",
-            WS_CHILD | WS_VISIBLE,
-            16,
-            6,
-            792,
-            64,
-            0,
             scale,
-            font.handle,
-        );
+            font: font.handle,
+        };
+        let (sections, tools_label) = controls.create_section_headings(heading_font.handle);
+        let mut window = Self::empty(font, heading_font);
+        window.status_label = controls.label("", 28, 320, 768, 72);
 
-        for (text, x, y, width, height) in [
-            ("輸入與啟動", 16, 72, 388, 222),
-            ("候選窗", 420, 72, 388, 144),
-            ("打字音", 420, 228, 388, 94),
-            ("工具", 16, 316, 388, 78),
-        ] {
-            create_control(
-                instance,
-                parent,
-                "BUTTON",
-                text,
-                WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32,
-                x,
-                y,
-                width,
-                height,
-                0,
-                scale,
-                font.handle,
-            );
+        let input_ready = window.create_input_controls(&controls);
+        let candidate_ready = window.create_candidate_controls(&controls);
+        let sound_ready = window.create_sound_controls(&controls);
+        let buttons_ready = window.create_action_buttons(&controls);
+        if sections.contains(&0)
+            || tools_label == 0
+            || window.status_label == 0
+            || !input_ready
+            || !candidate_ready
+            || !sound_ready
+            || !buttons_ready
+            || !window.fill_choices()
+        {
+            return None;
         }
 
-        let enabled = create_checkbox(
-            instance,
-            parent,
-            "啟用 LiuFlow",
-            ID_TOGGLE,
-            28,
-            93,
-            140,
-            scale,
-            font.handle,
-        );
-        let game_mode = create_checkbox(
-            instance,
-            parent,
-            "遊戲模式",
-            ID_GAME_MODE,
-            184,
-            93,
-            150,
-            scale,
-            font.handle,
-        );
-        create_label(
-            instance,
-            parent,
-            "輸入模式",
-            28,
-            120,
-            88,
-            22,
-            scale,
-            font.handle,
-        );
-        let mode = create_combo(
-            instance,
-            parent,
-            ID_INPUT_MODE,
-            124,
-            116,
-            122,
-            92,
-            scale,
-            font.handle,
-        );
-        let mixed_input = create_checkbox(
-            instance,
-            parent,
-            "混合輸入",
-            ID_MIXED_INPUT,
-            258,
-            118,
-            140,
-            scale,
-            font.handle,
-        );
-        let compatibility = create_checkbox(
-            instance,
-            parent,
-            "相容輸入",
-            ID_COMPATIBILITY,
-            28,
-            145,
-            128,
-            scale,
-            font.handle,
-        );
-        let compatibility_label =
-            create_label(instance, parent, "", 164, 143, 235, 50, scale, font.handle);
-        create_label(
-            instance,
-            parent,
-            "下次啟動",
-            28,
-            199,
-            88,
-            22,
-            scale,
-            font.handle,
-        );
-        let startup_mode = create_combo(
-            instance,
-            parent,
-            ID_STARTUP_MODE,
-            124,
-            195,
-            120,
-            92,
-            scale,
-            font.handle,
-        );
-        create_label(
-            instance,
-            parent,
-            "輸出",
-            254,
-            199,
-            58,
-            22,
-            scale,
-            font.handle,
-        );
-        let output_script = create_combo(
-            instance,
-            parent,
-            ID_OUTPUT_SCRIPT,
-            316,
-            195,
-            80,
-            92,
-            scale,
-            font.handle,
-        );
-        create_label(
-            instance,
-            parent,
-            "輸入寬度",
-            28,
-            227,
-            88,
-            22,
-            scale,
-            font.handle,
-        );
-        let character_width = create_combo(
-            instance,
-            parent,
-            ID_CHARACTER_WIDTH,
-            124,
-            223,
-            120,
-            92,
-            scale,
-            font.handle,
-        );
-        let width_shortcut = create_checkbox(
-            instance,
-            parent,
-            "Shift+Space 切換",
-            ID_WIDTH_SHORTCUT,
-            254,
-            225,
-            140,
-            scale,
-            font.handle,
-        );
-        create_label(
-            instance,
-            parent,
-            "模式快捷鍵",
-            28,
-            255,
-            88,
-            22,
-            scale,
-            font.handle,
-        );
-        let mode_switch = create_combo(
-            instance,
-            parent,
-            ID_MODE_SHORTCUT,
-            124,
-            251,
-            158,
-            92,
-            scale,
-            font.handle,
-        );
+        #[cfg(test)]
+        {
+            window._sections = sections;
+            window.tools_label = tools_label;
+        }
+        Some(window)
+    }
 
-        let short_code = create_checkbox(
-            instance,
-            parent,
-            "顯示短根",
-            ID_SHORT_CODE,
-            434,
-            97,
-            140,
-            scale,
-            font.handle,
-        );
-        let pronunciation = create_checkbox(
-            instance,
-            parent,
-            "顯示注音提示",
-            ID_PRONUNCIATION,
-            590,
-            97,
-            180,
-            scale,
-            font.handle,
-        );
-        create_label(
-            instance,
-            parent,
-            "候選窗不透明度",
-            434,
-            132,
-            110,
-            22,
-            scale,
-            font.handle,
-        );
-        let candidate_opacity = create_combo(
-            instance,
-            parent,
-            ID_CANDIDATE_OPACITY,
-            550,
-            128,
-            138,
-            220,
-            scale,
-            font.handle,
-        );
-        create_label(
-            instance,
-            parent,
-            "0% 完全透明；100% 完全不透明。",
-            434,
-            160,
-            352,
-            24,
-            scale,
-            font.handle,
-        );
+    fn create_input_controls(&mut self, controls: &ControlBuilder) -> bool {
+        self.enabled = controls.checkbox("啟用 LiuFlow", ID_TOGGLE, 28, 34, 140);
+        self.game_mode = controls.checkbox("遊戲模式", ID_GAME_MODE, 184, 34, 150);
+        controls.label("輸入模式", 28, 63, 96, 22);
+        self.mode = controls.combo(ID_INPUT_MODE, 132, 60, 122, 92);
+        self.mixed_input = controls.checkbox("混合輸入", ID_MIXED_INPUT, 258, 62, 140);
+        controls.label("下次啟動", 28, 96, 96, 22);
+        self.startup_mode = controls.combo(ID_STARTUP_MODE, 132, 92, 120, 92);
+        controls.label("輸出", 254, 96, 58, 22);
+        self.output_script = controls.combo(ID_OUTPUT_SCRIPT, 316, 92, 80, 92);
+        controls.label("輸入寬度", 28, 128, 96, 22);
+        self.character_width = controls.combo(ID_CHARACTER_WIDTH, 132, 124, 74, 92);
+        self.width_shortcut =
+            controls.checkbox("Shift+Space 切換", ID_WIDTH_SHORTCUT, 216, 126, 176);
+        controls.label("模式快捷鍵", 28, 160, 96, 22);
+        self.mode_switch = controls.combo(ID_MODE_SHORTCUT, 132, 156, 150, 92);
 
-        let sound_enabled = create_checkbox(
-            instance,
-            parent,
-            "啟用打字音",
-            ID_SOUND_ENABLED,
-            434,
-            246,
-            150,
-            scale,
-            font.handle,
-        );
-        create_label(
-            instance,
-            parent,
-            "播放音量",
-            434,
-            275,
-            100,
-            22,
-            scale,
-            font.handle,
-        );
-        let sound_volume = create_combo(
-            instance,
-            parent,
-            ID_SOUND_VOLUME,
-            550,
-            271,
-            138,
-            220,
-            scale,
-            font.handle,
-        );
+        self.compatibility = controls.checkbox("相容輸入", ID_COMPATIBILITY, 28, 188, 128);
+        self.compatibility_label = controls.label("", 164, 186, 232, 70);
 
-        let open_dictionary = create_button(
-            instance,
-            parent,
-            "編輯自定詞庫",
-            ID_OPEN_DICTIONARY,
-            30,
-            342,
-            112,
-            scale,
-            font.handle,
-        );
-        let diagnostics = create_button(
-            instance,
-            parent,
-            "開始診斷記錄",
-            ID_DIAGNOSTICS,
-            156,
-            342,
-            112,
-            scale,
-            font.handle,
-        );
-        let about = create_button(
-            instance,
-            parent,
-            "關於 LiuFlow",
-            ID_ABOUT,
-            282,
-            342,
-            116,
-            scale,
-            font.handle,
-        );
-
-        let finish = create_button(
-            instance,
-            parent,
-            "完成",
-            ID_FINISH,
-            612,
-            396,
-            84,
-            scale,
-            font.handle,
-        );
-        let exit = create_button(
-            instance,
-            parent,
-            "退出",
-            ID_EXIT,
-            708,
-            396,
-            100,
-            scale,
-            font.handle,
-        );
-
-        if [
-            status_label,
-            compatibility_label,
-            enabled,
-            game_mode,
-            mode,
-            mixed_input,
-            compatibility,
-            startup_mode,
-            output_script,
-            character_width,
-            width_shortcut,
-            mode_switch,
-            short_code,
-            pronunciation,
-            candidate_opacity,
-            sound_enabled,
-            sound_volume,
-            diagnostics,
-            open_dictionary,
-            about,
-            finish,
-            exit,
+        ![
+            self.enabled,
+            self.game_mode,
+            self.mode,
+            self.mixed_input,
+            self.startup_mode,
+            self.output_script,
+            self.character_width,
+            self.width_shortcut,
+            self.mode_switch,
+            self.compatibility,
+            self.compatibility_label,
         ]
         .contains(&0)
-        {
-            return None;
-        }
+    }
 
-        if !fill_combo(mode, &MODE_ITEMS)
-            || !fill_combo(startup_mode, &MODE_ITEMS)
-            || !fill_combo(output_script, &SCRIPT_ITEMS)
-            || !fill_combo(character_width, &WIDTH_ITEMS)
-            || !fill_combo(mode_switch, &MODE_SWITCH_ITEMS)
-            || !fill_percent_combo(candidate_opacity)
-            || !fill_percent_combo(sound_volume)
-        {
-            return None;
-        }
+    fn create_candidate_controls(&mut self, controls: &ControlBuilder) -> bool {
+        self.short_code = controls.checkbox("顯示短根", ID_SHORT_CODE, 434, 34, 140);
+        self.pronunciation = controls.checkbox("顯示注音提示", ID_PRONUNCIATION, 602, 34, 180);
+        controls.label("候選窗縮放", 434, 63, 154, 22);
+        self.candidate_zoom_decrease =
+            controls.button("−縮小", ID_CANDIDATE_ZOOM_DECREASE, 602, 60, 54);
+        self.candidate_zoom_percent =
+            controls.centered_label("100%", ID_CANDIDATE_ZOOM_PERCENT, 660, 60, 46, 32);
+        self.candidate_zoom_increase =
+            controls.button("＋放大", ID_CANDIDATE_ZOOM_INCREASE, 710, 60, 58);
+        controls.label("最大寬度", 434, 98, 154, 22);
+        self.candidate_max_width = controls.combo(ID_CANDIDATE_MAX_WIDTH, 602, 96, 168, 92);
+        controls.label("候選窗不透明度", 434, 130, 154, 22);
+        self.candidate_opacity = controls.combo(ID_CANDIDATE_OPACITY, 602, 128, 168, 220);
+        controls.label("0% 完全透明；100% 完全不透明。", 434, 156, 352, 28);
 
-        Some(Self {
-            status_label,
-            compatibility_label,
-            enabled,
-            mode,
-            mixed_input,
-            mode_switch,
-            compatibility,
-            game_mode,
-            startup_mode,
-            output_script,
-            character_width,
-            width_shortcut,
-            short_code,
-            pronunciation,
-            candidate_opacity,
-            sound_enabled,
-            sound_volume,
-            diagnostics,
-            _font: font,
-            last_view: None,
-        })
+        ![
+            self.short_code,
+            self.pronunciation,
+            self.candidate_zoom_decrease,
+            self.candidate_zoom_percent,
+            self.candidate_zoom_increase,
+            self.candidate_max_width,
+            self.candidate_opacity,
+        ]
+        .contains(&0)
+    }
+
+    fn create_sound_controls(&mut self, controls: &ControlBuilder) -> bool {
+        self.sound_enabled = controls.checkbox("啟用打字音", ID_SOUND_ENABLED, 434, 184, 150);
+        controls.label("播放音量", 434, 218, 154, 22);
+        self.sound_volume = controls.combo(ID_SOUND_VOLUME, 602, 216, 168, 220);
+
+        ![self.sound_enabled, self.sound_volume].contains(&0)
+    }
+
+    fn create_action_buttons(&mut self, controls: &ControlBuilder) -> bool {
+        let open_dictionary = controls.button("編輯自定詞庫", ID_OPEN_DICTIONARY, 112, 266, 160);
+        self.diagnostics = controls.button("開始診斷記錄", ID_DIAGNOSTICS, 340, 266, 160);
+        let about = controls.button("關於 LiuFlow", ID_ABOUT, 568, 266, 160);
+
+        let finish = controls.button("完成", ID_FINISH, 628, 400, 84);
+        let exit = controls.button("退出", ID_EXIT, 724, 400, 84);
+
+        ![open_dictionary, self.diagnostics, about, finish, exit].contains(&0)
+    }
+
+    fn fill_choices(&self) -> bool {
+        fill_combo(self.mode, &MODE_ITEMS)
+            && fill_combo(self.startup_mode, &MODE_ITEMS)
+            && fill_combo(self.output_script, &SCRIPT_ITEMS)
+            && fill_combo(self.character_width, &WIDTH_ITEMS)
+            && fill_combo(self.mode_switch, &MODE_SWITCH_ITEMS)
+            && fill_combo(self.candidate_max_width, &CANDIDATE_WIDTH_ITEMS)
+            && fill_percent_combo(self.candidate_opacity)
+            && fill_percent_combo(self.sound_volume)
     }
 
     fn prepare_refresh(&mut self, view: View) -> Option<Refresh> {
@@ -788,6 +541,34 @@ impl Window {
                 .combos
                 .push((self.mode_switch, mode_switch_index(current.mode_switch)));
         }
+        if previous.map_or(true, |old| old.candidate_width != current.candidate_width) {
+            refresh.combos.push((
+                self.candidate_max_width,
+                candidate_width_index(current.candidate_width),
+            ));
+        }
+        if previous.map_or(true, |old| {
+            old.candidate_zoom_steps != current.candidate_zoom_steps
+        }) {
+            refresh.candidate_zoom_label = Some((
+                self.candidate_zoom_percent,
+                format!("{}%", current.candidate_zoom_steps * 10),
+            ));
+            refresh.enabled_controls.push((
+                self.candidate_zoom_decrease,
+                current.candidate_zoom_steps > super::candidate::MIN_ZOOM_STEPS,
+            ));
+            refresh.enabled_controls.push((
+                self.candidate_zoom_increase,
+                current.candidate_zoom_steps < super::candidate::MAX_ZOOM_STEPS,
+            ));
+            refresh
+                .focus_fallbacks
+                .push((self.candidate_zoom_decrease, self.candidate_zoom_increase));
+            refresh
+                .focus_fallbacks
+                .push((self.candidate_zoom_increase, self.candidate_zoom_decrease));
+        }
         if previous.map_or(true, |old| {
             old.candidate_opacity_percent != current.candidate_opacity_percent
         }) {
@@ -821,6 +602,7 @@ impl Window {
         (!refresh.checks.is_empty()
             || !refresh.combos.is_empty()
             || !refresh.enabled_controls.is_empty()
+            || refresh.candidate_zoom_label.is_some()
             || refresh.compatibility_status.is_some()
             || refresh.diagnostics_label.is_some())
         .then_some(refresh)
@@ -849,22 +631,32 @@ fn diagnostics_label(state: super::tray::RecordingState) -> &'static str {
     }
 }
 
-pub(super) fn action_for(id: usize, notification: usize, selection: Option<i32>) -> Option<Action> {
+pub(super) fn action_for(
+    id: usize,
+    notification: usize,
+    selection: Option<i32>,
+) -> Option<UiCommand> {
     if notification == BN_CLICKED {
         return match id {
-            ID_TOGGLE => Some(Action::Dispatch(TrayCommand::ToggleEnabled)),
-            ID_EXIT => Some(Action::Dispatch(TrayCommand::Exit)),
-            ID_MIXED_INPUT => Some(Action::Dispatch(TrayCommand::ToggleMixedInput)),
-            ID_COMPATIBILITY => Some(Action::Dispatch(TrayCommand::ToggleCompatibilityInput)),
-            ID_GAME_MODE => Some(Action::Dispatch(TrayCommand::ToggleGameMode)),
-            ID_WIDTH_SHORTCUT => Some(Action::Dispatch(TrayCommand::ToggleWidthShortcut)),
-            ID_SHORT_CODE => Some(Action::Dispatch(TrayCommand::ToggleShortCode)),
-            ID_PRONUNCIATION => Some(Action::Dispatch(TrayCommand::TogglePronunciation)),
-            ID_SOUND_ENABLED => Some(Action::Dispatch(TrayCommand::ToggleTypingSound)),
-            ID_OPEN_DICTIONARY => Some(Action::Dispatch(TrayCommand::OpenCustomDictionary)),
-            ID_DIAGNOSTICS => Some(Action::Dispatch(TrayCommand::ToggleDiagnostics)),
-            ID_ABOUT => Some(Action::Dispatch(TrayCommand::About)),
-            ID_FINISH => Some(Action::Hide),
+            ID_TOGGLE => Some(UiCommand::ToggleEnabled),
+            ID_EXIT => Some(UiCommand::Exit),
+            ID_MIXED_INPUT => Some(UiCommand::ToggleMixedInput),
+            ID_COMPATIBILITY => Some(UiCommand::ToggleCompatibilityInput),
+            ID_GAME_MODE => Some(UiCommand::ToggleGameMode),
+            ID_WIDTH_SHORTCUT => Some(UiCommand::ToggleWidthShortcut),
+            ID_SHORT_CODE => Some(UiCommand::ToggleShortCode),
+            ID_PRONUNCIATION => Some(UiCommand::TogglePronunciation),
+            ID_CANDIDATE_ZOOM_DECREASE => {
+                Some(UiCommand::ChangeCandidateZoom(Command::DecreaseZoom))
+            }
+            ID_CANDIDATE_ZOOM_INCREASE => {
+                Some(UiCommand::ChangeCandidateZoom(Command::IncreaseZoom))
+            }
+            ID_SOUND_ENABLED => Some(UiCommand::ToggleTypingSound),
+            ID_OPEN_DICTIONARY => Some(UiCommand::OpenCustomDictionary),
+            ID_DIAGNOSTICS => Some(UiCommand::ToggleDiagnostics),
+            ID_ABOUT => Some(UiCommand::About),
+            ID_FINISH => Some(UiCommand::Hide),
             _ => None,
         };
     }
@@ -875,34 +667,39 @@ pub(super) fn action_for(id: usize, notification: usize, selection: Option<i32>)
     let index = selection?;
     match id {
         ID_INPUT_MODE => match index {
-            0 => Some(Action::Dispatch(TrayCommand::SelectChinese)),
-            1 => Some(Action::Dispatch(TrayCommand::SelectEnglish)),
+            0 => Some(UiCommand::SetInputMode(Mode::Chinese)),
+            1 => Some(UiCommand::SetInputMode(Mode::English)),
             _ => None,
         },
         ID_MODE_SHORTCUT => match index {
-            0 => Some(Action::SetModeSwitchShortcut(ModeSwitchShortcut::ShiftTap)),
-            1 => Some(Action::SetModeSwitchShortcut(ModeSwitchShortcut::CtrlSpace)),
+            0 => Some(UiCommand::SetModeSwitchShortcut(
+                ModeSwitchShortcut::ShiftTap,
+            )),
+            1 => Some(UiCommand::SetModeSwitchShortcut(
+                ModeSwitchShortcut::CtrlSpace,
+            )),
             _ => None,
         },
         ID_STARTUP_MODE => match index {
-            0 => Some(Action::SetStartupMode(Mode::Chinese)),
-            1 => Some(Action::SetStartupMode(Mode::English)),
+            0 => Some(UiCommand::SetStartupMode(Mode::Chinese)),
+            1 => Some(UiCommand::SetStartupMode(Mode::English)),
             _ => None,
         },
         ID_OUTPUT_SCRIPT => match index {
-            0 => Some(Action::Dispatch(TrayCommand::SelectTraditionalOutput)),
-            1 => Some(Action::Dispatch(TrayCommand::SelectSimplifiedOutput)),
+            0 => Some(UiCommand::SetOutputScript(OutputScript::Traditional)),
+            1 => Some(UiCommand::SetOutputScript(OutputScript::Simplified)),
             _ => None,
         },
         ID_CHARACTER_WIDTH => match index {
-            0 => Some(Action::SetCharacterWidth(CharacterWidth::Half)),
-            1 => Some(Action::SetCharacterWidth(CharacterWidth::Full)),
+            0 => Some(UiCommand::SetCharacterWidth(CharacterWidth::Half)),
+            1 => Some(UiCommand::SetCharacterWidth(CharacterWidth::Full)),
             _ => None,
         },
-        ID_CANDIDATE_OPACITY => percent_selection(index)
-            .map(|percent| Action::Dispatch(TrayCommand::SetCandidateOpacity(percent))),
-        ID_SOUND_VOLUME => percent_selection(index)
-            .map(|percent| Action::Dispatch(TrayCommand::SetTypingSoundVolume(percent))),
+        ID_CANDIDATE_OPACITY => percent_selection(index).map(UiCommand::SetCandidateOpacity),
+        ID_CANDIDATE_MAX_WIDTH => {
+            candidate_width_selection(index).map(UiCommand::SetCandidateWidth)
+        }
+        ID_SOUND_VOLUME => percent_selection(index).map(UiCommand::SetTypingSoundVolume),
         _ => None,
     }
 }
@@ -915,6 +712,32 @@ const MODE_ITEMS: [&str; 2] = ["中文", "英文"];
 const SCRIPT_ITEMS: [&str; 2] = ["繁體", "簡體"];
 const WIDTH_ITEMS: [&str; 2] = ["半形", "全形"];
 const MODE_SWITCH_ITEMS: [&str; 2] = ["短按 Shift", "Ctrl+Space"];
+const CANDIDATE_WIDTH_ITEMS: [&str; 3] = ["窄", "標準", "寬"];
+
+fn candidate_width_selection(index: i32) -> Option<i32> {
+    match index {
+        0 => Some(super::candidate::SHORT_POPUP_WIDTH),
+        1 => Some(super::candidate::DEFAULT_POPUP_WIDTH),
+        2 => Some(super::candidate::LONG_POPUP_WIDTH),
+        _ => None,
+    }
+}
+
+fn candidate_width_index(width: i32) -> i32 {
+    match width {
+        super::candidate::SHORT_POPUP_WIDTH => 0,
+        super::candidate::DEFAULT_POPUP_WIDTH => 1,
+        super::candidate::LONG_POPUP_WIDTH => 2,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn candidate_width_item(index: i32) -> Option<&'static str> {
+    CANDIDATE_WIDTH_ITEMS
+        .get(usize::try_from(index).ok()?)
+        .copied()
+}
 
 #[cfg(test)]
 pub(super) fn mode_item(index: i32) -> Option<&'static str> {
@@ -1013,112 +836,149 @@ fn create_control(
     handle
 }
 
-fn create_checkbox(
+struct ControlBuilder {
     instance: HINSTANCE,
     parent: HWND,
-    text: &str,
-    id: usize,
-    x: i32,
-    y: i32,
-    width: i32,
     scale: f32,
     font: isize,
-) -> HWND {
-    create_control(
-        instance,
-        parent,
-        "BUTTON",
-        text,
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        x,
-        y,
-        width,
-        24,
-        id,
-        scale,
-        font,
-    )
 }
 
-fn create_combo(
-    instance: HINSTANCE,
-    parent: HWND,
-    id: usize,
-    x: i32,
-    y: i32,
-    width: i32,
-    dropdown_height: i32,
-    scale: f32,
-    font: isize,
-) -> HWND {
-    create_control(
-        instance,
-        parent,
-        "COMBOBOX",
-        "",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
-        x,
-        y,
-        width,
-        dropdown_height,
-        id,
-        scale,
-        font,
-    )
-}
+impl ControlBuilder {
+    fn create_section_headings(&self, heading_font: isize) -> ([HWND; 3], HWND) {
+        let mut sections = [0; 3];
+        for (index, (text, x, y, width, height)) in [
+            ("輸入設定", 16, 12, 388, 252),
+            ("候選窗與打字音", 420, 12, 388, 252),
+            ("目前狀態", 16, 304, 792, 90),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sections[index] = create_control(
+                self.instance,
+                self.parent,
+                "BUTTON",
+                text,
+                WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32,
+                x,
+                y,
+                width,
+                height,
+                0,
+                self.scale,
+                heading_font,
+            );
+        }
 
-fn create_button(
-    instance: HINSTANCE,
-    parent: HWND,
-    text: &str,
-    id: usize,
-    x: i32,
-    y: i32,
-    width: i32,
-    scale: f32,
-    font: isize,
-) -> HWND {
-    create_control(
-        instance,
-        parent,
-        "BUTTON",
-        text,
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
-        x,
-        y,
-        width,
-        32,
-        id,
-        scale,
-        font,
-    )
-}
+        let tools_label = create_control(
+            self.instance,
+            self.parent,
+            "STATIC",
+            "工具",
+            WS_CHILD | WS_VISIBLE,
+            28,
+            270,
+            68,
+            24,
+            0,
+            self.scale,
+            heading_font,
+        );
+        (sections, tools_label)
+    }
 
-fn create_label(
-    instance: HINSTANCE,
-    parent: HWND,
-    text: &str,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    scale: f32,
-    font: isize,
-) -> HWND {
-    create_control(
-        instance,
-        parent,
-        "STATIC",
-        text,
-        WS_CHILD | WS_VISIBLE,
-        x,
-        y,
-        width,
-        height,
-        0,
-        scale,
-        font,
-    )
+    fn checkbox(&self, text: &str, id: usize, x: i32, y: i32, width: i32) -> HWND {
+        create_control(
+            self.instance,
+            self.parent,
+            "BUTTON",
+            text,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            x,
+            y,
+            width,
+            24,
+            id,
+            self.scale,
+            self.font,
+        )
+    }
+
+    fn combo(&self, id: usize, x: i32, y: i32, width: i32, dropdown_height: i32) -> HWND {
+        create_control(
+            self.instance,
+            self.parent,
+            "COMBOBOX",
+            "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+            x,
+            y,
+            width,
+            dropdown_height,
+            id,
+            self.scale,
+            self.font,
+        )
+    }
+
+    fn button(&self, text: &str, id: usize, x: i32, y: i32, width: i32) -> HWND {
+        create_control(
+            self.instance,
+            self.parent,
+            "BUTTON",
+            text,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+            x,
+            y,
+            width,
+            32,
+            id,
+            self.scale,
+            self.font,
+        )
+    }
+
+    fn label(&self, text: &str, x: i32, y: i32, width: i32, height: i32) -> HWND {
+        create_control(
+            self.instance,
+            self.parent,
+            "STATIC",
+            text,
+            WS_CHILD | WS_VISIBLE,
+            x,
+            y,
+            width,
+            height,
+            0,
+            self.scale,
+            self.font,
+        )
+    }
+
+    fn centered_label(
+        &self,
+        text: &str,
+        id: usize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> HWND {
+        create_control(
+            self.instance,
+            self.parent,
+            "STATIC",
+            text,
+            WS_CHILD | WS_VISIBLE | STATIC_STYLE_CENTER | STATIC_STYLE_CENTER_IMAGE,
+            x,
+            y,
+            width,
+            height,
+            id,
+            self.scale,
+            self.font,
+        )
+    }
 }
 
 fn fill_combo(control: HWND, items: &[&str]) -> bool {
