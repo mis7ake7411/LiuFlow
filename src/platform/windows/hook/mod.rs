@@ -1,4 +1,5 @@
 mod candidate_refresh;
+mod game_mode;
 
 use std::cell::Cell;
 use std::ptr::null;
@@ -342,30 +343,18 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             return None;
         }
 
-        if is_up {
-            runtime.game_mode_commands.release_key(virtual_key as u16);
-            let swallowed_command_key = runtime.command_key_repeat.release(vk);
-            let swallowed = runtime.swallowed_keys[vk] || swallowed_command_key;
-            runtime.swallowed_keys[vk] = false;
-            Some(swallowed)
-        } else {
-            let key = map_key(virtual_key, event.flags, &runtime.modifier_keys_down);
-            let modifiers = key_modifiers(virtual_key, event.flags, &runtime.modifier_keys_down);
-            let shortcut_modifiers_clear =
-                !modifiers.control && !modifiers.alt && !modifiers.windows;
-            let foreground = unsafe { GetForegroundWindow() };
-            if event_origin.can_feed_game_mode_recognizer()
-                && runtime.game_mode_commands.observe_unlock_keydown(
-                    foreground,
-                    virtual_key as u16,
-                    key,
-                    shortcut_modifiers_clear,
-                )
-            {
-                post_game_mode_change(runtime, false);
-            }
-            Some(false)
+        let route = game_mode::route_locked_key(
+            runtime,
+            is_up,
+            event_origin,
+            virtual_key,
+            event.flags,
+            || unsafe { GetForegroundWindow() },
+        );
+        if route == game_mode::LockedKeyRoute::RequestUnlock {
+            post_game_mode_change(runtime, false);
         }
+        Some(route == game_mode::LockedKeyRoute::ConsumeRelease)
     });
     if let Some(swallowed) = game_mode_result {
         return if swallowed {
@@ -423,11 +412,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             let Some(runtime) = binding.as_mut() else {
                 return false;
             };
-            runtime.game_mode_commands.release_key(virtual_key as u16);
-            let swallowed_command_key = runtime.command_key_repeat.release(vk);
-            let swallowed = runtime.swallowed_keys[vk] || swallowed_command_key;
-            runtime.swallowed_keys[vk] = false;
-            swallowed
+            game_mode::release_key(runtime, virtual_key)
         });
         if swallowed {
             return 1;
@@ -644,23 +629,15 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             Action::Updated => {
                 runtime.swallowed_keys[vk] = true;
                 result = 1;
-                if event_origin.can_feed_game_mode_recognizer()
-                    && runtime.game_mode_commands.is_lock_pending()
-                {
-                    if runtime.engine.enabled() && runtime.engine.mode() == Mode::Chinese {
-                        let foreground = unsafe { GetForegroundWindow() };
-                        if runtime.game_mode_commands.observe_lock_suffix_keydown(
-                            foreground,
-                            focus_observation.and_then(FocusObservation::editable_target),
-                            virtual_key as u16,
-                            key,
-                            true,
-                        ) {
-                            post_game_mode_change(runtime, true);
-                        }
-                    } else {
-                        runtime.game_mode_commands.reset();
-                    }
+                if game_mode::observe_lock_suffix_keydown(
+                    runtime,
+                    event_origin,
+                    virtual_key,
+                    key,
+                    focus_observation.and_then(FocusObservation::editable_target),
+                    || unsafe { GetForegroundWindow() },
+                ) {
+                    post_game_mode_change(runtime, true);
                 }
             }
             Action::Cancelled => {
@@ -694,17 +671,15 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 runtime.command_key_repeat.begin(vk);
                 let command_focus = runtime.target;
                 runtime.target = None;
-                if command == liuflow::core::engine::Command::LongWindow
-                    && event_origin.can_feed_game_mode_recognizer()
-                {
-                    let foreground = unsafe { GetForegroundWindow() };
-                    runtime.game_mode_commands.begin_lock_suffix(
-                        foreground,
-                        command_focus,
-                        key,
-                        virtual_key as u16,
-                    );
-                }
+                game_mode::begin_lock_after_command(
+                    runtime,
+                    command,
+                    event_origin,
+                    command_focus,
+                    key,
+                    virtual_key,
+                    || unsafe { GetForegroundWindow() },
+                );
                 let is_selected_command =
                     super::runtime::selected_text::conversion_kind(command).is_some();
                 let message_parameter = if is_selected_command {
