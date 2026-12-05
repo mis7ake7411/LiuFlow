@@ -945,6 +945,130 @@ fn candidate_opacity_startup_failure_retains_the_loaded_preference_for_later_sav
 }
 
 #[test]
+fn candidate_size_preferences_save_successful_changes_without_clearing_input_state() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let loaded = super::super::settings_files::load(&executable);
+    let mut runtime = test_runtime();
+    runtime.settings_file = loaded.file;
+    runtime.saved_settings = loaded.settings.clone();
+    runtime.settings_warning = loaded.warning;
+    runtime.engine = Engine::new(
+        Dictionary::from_json_str(r#"{"chardefs":{"a":["甲","乙","丙","丁","戊","己","庚"]}}"#)
+            .expect("multi-page dictionary should be valid"),
+    );
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    assert_eq!(runtime.engine.process(Key::NextPage), Action::Updated);
+    let target = FocusTarget::win32(7, 8, 9);
+    runtime.target = Some(target);
+    let pending = PendingCommit {
+        target,
+        text: "待送出的文字".to_owned(),
+    };
+    runtime
+        .pending_commits
+        .enqueue(pending, || Ok(()))
+        .expect("test commit should be queued");
+    let before = (
+        runtime.engine.enabled(),
+        runtime.engine.mode(),
+        runtime.engine.code().map(str::to_owned),
+        runtime.engine.candidate_page_info(),
+        runtime.target,
+    );
+
+    assert!(set_candidate_width_state(
+        &mut runtime,
+        candidate::SHORT_POPUP_WIDTH
+    ));
+    assert_eq!(
+        runtime.status,
+        "候選窗最大寬度已設為 320 px（以 100% 縮放計）。"
+    );
+    assert!(adjust_candidate_zoom_state(
+        &mut runtime,
+        Command::IncreaseZoom,
+        |runtime, next| {
+            runtime.candidate_zoom_steps = next;
+            Ok(())
+        }
+    ));
+    persist_preferences(&mut runtime);
+
+    assert_eq!(runtime.candidate_width, 320);
+    assert_eq!(runtime.candidate_zoom_steps, 11);
+    assert_eq!(runtime.candidate_zoom_preference_steps, 11);
+    assert_eq!(
+        (
+            runtime.engine.enabled(),
+            runtime.engine.mode(),
+            runtime.engine.code().map(str::to_owned),
+            runtime.engine.candidate_page_info(),
+            runtime.target,
+        ),
+        before
+    );
+    let pending = runtime
+        .pending_commits
+        .pop_front()
+        .expect("candidate size settings should preserve queued commits");
+    assert_eq!(pending.target, target);
+    assert_eq!(pending.text, "待送出的文字");
+
+    let saved = super::super::settings_files::load(&executable).settings;
+    assert_eq!(saved.candidate_width, 320);
+    assert_eq!(saved.candidate_zoom_steps, 11);
+}
+
+#[test]
+fn failed_or_bounded_candidate_zoom_keeps_actual_and_saved_preferences() {
+    let directory = ReloadTestDirectory::new();
+    let executable = directory.path().join("liuflow.exe");
+    let loaded = super::super::settings_files::load(&executable);
+    let mut runtime = test_runtime();
+    runtime.settings_file = loaded.file;
+    runtime.saved_settings = loaded.settings.clone();
+    runtime.settings_warning = loaded.warning;
+    runtime.candidate_zoom_preference_steps = 14;
+    let mut attempted = Vec::new();
+
+    assert!(!adjust_candidate_zoom_state(
+        &mut runtime,
+        Command::IncreaseZoom,
+        |runtime, next| {
+            attempted.push(next);
+            assert_eq!(runtime.candidate_zoom_steps, candidate::DEFAULT_ZOOM_STEPS);
+            Err(())
+        }
+    ));
+    assert_eq!(attempted, [11]);
+    assert_eq!(runtime.candidate_zoom_steps, candidate::DEFAULT_ZOOM_STEPS);
+    assert_eq!(runtime.candidate_zoom_preference_steps, 14);
+    assert_eq!(runtime.saved_settings, Settings::default());
+    assert!(!executable.with_file_name("liuflow.json").exists());
+    assert_eq!(runtime.status, "候選視窗字型建立失敗，縮放維持原設定。");
+
+    runtime.candidate_zoom_steps = candidate::MIN_ZOOM_STEPS;
+    assert!(!adjust_candidate_zoom_state(
+        &mut runtime,
+        Command::DecreaseZoom,
+        |_, _| panic!("a bounded zoom change must not create a font")
+    ));
+    assert_eq!(runtime.status, "候選視窗縮放已達 30% 邊界。");
+    runtime.candidate_zoom_steps = candidate::MAX_ZOOM_STEPS;
+    assert!(!adjust_candidate_zoom_state(
+        &mut runtime,
+        Command::IncreaseZoom,
+        |_, _| panic!("a bounded zoom change must not create a font")
+    ));
+    assert_eq!(runtime.status, "候選視窗縮放已達 300% 邊界。");
+    assert_eq!(runtime.candidate_zoom_preference_steps, 14);
+    assert_eq!(runtime.saved_settings, Settings::default());
+    assert!(!executable.with_file_name("liuflow.json").exists());
+}
+
+#[test]
 fn candidate_opacity_selection_saves_successful_values_including_zero() {
     let directory = ReloadTestDirectory::new();
     let executable = directory.path().join("liuflow.exe");
