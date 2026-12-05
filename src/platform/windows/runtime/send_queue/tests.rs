@@ -213,7 +213,7 @@ fn native_message_loop_collects_worker_replies_and_finishes_the_fifo() {
     DEADLINE.set(Some(Instant::now() + Duration::from_secs(5)));
     let timer = unsafe { SetTimer(0, 0, 25, Some(check)) };
     assert_ne!(timer, 0);
-    super::super::message_loop::run();
+    super::super::message_loop::run(0);
     unsafe { KillTimer(0, timer) };
     RUNTIME.with_borrow(|slot| {
         let runtime = slot.as_ref().unwrap();

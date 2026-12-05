@@ -2,14 +2,15 @@ use super::super::send_text::worker::Worker;
 use super::{RUNTIME, send_queue::submit_pending};
 use std::ptr::null;
 use windows_sys::Win32::{
-    Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{HWND, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
     UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-        PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT,
+        DispatchMessageW, GetMessageW, IsChild, IsDialogMessageW, MSG, MWMO_INPUTAVAILABLE,
+        MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage,
+        WM_KEYFIRST, WM_KEYLAST, WM_QUIT,
     },
 };
 
-pub(super) fn run() {
+pub(super) fn run(main_window: HWND) {
     let mut message: MSG = unsafe { std::mem::zeroed() };
     let mut use_event = true;
     loop {
@@ -62,9 +63,15 @@ pub(super) fn run() {
         if message.message == WM_QUIT {
             break;
         }
-        unsafe {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
+        let dialog_processed = (WM_KEYFIRST..=WM_KEYLAST).contains(&message.message)
+            && main_window != 0
+            && (message.hwnd == main_window || unsafe { IsChild(main_window, message.hwnd) != 0 })
+            && unsafe { IsDialogMessageW(main_window, &message) != 0 };
+        if !dialog_processed {
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
         }
         if busy {
             submit_pending();

@@ -7,14 +7,16 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM},
-    Graphics::Gdi::{COLOR_WINDOW, HFONT, UpdateWindow},
+    Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Gdi::{COLOR_BTNFACE, HFONT, UpdateWindow},
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, GetForegroundWindow, HHOOK,
-        IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-        SW_SHOWNORMAL, SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE,
-        WM_COMMAND, WM_DESTROY, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        CB_GETCURSEL, CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem,
+        GetForegroundWindow, GetSystemMetrics, HHOOK, IsWindowVisible, KillTimer, LoadCursorW,
+        PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+        SW_HIDE, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, SetTimer, SetWindowTextW,
+        ShowWindow, SystemParametersInfoW, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_TIMER,
+        WNDCLASSEXW, WS_CAPTION, WS_EX_CONTROLPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
     },
 };
 
@@ -51,14 +53,9 @@ mod diagnostic_controls;
 mod message_loop;
 pub(super) mod selected_text;
 mod send_queue;
+mod settings_ui;
 
-const ID_TOGGLE: usize = 1001;
-const ID_EXIT: usize = 1002;
-const ID_MODE: usize = 1003;
-const ID_MIXED_INPUT: usize = 1004;
-const ID_MODE_SWITCH_SHORTCUT: usize = 1005;
-const ID_TOGGLE_COMPATIBILITY_INPUT: usize = 1006;
-const BN_CLICKED: usize = 0;
+const BN_CLICKED: usize = settings_ui::BN_CLICKED;
 pub(super) const WM_REFRESH: u32 = WM_APP + 1;
 pub(super) const WM_SUBMIT: u32 = WM_APP + 2;
 pub(super) const WM_TRAY_CALLBACK: u32 = WM_APP + 3;
@@ -67,6 +64,7 @@ pub(super) const WM_SET_GAME_MODE: u32 = WM_APP + 5;
 pub(super) const WM_FOCUS_CHANGED: u32 = WM_APP + 6;
 pub(super) const WM_TYPING_SOUND: u32 = WM_APP + 7;
 pub(super) const WM_FOREGROUND_CHANGED: u32 = WM_APP + 9;
+const WM_EXIT: u32 = WM_APP + 10;
 const SELECTED_TEXT_TIMER_ID: usize = 0x5345;
 const SELECTED_TEXT_POLL_INTERVAL_MS: u32 = 20;
 
@@ -107,13 +105,6 @@ impl ModeSwitchShortcut {
         match self {
             Self::ShiftTap => "Shift",
             Self::CtrlSpace => "Ctrl+Space",
-        }
-    }
-
-    fn toggle_button_label(self) -> &'static str {
-        match self {
-            Self::ShiftTap => "改用 Ctrl+Space",
-            Self::CtrlSpace => "改用短按 Shift",
         }
     }
 
@@ -182,9 +173,7 @@ impl CommandKeyRepeatState {
 }
 
 const MAIN_CLASS: &[u16] = &[76, 105, 117, 70, 108, 111, 119, 77, 97, 105, 110, 0];
-const WINDOW_TITLE: &[u16] = &[
-    76, 105, 117, 70, 108, 111, 119, 32, 45, 32, 22072, 34662, 31859, 36664, 20837, 27861, 0,
-];
+const WINDOW_TITLE: &[u16] = &[76, 105, 117, 70, 108, 111, 119, 32, 35373, 23450, 0];
 
 fn should_show_startup_window(tray_available: bool, input_enabled: bool) -> bool {
     !tray_available || !input_enabled
@@ -222,13 +211,9 @@ pub(super) struct Runtime {
     pub(super) game_mode: bool,
     pub(super) game_mode_commands: GameModeCommandRecognizer,
     pub(super) main_window: HWND,
+    settings_window: settings_ui::Window,
     pub(super) status_label: HWND,
-    displayed_labels: [Option<String>; 6],
-    pub(super) compatibility_label: HWND,
-    pub(super) toggle_button: HWND,
-    pub(super) mode_button: HWND,
-    pub(super) mixed_input_button: HWND,
-    pub(super) mode_switch_button: HWND,
+    displayed_labels: [Option<String>; 1],
     pub(super) candidate_window: HWND,
     pub(super) candidate_label: HWND,
     pub(super) hook: HHOOK,
@@ -386,7 +371,7 @@ pub fn run() {
             hInstance: instance,
             hIcon: class_big_icon.as_ref().map_or(0, icon::OwnedIcon::handle),
             hCursor: LoadCursorW(0, windows_sys::Win32::UI::WindowsAndMessaging::IDC_ARROW),
-            hbrBackground: (COLOR_WINDOW + 1) as _,
+            hbrBackground: (COLOR_BTNFACE + 1) as _,
             lpszMenuName: null(),
             lpszClassName: MAIN_CLASS.as_ptr(),
             hIconSm: class_small_icon.as_ref().map_or(0, icon::OwnedIcon::handle),
@@ -396,15 +381,16 @@ pub fn run() {
             return;
         }
 
+        let placement = main_window_placement();
         let main_window = CreateWindowExW(
-            0,
+            WS_EX_CONTROLPARENT,
             MAIN_CLASS.as_ptr(),
             WINDOW_TITLE.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
-            200,
-            200,
-            460,
-            350,
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            placement.x,
+            placement.y,
+            placement.width,
+            placement.height,
             0,
             0,
             instance,
@@ -415,101 +401,14 @@ pub fn run() {
             return;
         }
 
-        let status_label = create_control(
-            instance,
-            main_window,
-            "STATIC",
-            "",
-            WS_CHILD | WS_VISIBLE,
-            18,
-            18,
-            410,
-            70,
-            0,
-        );
-        let toggle_button = create_control(
-            instance,
-            main_window,
-            "BUTTON",
-            "啟用",
-            WS_CHILD | WS_VISIBLE,
-            18,
-            100,
-            120,
-            34,
-            ID_TOGGLE,
-        );
-        let mode_button = create_control(
-            instance,
-            main_window,
-            "BUTTON",
-            "切換至英文",
-            WS_CHILD | WS_VISIBLE,
-            154,
-            100,
-            130,
-            34,
-            ID_MODE,
-        );
-        let mixed_input_button = create_control(
-            instance,
-            main_window,
-            "BUTTON",
-            "混合輸入：關閉",
-            WS_CHILD | WS_VISIBLE,
-            18,
-            146,
-            180,
-            34,
-            ID_MIXED_INPUT,
-        );
-        let exit_button = create_control(
-            instance,
-            main_window,
-            "BUTTON",
-            "退出",
-            WS_CHILD | WS_VISIBLE,
-            218,
-            146,
-            120,
-            34,
-            ID_EXIT,
-        );
-        let mode_switch_button = create_control(
-            instance,
-            main_window,
-            "BUTTON",
-            "改用 Ctrl+Space",
-            WS_CHILD | WS_VISIBLE,
-            18,
-            192,
-            220,
-            34,
-            ID_MODE_SWITCH_SHORTCUT,
-        );
-        let compatibility_label = create_control(
-            instance,
-            main_window,
-            "STATIC",
-            "",
-            WS_CHILD | WS_VISIBLE,
-            18,
-            238,
-            410,
-            50,
-            ID_TOGGLE_COMPATIBILITY_INPUT,
-        );
+        let Some(settings_window) = settings_ui::Window::create(instance, main_window) else {
+            show_message("無法建立 LiuFlow 視窗控制項。", "LiuFlow：啟動失敗");
+            DestroyWindow(main_window);
+            return;
+        };
+        let status_label = settings_window.status_label;
         let (candidate_window, candidate_label) = candidate::create(instance, main_window);
-        if status_label == 0
-            || toggle_button == 0
-            || mode_button == 0
-            || mixed_input_button == 0
-            || exit_button == 0
-            || mode_switch_button == 0
-            || compatibility_label == 0
-            || candidate_window == 0
-            || candidate_label == 0
-        {
+        if candidate_window == 0 || candidate_label == 0 {
             show_message("無法建立 LiuFlow 視窗控制項。", "LiuFlow：啟動失敗");
             DestroyWindow(main_window);
             return;
@@ -543,13 +442,9 @@ pub fn run() {
             game_mode: false,
             game_mode_commands: GameModeCommandRecognizer::default(),
             main_window,
+            settings_window,
             status_label,
             displayed_labels: Default::default(),
-            compatibility_label,
-            toggle_button,
-            mode_button,
-            mixed_input_button,
-            mode_switch_button,
             candidate_window,
             candidate_label,
             hook: 0,
@@ -648,7 +543,7 @@ pub fn run() {
             show_main_window(main_window);
         }
 
-        message_loop::run();
+        message_loop::run(main_window);
     }
 }
 
@@ -674,10 +569,10 @@ fn current_tooltip(runtime: &Runtime) -> String {
 }
 
 pub(super) fn refresh_window() {
-    RUNTIME.with(|state| {
+    let settings_refresh = RUNTIME.with(|state| {
         let mut binding = state.borrow_mut();
         let Some(runtime) = binding.as_mut() else {
-            return;
+            return None;
         };
         diagnostic_controls::observe_modes(runtime);
         let tooltip = current_tooltip(runtime);
@@ -703,43 +598,22 @@ pub(super) fn refresh_window() {
             runtime.engine.enabled(),
             visible_warning.as_deref(),
         );
-        let toggle = if runtime.engine.enabled() {
-            "停用"
-        } else {
-            "啟用"
-        };
-        let mode_button = match runtime.engine.mode() {
-            Mode::Chinese => "切換至英文",
-            Mode::English => "切換至中文",
-        };
-        let mixed_input_button = if runtime.engine.mixed_input() {
-            "混合輸入：開啟"
-        } else {
-            "混合輸入：關閉"
-        };
-        let compatibility_status = compatibility::status_label(
-            runtime.compatibility_input,
-            runtime.engine.enabled(),
-            super::input::compatibility::is_enabled(),
-        );
-        let labels = [
-            (runtime.status_label, status.as_str()),
-            (runtime.toggle_button, toggle),
-            (runtime.mode_button, mode_button),
-            (runtime.mixed_input_button, mixed_input_button),
-            (
-                runtime.mode_switch_button,
-                runtime.mode_switch.toggle_button_label(),
-            ),
-            (runtime.compatibility_label, &compatibility_status),
-        ];
+        let labels = [(runtime.status_label, status.as_str())];
         for (displayed, (window, text)) in runtime.displayed_labels.iter_mut().zip(labels) {
             control_labels::update_text(displayed, text, |value| unsafe {
                 SetWindowTextW(window, wide(value).as_ptr()) != 0
             });
         }
         candidate::refresh(runtime);
+        if unsafe { IsWindowVisible(runtime.main_window) != 0 } {
+            settings_ui::prepare_refresh(runtime)
+        } else {
+            None
+        }
     });
+    if let Some(settings_refresh) = settings_refresh {
+        settings_refresh.apply();
+    }
 }
 
 fn format_window_status(
@@ -1083,38 +957,30 @@ fn show_main_window(window: HWND) {
         ShowWindow(window, SW_SHOWNORMAL);
         UpdateWindow(window);
     }
+    refresh_window();
 }
 
-unsafe fn create_control(
-    instance: windows_sys::Win32::Foundation::HINSTANCE,
-    parent: HWND,
-    class: &str,
-    text: &str,
-    style: u32,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    id: usize,
-) -> HWND {
-    let class = wide(class);
-    let text = wide(text);
-    unsafe {
-        CreateWindowExW(
-            0,
-            class.as_ptr(),
-            text.as_ptr(),
-            style,
-            x,
-            y,
-            width,
-            height,
-            parent,
-            id as _,
-            instance,
-            null(),
-        )
-    }
+fn main_window_placement() -> settings_ui::WindowPlacement {
+    let mut rect = unsafe { std::mem::zeroed::<RECT>() };
+    let work_area_found = unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut rect as *mut RECT).cast(), 0) != 0
+    };
+    let area = if work_area_found {
+        settings_ui::WorkArea {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        }
+    } else {
+        settings_ui::WorkArea {
+            left: 0,
+            top: 0,
+            right: unsafe { GetSystemMetrics(SM_CXSCREEN) },
+            bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) },
+        }
+    };
+    settings_ui::placement(area)
 }
 
 fn about_status() -> String {
@@ -1175,15 +1041,19 @@ unsafe extern "system" fn window_proc(
     match message {
         WM_COMMAND => {
             let command_id = (wparam & 0xffff) as usize;
-            let button = unsafe { GetDlgItem(window, command_id as i32) };
-            if is_button_click(wparam, lparam, button) {
-                match command_id {
-                    ID_TOGGLE => toggle_enabled(),
-                    ID_MODE => toggle_input_mode(),
-                    ID_MIXED_INPUT => toggle_mixed_input(),
-                    ID_MODE_SWITCH_SHORTCUT => toggle_mode_switch_shortcut(),
-                    ID_EXIT => request_exit(window),
-                    _ => {}
+            let control = unsafe { GetDlgItem(window, command_id as i32) };
+            let notification = (wparam >> 16) & 0xffff;
+            let is_valid_notification = if notification == BN_CLICKED {
+                is_button_click(wparam, lparam, control)
+            } else {
+                notification == settings_ui::CBN_SELCHANGE
+                    && is_control_notification(wparam, lparam, control, settings_ui::CBN_SELCHANGE)
+            };
+            if is_valid_notification {
+                let selection = (notification == settings_ui::CBN_SELCHANGE)
+                    .then(|| unsafe { SendMessageW(control, CB_GETCURSEL, 0, 0) as i32 });
+                if let Some(action) = settings_ui::action_for(command_id, notification, selection) {
+                    dispatch_settings_action(action, window);
                 }
             }
             0
@@ -1343,11 +1213,14 @@ unsafe extern "system" fn window_proc(
             }
             0
         }
-        WM_CLOSE => {
-            cancel_selected_text_for_close(window);
+        WM_EXIT => {
             if custom_dictionary_editor::close() {
                 unsafe { DestroyWindow(window) };
             }
+            0
+        }
+        WM_CLOSE => {
+            close_settings_window(window, false);
             0
         }
         WM_DESTROY => {
@@ -1378,6 +1251,18 @@ unsafe extern "system" fn window_proc(
         }
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
+}
+
+fn is_control_notification(
+    wparam: WPARAM,
+    lparam: LPARAM,
+    control: HWND,
+    expected_notification: usize,
+) -> bool {
+    control != 0
+        && lparam != 0
+        && lparam as HWND == control
+        && ((wparam >> 16) & 0xffff) == expected_notification
 }
 
 fn recover_focus_after_event(
@@ -1800,20 +1685,11 @@ fn execute_command(command: Command) {
 fn tray_menu_state() -> Option<tray::MenuState> {
     RUNTIME.with(|state| {
         state.borrow().as_ref().map(|runtime| tray::MenuState {
-            recording: diagnostic_controls::recording_state(runtime),
             enabled: runtime.engine.enabled(),
-            compatibility_input: runtime.compatibility_input,
             mode: runtime.engine.mode(),
             mixed_input: runtime.engine.mixed_input(),
             game_mode: runtime.game_mode,
-            output_script: runtime.engine.output_script(),
-            startup_mode: runtime.startup_mode,
-            display_options: runtime.display_options,
             character_width: runtime.character_width,
-            allow_width_switch: runtime.allow_width_switch,
-            candidate_opacity_percent: runtime.candidate_opacity_percent,
-            typing_sound_enabled: runtime.typing_sound_enabled,
-            typing_sound_volume_percent: runtime.typing_sound_volume_percent,
         })
     })
 }
@@ -1821,10 +1697,10 @@ fn tray_menu_state() -> Option<tray::MenuState> {
 fn dispatch_tray_command(command: TrayCommand, window: HWND) {
     match command {
         TrayCommand::ToggleDiagnostics => diagnostic_controls::toggle(),
-        TrayCommand::ShowMainWindow => unsafe {
-            ShowWindow(window, SW_SHOWNORMAL);
-            SetForegroundWindow(window);
-        },
+        TrayCommand::ShowMainWindow => {
+            show_main_window(window);
+            unsafe { SetForegroundWindow(window) };
+        }
         TrayCommand::ToggleEnabled => toggle_enabled(),
         TrayCommand::ToggleCompatibilityInput => toggle_compatibility_input(),
         TrayCommand::ToggleGameMode => toggle_game_mode(),
@@ -1843,7 +1719,79 @@ fn dispatch_tray_command(command: TrayCommand, window: HWND) {
         TrayCommand::SetTypingSoundVolume(percent) => set_typing_sound_volume(percent),
         TrayCommand::OpenCustomDictionary => open_custom_dictionary_editor(),
         TrayCommand::About => show_about_dialog(),
-        TrayCommand::Exit => request_exit(window),
+        TrayCommand::Exit => close_settings_window(window, true),
+    }
+}
+
+fn dispatch_settings_action(action: settings_ui::Action, window: HWND) {
+    use settings_ui::Action;
+    RUNTIME.with(|state| {
+        if let Some(runtime) = state.borrow_mut().as_mut() {
+            settings_ui::invalidate_refresh(runtime);
+        }
+    });
+
+    match action {
+        Action::Dispatch(command) => {
+            dispatch_tray_command(command, window);
+        }
+        Action::SetStartupMode(mode) => {
+            let changed = RUNTIME.with(|state| {
+                state
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.startup_mode != mode)
+            });
+            if changed {
+                dispatch_tray_command(TrayCommand::ToggleStartupMode, window);
+            } else {
+                refresh_window();
+            }
+        }
+        Action::SetModeSwitchShortcut(shortcut) => {
+            let changed = RUNTIME.with(|state| {
+                state
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.mode_switch != shortcut)
+            });
+            if changed {
+                toggle_mode_switch_shortcut();
+            } else {
+                refresh_window();
+            }
+        }
+        Action::SetCharacterWidth(width) => {
+            let changed = RUNTIME.with(|state| {
+                state
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.character_width != width)
+            });
+            if changed {
+                dispatch_tray_command(TrayCommand::ToggleCharacterWidth, window);
+            } else {
+                refresh_window();
+            }
+        }
+        Action::Hide => close_settings_window(window, false),
+    }
+}
+
+fn close_settings_window(window: HWND, explicit_exit: bool) {
+    let tray_available = RUNTIME.with(|state| {
+        state
+            .borrow()
+            .as_ref()
+            .is_some_and(|runtime| runtime.tray_status.is_none())
+    });
+    match settings_ui::close_action(tray_available, explicit_exit) {
+        settings_ui::CloseAction::Exit => request_exit(window),
+        settings_ui::CloseAction::Hide => {
+            if custom_dictionary_editor::close() {
+                unsafe { ShowWindow(window, SW_HIDE) };
+            }
+        }
     }
 }
 
@@ -1887,7 +1835,7 @@ fn set_typing_sound_volume(percent: i32) {
 fn request_exit(window: HWND) {
     cancel_selected_text_for_close(window);
     unsafe {
-        PostMessageW(window, WM_CLOSE, 0, 0);
+        PostMessageW(window, WM_EXIT, 0, 0);
     }
 }
 
@@ -2266,30 +2214,6 @@ fn toggle_compatibility_input() {
             "相容輸入監測不可用；設定已保留，按鍵暫時直接交給目前使用中的程式。".to_owned()
         } else {
             "相容輸入已設定；啟用 LiuFlow 後套用。".to_owned()
-        };
-    });
-    refresh_window();
-}
-
-fn toggle_input_mode() {
-    RUNTIME.with(|state| {
-        let mut state = state.borrow_mut();
-        let Some(runtime) = state.as_mut() else {
-            return;
-        };
-
-        if runtime.game_mode {
-            set_game_mode(runtime, false);
-        }
-        runtime.game_mode_commands.reset();
-        runtime.shift_taps.invalidate_pending();
-        let _discarded_raw_code = runtime.engine.toggle_mode();
-        runtime.target = None;
-        runtime.focus_passthrough.reset();
-        clear_pending_commits(runtime);
-        runtime.status = match runtime.engine.mode() {
-            Mode::Chinese => "已切換至中文模式。".to_owned(),
-            Mode::English => "已切換至英文模式。".to_owned(),
         };
     });
     refresh_window();

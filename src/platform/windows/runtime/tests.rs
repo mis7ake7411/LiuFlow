@@ -109,13 +109,9 @@ pub(super) fn test_runtime() -> Runtime {
         game_mode: false,
         game_mode_commands: GameModeCommandRecognizer::default(),
         main_window: 0,
+        settings_window: settings_ui::Window::for_test(),
         status_label: 0,
         displayed_labels: Default::default(),
-        compatibility_label: 0,
-        toggle_button: 0,
-        mode_button: 0,
-        mixed_input_button: 0,
-        mode_switch_button: 0,
         candidate_window: 0,
         candidate_label: 0,
         hook: 0,
@@ -633,10 +629,8 @@ fn mode_switch_shortcut_defaults_to_shift_and_can_be_changed_to_ctrl_space() {
 
     assert_eq!(shortcut, ModeSwitchShortcut::ShiftTap);
     assert!(shortcut.shift_enabled());
-    assert_eq!(shortcut.toggle_button_label(), "改用 Ctrl+Space");
     assert_eq!(shortcut.toggle(), ModeSwitchShortcut::CtrlSpace);
     assert!(!shortcut.toggle().shift_enabled());
-    assert_eq!(shortcut.toggle().toggle_button_label(), "改用短按 Shift");
     assert_eq!(shortcut.toggle().toggle(), ModeSwitchShortcut::ShiftTap);
 }
 
@@ -734,11 +728,11 @@ fn mixed_input_change_cancels_selected_operation() {
 }
 
 #[test]
-fn window_title_is_liu_flow_wu_xia_mi_input_method() {
+fn settings_window_title_is_liu_flow_settings() {
     let title = String::from_utf16(&WINDOW_TITLE[..WINDOW_TITLE.len() - 1])
         .expect("window title should be valid UTF-16");
 
-    assert_eq!(title, "LiuFlow - 嘸蝦米輸入法");
+    assert_eq!(title, "LiuFlow 設定");
 }
 
 #[test]
@@ -1604,7 +1598,7 @@ fn custom_dictionary_warning_includes_the_path_and_reason_only_when_ignored() {
 #[test]
 fn button_command_requires_click_notification_and_matching_window() {
     let button = 123 as HWND;
-    let click_command = ((BN_CLICKED as WPARAM) << 16) | ID_MODE as WPARAM;
+    let click_command = ((BN_CLICKED as WPARAM) << 16) | settings_ui::ID_INPUT_MODE as WPARAM;
 
     assert!(is_button_click(click_command, button as LPARAM, button));
     assert!(!is_button_click(click_command, 0, button));
@@ -1618,7 +1612,11 @@ fn button_command_requires_click_notification_and_matching_window() {
         button as LPARAM,
         button
     ));
-    assert!(!is_button_click(ID_MODE as WPARAM, 0, button));
+    assert!(!is_button_click(
+        settings_ui::ID_INPUT_MODE as WPARAM,
+        0,
+        button
+    ));
     assert!(!is_button_click(click_command, button as LPARAM, 0));
 }
 
