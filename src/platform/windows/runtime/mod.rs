@@ -2378,3 +2378,6 @@ fn is_button_click(wparam: WPARAM, lparam: LPARAM, button: HWND) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(in crate::platform::windows) use tests::test_runtime;

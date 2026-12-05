@@ -266,42 +266,15 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         if let Some(runtime) = state.borrow_mut().as_mut() {
             let changed = super::runtime::apply_exclusion_decision(runtime, exclusion_decision);
             let snapshot = physical_modifier_snapshot(modifier_event);
-            reconcile_modifier_state(
-                &mut runtime.shift_taps,
-                &mut runtime.modifier_keys_down,
-                &snapshot,
+            if update_hook_modifiers(
+                runtime,
                 modifier_event,
-            );
-            if let Some(modifier) = modifier_event {
-                let shift_tap = update_modifier_event(
-                    &mut runtime.shift_taps,
-                    &mut runtime.modifier_keys_down,
-                    modifier,
-                    is_down,
-                    event.time,
-                    excluded,
-                );
-                if modifier_breaks_game_mode_command(modifier) {
-                    runtime.game_mode_commands.reset();
-                }
-                if runtime.game_mode {
-                    runtime.shift_taps.invalidate_pending();
-                }
-                let compatibility_unavailable =
-                    runtime_compatibility::should_bypass_unavailable_input(
-                        runtime.compatibility_input,
-                        runtime.engine.enabled(),
-                        super::input::compatibility::is_enabled(),
-                    );
-                if !excluded
-                    && shift_tap
-                    && mode_switch_allowed(runtime.engine.enabled(), runtime.game_mode)
-                    && runtime.mode_switch.shift_enabled()
-                    && !compatibility_unavailable
-                {
-                    toggle_mode_from_shift(runtime);
-                }
-                return changed;
+                is_down,
+                event.time,
+                excluded,
+                &snapshot,
+            ) {
+                toggle_mode_from_shift(runtime);
             }
             return changed;
         }
@@ -432,15 +405,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             let Some(runtime) = binding.as_mut() else {
                 return CtrlSpaceAction::PassThrough;
             };
-            let modifiers = key_modifiers(virtual_key, event.flags, &runtime.modifier_keys_down);
-            let shortcut_enabled = runtime.engine.enabled()
-                && mode_switch_allowed(runtime.engine.enabled(), runtime.game_mode)
-                && runtime.mode_switch == super::runtime::ModeSwitchShortcut::CtrlSpace;
-            let action = runtime.ctrl_space_keys.update(
-                is_down,
-                shortcut_enabled,
-                is_plain_ctrl_space(modifiers),
-            );
+            let action = handle_ctrl_space(runtime, event.flags, is_down);
             if action == CtrlSpaceAction::ToggleMode {
                 toggle_mode_from_ctrl_space(runtime);
             }
@@ -820,6 +785,62 @@ fn update_modifier_event(
         shift_taps.invalidate_pending();
     }
     shift_tap && !excluded
+}
+
+fn update_hook_modifiers(
+    runtime: &mut super::runtime::Runtime,
+    modifier_event: Option<u16>,
+    is_down: bool,
+    event_time: u32,
+    excluded: bool,
+    snapshot: &[bool; 256],
+) -> bool {
+    reconcile_modifier_state(
+        &mut runtime.shift_taps,
+        &mut runtime.modifier_keys_down,
+        snapshot,
+        modifier_event,
+    );
+    let Some(modifier) = modifier_event else {
+        return false;
+    };
+
+    let shift_tap = update_modifier_event(
+        &mut runtime.shift_taps,
+        &mut runtime.modifier_keys_down,
+        modifier,
+        is_down,
+        event_time,
+        excluded,
+    );
+    if modifier_breaks_game_mode_command(modifier) {
+        runtime.game_mode_commands.reset();
+    }
+    if runtime.game_mode {
+        runtime.shift_taps.invalidate_pending();
+    }
+    let compatibility_unavailable = runtime_compatibility::should_bypass_unavailable_input(
+        runtime.compatibility_input,
+        runtime.engine.enabled(),
+        super::input::compatibility::is_enabled(),
+    );
+    shift_tap
+        && mode_switch_allowed(runtime.engine.enabled(), runtime.game_mode)
+        && runtime.mode_switch.shift_enabled()
+        && !compatibility_unavailable
+}
+
+fn handle_ctrl_space(
+    runtime: &mut super::runtime::Runtime,
+    event_flags: u32,
+    is_down: bool,
+) -> CtrlSpaceAction {
+    let modifiers = key_modifiers(VK_SPACE as u32, event_flags, &runtime.modifier_keys_down);
+    let shortcut_enabled = mode_switch_allowed(runtime.engine.enabled(), runtime.game_mode)
+        && runtime.mode_switch == super::runtime::ModeSwitchShortcut::CtrlSpace;
+    runtime
+        .ctrl_space_keys
+        .update(is_down, shortcut_enabled, is_plain_ctrl_space(modifiers))
 }
 
 fn consume_bypassed_key(virtual_key: u32, is_down: bool) -> bool {

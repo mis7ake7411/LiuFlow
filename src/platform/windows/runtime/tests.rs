@@ -78,7 +78,7 @@ fn send_diagnostics_record_typed_results_without_text_or_partial_counts() {
     }
 }
 
-pub(super) fn test_runtime() -> Runtime {
+pub(in crate::platform::windows) fn test_runtime() -> Runtime {
     let dictionary = Dictionary::from_json_str(r#"{"chardefs":{"a":["啊"]}}"#)
         .expect("test dictionary should be valid");
     Runtime {
