@@ -1,8 +1,15 @@
 use super::super::input::keyboard::{CtrlSpaceKeyTracker, KeyModifiers, KeyboardEventOrigin};
+use super::ordinary_key::{
+    clear_full_width_key, input_focus_decision, process_with_width_fallback,
+    record_full_width_key_result, shift_space_decision, should_consume_width_repeat,
+};
 use super::*;
-use liuflow::core::dictionary::Dictionary;
 use liuflow::core::pinyin::PinyinDictionary;
 use liuflow::core::width::{CharacterWidth, ShiftSpaceAction};
+use liuflow::core::{
+    dictionary::Dictionary,
+    engine::{Action, Engine, Key, Mode},
+};
 
 #[test]
 fn reentrant_self_injected_reset_is_deferred_until_runtime_borrow_is_released() {
