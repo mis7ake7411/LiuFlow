@@ -357,112 +357,113 @@ fn consumed_ctrl_space_release_clears_width_marker_but_keeps_swallow_state() {
 }
 
 #[test]
-fn excluded_key_events_preserve_only_previously_swallowed_pairs() {
+fn unavailable_key_events_preserve_only_previously_swallowed_pairs() {
     let mut swallowed_keys = [false; 256];
     let mut command_key_repeat = super::super::runtime::CommandKeyRepeatState::default();
     let mut ctrl_space_keys = CtrlSpaceKeyTracker::default();
     let mut game_mode_commands =
         super::super::input::game_mode::GameModeCommandRecognizer::default();
 
-    assert!(!excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        b'A' as usize,
-        b'A' as u16,
-        true,
-    ));
-    assert!(!excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        b'A' as usize,
-        b'A' as u16,
-        false,
-    ));
+    macro_rules! key_event {
+        ($virtual_key:expr, $is_down:expr) => {
+            unavailable_key_event_consumed(
+                &mut swallowed_keys,
+                &mut command_key_repeat,
+                &mut ctrl_space_keys,
+                &mut game_mode_commands,
+                $virtual_key as u32,
+                $is_down,
+            )
+        };
+    }
+
+    assert!(!key_event!(b'A', true));
+    assert!(!key_event!(b'A', false));
 
     swallowed_keys[b'B' as usize] = true;
-    assert!(excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        b'B' as usize,
-        b'B' as u16,
-        true,
-    ));
-    assert!(excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        b'B' as usize,
-        b'B' as u16,
-        false,
-    ));
+    assert!(key_event!(b'B', true));
+    assert!(key_event!(b'B', false));
     assert!(!swallowed_keys[b'B' as usize]);
+    assert!(!key_event!(b'B', true));
+    assert!(!key_event!(b'B', false));
 
     command_key_repeat.begin(b'C' as usize);
-    assert!(excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        b'C' as usize,
-        b'C' as u16,
-        true,
-    ));
-    assert!(excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        b'C' as usize,
-        b'C' as u16,
-        false,
-    ));
+    assert!(!key_event!(b'D', true));
+    assert!(!key_event!(b'D', false));
+    assert!(key_event!(b'C', true));
+    assert!(key_event!(b'C', true));
+    assert!(key_event!(b'C', false));
+    assert!(!command_key_repeat.swallows_keydown(b'C' as usize));
+    assert!(!key_event!(b'C', true));
+    assert!(!key_event!(b'C', false));
+
+    let space = VK_SPACE as u32;
+    let space_index = space as usize;
+    assert_eq!(
+        ctrl_space_keys.update(true, true, true),
+        CtrlSpaceAction::ToggleMode
+    );
+    assert!(key_event!(space, true));
+    assert!(key_event!(space, true));
+    assert!(key_event!(space, false));
+    assert!(!key_event!(space, true));
+    assert!(!key_event!(space, false));
 
     assert_eq!(
         ctrl_space_keys.update(true, true, true),
         CtrlSpaceAction::ToggleMode
     );
-    assert!(excluded_key_event_consumed(
+    swallowed_keys[space_index] = true;
+    command_key_repeat.begin(space_index);
+    assert!(key_event!(space, true));
+    assert!(key_event!(space, false));
+    assert!(!swallowed_keys[space_index]);
+    assert!(!command_key_repeat.swallows_keydown(space_index));
+    assert!(!key_event!(space, true));
+    assert!(!key_event!(space, false));
+
+    assert!(!key_event!(256, true));
+    assert!(!key_event!(256, false));
+}
+
+#[test]
+fn unavailable_key_release_releases_game_mode_recognizer_key() {
+    let mut swallowed_keys = [false; 256];
+    let mut command_key_repeat = super::super::runtime::CommandKeyRepeatState::default();
+    let mut ctrl_space_keys = CtrlSpaceKeyTracker::default();
+    let mut game_mode_commands =
+        super::super::input::game_mode::GameModeCommandRecognizer::default();
+    let focus = Some(super::super::input::focus::FocusTarget::win32(1, 2, 3));
+
+    assert!(game_mode_commands.begin_lock_suffix(1, focus, Key::Character('l'), b'L' as u16,));
+    assert!(!unavailable_key_event_consumed(
         &mut swallowed_keys,
         &mut command_key_repeat,
         &mut ctrl_space_keys,
         &mut game_mode_commands,
-        VK_SPACE as usize,
-        VK_SPACE,
-        true,
-    ));
-    assert!(excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        VK_SPACE as usize,
-        VK_SPACE,
+        b'L' as u32,
         false,
     ));
-    assert!(!excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        VK_SPACE as usize,
-        VK_SPACE,
+    assert!(!game_mode_commands.observe_lock_suffix_keydown(
+        1,
+        focus,
+        b'L' as u16,
+        Key::Character('o'),
         true,
     ));
-    assert!(!excluded_key_event_consumed(
-        &mut swallowed_keys,
-        &mut command_key_repeat,
-        &mut ctrl_space_keys,
-        &mut game_mode_commands,
-        VK_SPACE as usize,
-        VK_SPACE,
-        false,
+    assert!(!game_mode_commands.observe_lock_suffix_keydown(
+        1,
+        focus,
+        b'C' as u16,
+        Key::Character('c'),
+        true,
+    ));
+    assert!(game_mode_commands.observe_lock_suffix_keydown(
+        1,
+        focus,
+        b'K' as u16,
+        Key::Character('k'),
+        true,
     ));
 }
 

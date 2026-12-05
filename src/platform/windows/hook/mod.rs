@@ -340,19 +340,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     }
 
     if excluded {
-        let consumed = RUNTIME.with(|state| {
-            state.borrow_mut().as_mut().is_some_and(|runtime| {
-                excluded_key_event_consumed(
-                    &mut runtime.swallowed_keys,
-                    &mut runtime.command_key_repeat,
-                    &mut runtime.ctrl_space_keys,
-                    &mut runtime.game_mode_commands,
-                    vk,
-                    virtual_key as u16,
-                    is_down,
-                )
-            })
-        });
+        let consumed = consume_bypassed_key(virtual_key, is_down);
         if !consumed && is_down && exclusion_decision == ExclusionDecision::Unavailable {
             let foreground = unsafe { GetForegroundWindow() };
             RUNTIME.with(|state| {
@@ -430,28 +418,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         })
     });
     if compatibility_unavailable {
-        let consumed = RUNTIME.with(|state| {
-            let mut state = state.borrow_mut();
-            let Some(runtime) = state.as_mut() else {
-                return false;
-            };
-            if is_down {
-                let ctrl_space = vk == VK_SPACE as usize
-                    && runtime.ctrl_space_keys.update(true, false, false)
-                        == CtrlSpaceAction::Consume;
-                return ctrl_space
-                    || runtime.command_key_repeat.swallows_keydown(vk)
-                    || runtime.swallowed_keys[vk];
-            }
-
-            runtime.game_mode_commands.release_key(virtual_key as u16);
-            let ctrl_space = vk == VK_SPACE as usize
-                && runtime.ctrl_space_keys.update(false, false, false) == CtrlSpaceAction::Consume;
-            let command_repeat = runtime.command_key_repeat.release(vk);
-            let swallowed = runtime.swallowed_keys[vk];
-            runtime.swallowed_keys[vk] = false;
-            ctrl_space || command_repeat || swallowed
-        });
+        let consumed = consume_bypassed_key(virtual_key, is_down);
         return if consumed {
             1
         } else {
@@ -855,15 +822,30 @@ fn update_modifier_event(
     shift_tap && !excluded
 }
 
-fn excluded_key_event_consumed(
+fn consume_bypassed_key(virtual_key: u32, is_down: bool) -> bool {
+    RUNTIME.with(|state| {
+        state.borrow_mut().as_mut().is_some_and(|runtime| {
+            unavailable_key_event_consumed(
+                &mut runtime.swallowed_keys,
+                &mut runtime.command_key_repeat,
+                &mut runtime.ctrl_space_keys,
+                &mut runtime.game_mode_commands,
+                virtual_key,
+                is_down,
+            )
+        })
+    })
+}
+
+fn unavailable_key_event_consumed(
     swallowed_keys: &mut [bool; 256],
     command_key_repeat: &mut super::runtime::CommandKeyRepeatState,
     ctrl_space_keys: &mut CtrlSpaceKeyTracker,
     game_mode_commands: &mut GameModeCommandRecognizer,
-    vk: usize,
-    virtual_key: u16,
+    virtual_key: u32,
     is_down: bool,
 ) -> bool {
+    let vk = virtual_key as usize;
     if vk >= swallowed_keys.len() {
         return false;
     }
@@ -875,7 +857,7 @@ fn excluded_key_event_consumed(
             || swallowed_keys[vk];
     }
 
-    game_mode_commands.release_key(virtual_key);
+    game_mode_commands.release_key(virtual_key as u16);
     let ctrl_space_consumed = vk == VK_SPACE as usize
         && ctrl_space_keys.update(false, false, false) == CtrlSpaceAction::Consume;
     let command_repeat_consumed = command_key_repeat.release(vk);
