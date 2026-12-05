@@ -11,11 +11,14 @@ use liuflow::core::{
     width::CharacterWidth,
 };
 use windows_sys::Win32::{
+    Foundation::{POINT, RECT},
+    Graphics::Gdi::ClientToScreen,
     System::LibraryLoader::GetModuleHandleW,
     UI::Input::KeyboardAndMouse::IsWindowEnabled,
     UI::WindowsAndMessaging::{
-        BM_GETCHECK, CB_GETCOUNT, CB_GETCURSEL, CreateWindowExW, DestroyWindow, GetDlgItem,
-        GetWindowTextW, SendMessageW, WS_OVERLAPPED,
+        BM_GETCHECK, CB_GETCOUNT, CB_GETCURSEL, CreateWindowExW, DestroyWindow, GetClientRect,
+        GetDlgItem, GetNextDlgTabItem, GetWindowRect, GetWindowTextW, SendMessageW, WS_OVERLAPPED,
+        WS_OVERLAPPEDWINDOW,
     },
 };
 
@@ -182,6 +185,140 @@ fn settings_window_placement_fits_common_and_constrained_work_areas() {
 }
 
 #[test]
+fn functional_settings_precede_full_width_status_at_common_and_constrained_sizes() {
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        assert_ne!(instance, 0, "test process should have a module handle");
+
+        for (width, height) in [(840, 480), (776, 426)] {
+            let parent = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("settings layout test").as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                width,
+                height,
+                0,
+                0,
+                instance,
+                std::ptr::null(),
+            );
+            assert_ne!(parent, 0, "hidden parent window should be created");
+
+            let controls = super::Window::create(instance, parent)
+                .expect("settings window should create its native controls");
+            assert_native_layout(parent, &controls, width, height);
+
+            DestroyWindow(parent);
+            drop(controls);
+        }
+    }
+}
+
+fn assert_native_layout(parent: isize, controls: &super::Window, width: i32, height: i32) {
+    let [input, options, status_group] = controls
+        ._sections
+        .map(|section| relative_rect(section, parent));
+    let [status, hint, tools] = [
+        controls.status_label,
+        controls.compatibility_label,
+        controls.tools_label,
+    ]
+    .map(|control| relative_rect(control, parent));
+    let buttons = [
+        super::ID_OPEN_DICTIONARY,
+        super::ID_DIAGNOSTICS,
+        super::ID_ABOUT,
+    ]
+    .map(|id| control_rect(parent, id));
+    let mut client = unsafe { std::mem::zeroed::<RECT>() };
+    assert_ne!(unsafe { GetClientRect(parent, &mut client) }, 0);
+
+    assert!(input.bottom <= buttons[0].top && options.bottom <= buttons[0].top);
+    assert!(
+        input.bottom < status.top,
+        "functional controls should precede status at {width}x{height}"
+    );
+    assert_eq!((input.top, input.bottom), (options.top, options.bottom));
+    assert_eq!(input.right - input.left, options.right - options.left);
+    assert!(input.right < options.left);
+    assert!((status_group.left - input.left).abs() <= 1);
+    assert!((status_group.right - options.right).abs() <= 1);
+    for section in [input, options, status_group] {
+        assert!(section.left >= client.left && section.top >= client.top);
+        assert!(section.right <= client.right && section.bottom <= client.bottom);
+    }
+    assert!(status_group.right - status_group.left >= client.right * 9 / 10);
+    assert_control_inside(status_group, status, "status label");
+    assert!(
+        status.bottom - status.top >= 57,
+        "status should fit three 19px lines"
+    );
+    assert_control_inside(input, hint, "compatibility hint");
+    assert!(
+        hint.bottom - hint.top >= 57,
+        "compatibility hint should fit three 19px lines"
+    );
+
+    assert!(((tools.top + tools.bottom) - (buttons[0].top + buttons[0].bottom)).abs() <= 2);
+    assert!(buttons[0].left >= tools.right && buttons[2].right <= client.right);
+    assert!(buttons[0].right < buttons[1].left && buttons[1].right < buttons[2].left);
+    assert!(buttons.iter().all(|button| button.top == buttons[0].top
+        && button.bottom == buttons[0].bottom
+        && button.bottom <= status_group.top));
+
+    assert_controls_inside(
+        parent,
+        input,
+        &[
+            super::ID_TOGGLE,
+            super::ID_GAME_MODE,
+            super::ID_INPUT_MODE,
+            super::ID_MIXED_INPUT,
+            super::ID_STARTUP_MODE,
+            super::ID_OUTPUT_SCRIPT,
+            super::ID_CHARACTER_WIDTH,
+            super::ID_WIDTH_SHORTCUT,
+            super::ID_MODE_SHORTCUT,
+            super::ID_COMPATIBILITY,
+        ],
+        "input settings",
+    );
+    assert_controls_inside(
+        parent,
+        options,
+        &[
+            super::ID_SHORT_CODE,
+            super::ID_PRONUNCIATION,
+            super::ID_CANDIDATE_OPACITY,
+            super::ID_SOUND_ENABLED,
+            super::ID_SOUND_VOLUME,
+        ],
+        "candidate and sound settings",
+    );
+
+    let rows = [
+        super::ID_INPUT_MODE,
+        super::ID_STARTUP_MODE,
+        super::ID_CHARACTER_WIDTH,
+        super::ID_MODE_SHORTCUT,
+    ]
+    .map(|id| control_rect(parent, id));
+    assert!(rows.windows(2).all(|pair| pair[0].bottom <= pair[1].top));
+    assert!(rows[3].bottom <= control_rect(parent, super::ID_COMPATIBILITY).top);
+    assert!(control_rect(parent, super::ID_WIDTH_SHORTCUT).left - rows[2].right >= 8);
+
+    let finish = control_rect(parent, super::ID_FINISH);
+    let exit = control_rect(parent, super::ID_EXIT);
+    assert!(finish.top >= status_group.bottom && finish.top == exit.top);
+    assert!(
+        finish.right <= exit.left && exit.right <= client.right && exit.bottom <= client.bottom
+    );
+}
+
+#[test]
 fn native_settings_controls_exist_and_refresh_checks_selectors_and_dynamic_state() {
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
@@ -232,6 +369,10 @@ fn native_settings_controls_exist_and_refresh_checks_selectors_and_dynamic_state
                 "missing native control {id}"
             );
         }
+
+        let mode_shortcut = GetDlgItem(parent, super::ID_MODE_SHORTCUT as i32);
+        let compatibility = GetDlgItem(parent, super::ID_COMPATIBILITY as i32);
+        assert_eq!(GetNextDlgTabItem(parent, mode_shortcut, 0), compatibility);
 
         for (id, expected) in [
             (super::ID_INPUT_MODE, 2),
@@ -361,4 +502,54 @@ fn native_settings_controls_exist_and_refresh_checks_selectors_and_dynamic_state
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn relative_rect(control: isize, parent: isize) -> RECT {
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    assert_ne!(unsafe { GetWindowRect(control, &mut rect) }, 0);
+    let mut origin = POINT { x: 0, y: 0 };
+    assert_ne!(unsafe { ClientToScreen(parent, &mut origin) }, 0);
+    rect.left -= origin.x;
+    rect.right -= origin.x;
+    rect.top -= origin.y;
+    rect.bottom -= origin.y;
+    rect
+}
+
+fn control_rect(parent: isize, id: usize) -> RECT {
+    relative_rect(unsafe { GetDlgItem(parent, id as i32) }, parent)
+}
+
+fn assert_control_inside(section: RECT, control: RECT, role: &str) {
+    assert!(
+        control.left >= section.left,
+        "{role} starts before its section"
+    );
+    assert!(
+        control.right <= section.right,
+        "{role} extends past its section"
+    );
+    assert!(
+        control.top >= section.top,
+        "{role} starts before its section"
+    );
+    assert!(
+        control.bottom <= section.bottom,
+        "{role} extends past its section"
+    );
+}
+
+fn assert_controls_inside(parent: isize, section: RECT, ids: &[usize], role: &str) {
+    for id in ids {
+        assert_control_inside(
+            section,
+            control_rect(parent, *id),
+            &format!("{role} control {id}"),
+        );
+    }
 }

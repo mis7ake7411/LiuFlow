@@ -87,7 +87,7 @@ struct ControlFont {
 }
 
 impl ControlFont {
-    fn system_message_font() -> Self {
+    fn system_message_font(bold: bool) -> Self {
         let mut metrics = unsafe { std::mem::zeroed::<NONCLIENTMETRICSW>() };
         metrics.cbSize = size_of::<NONCLIENTMETRICSW>() as u32;
         let loaded = unsafe {
@@ -99,6 +99,9 @@ impl ControlFont {
             ) != 0
         };
         if loaded {
+            if bold {
+                metrics.lfMessageFont.lfWeight = 600;
+            }
             let handle = unsafe { CreateFontIndirectW(&metrics.lfMessageFont) };
             if handle != 0 {
                 return Self {
@@ -226,6 +229,8 @@ impl Refresh {
 pub(super) struct Window {
     pub(super) status_label: HWND,
     pub(super) compatibility_label: HWND,
+    #[cfg(test)]
+    tools_label: HWND,
     pub(super) enabled: HWND,
     pub(super) mode: HWND,
     pub(super) mixed_input: HWND,
@@ -242,7 +247,10 @@ pub(super) struct Window {
     sound_enabled: HWND,
     sound_volume: HWND,
     diagnostics: HWND,
+    #[cfg(test)]
+    _sections: [HWND; 3],
     _font: ControlFont,
+    _heading_font: ControlFont,
     last_view: Option<View>,
 }
 
@@ -252,6 +260,8 @@ impl Window {
         Self {
             status_label: 0,
             compatibility_label: 0,
+            #[cfg(test)]
+            tools_label: 0,
             enabled: 0,
             mode: 0,
             mixed_input: 0,
@@ -268,37 +278,29 @@ impl Window {
             sound_enabled: 0,
             sound_volume: 0,
             diagnostics: 0,
+            #[cfg(test)]
+            _sections: [0; 3],
             _font: ControlFont::stock(),
+            _heading_font: ControlFont::stock(),
             last_view: None,
         }
     }
 
     pub(super) fn create(instance: HINSTANCE, parent: HWND) -> Option<Self> {
         let scale = client_scale(parent);
-        let font = ControlFont::system_message_font();
+        let font = ControlFont::system_message_font(false);
+        let heading_font = ControlFont::system_message_font(true);
 
-        let status_label = create_control(
-            instance,
-            parent,
-            "STATIC",
-            "",
-            WS_CHILD | WS_VISIBLE,
-            16,
-            6,
-            792,
-            64,
-            0,
-            scale,
-            font.handle,
-        );
-
-        for (text, x, y, width, height) in [
-            ("輸入與啟動", 16, 72, 388, 222),
-            ("候選窗", 420, 72, 388, 144),
-            ("打字音", 420, 228, 388, 94),
-            ("工具", 16, 316, 388, 78),
-        ] {
-            create_control(
+        let mut sections = [0; 3];
+        for (index, (text, x, y, width, height)) in [
+            ("輸入設定", 16, 12, 388, 252),
+            ("候選窗與打字音", 420, 12, 388, 252),
+            ("目前狀態", 16, 304, 792, 90),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sections[index] = create_control(
                 instance,
                 parent,
                 "BUTTON",
@@ -310,9 +312,39 @@ impl Window {
                 height,
                 0,
                 scale,
-                font.handle,
+                heading_font.handle,
             );
         }
+
+        let _tools_label = create_control(
+            instance,
+            parent,
+            "STATIC",
+            "工具",
+            WS_CHILD | WS_VISIBLE,
+            28,
+            270,
+            68,
+            24,
+            0,
+            scale,
+            heading_font.handle,
+        );
+
+        let status_label = create_control(
+            instance,
+            parent,
+            "STATIC",
+            "",
+            WS_CHILD | WS_VISIBLE,
+            28,
+            320,
+            768,
+            72,
+            0,
+            scale,
+            font.handle,
+        );
 
         let enabled = create_checkbox(
             instance,
@@ -320,7 +352,7 @@ impl Window {
             "啟用 LiuFlow",
             ID_TOGGLE,
             28,
-            93,
+            34,
             140,
             scale,
             font.handle,
@@ -331,7 +363,7 @@ impl Window {
             "遊戲模式",
             ID_GAME_MODE,
             184,
-            93,
+            34,
             150,
             scale,
             font.handle,
@@ -341,8 +373,8 @@ impl Window {
             parent,
             "輸入模式",
             28,
-            120,
-            88,
+            63,
+            96,
             22,
             scale,
             font.handle,
@@ -351,8 +383,8 @@ impl Window {
             instance,
             parent,
             ID_INPUT_MODE,
-            124,
-            116,
+            132,
+            60,
             122,
             92,
             scale,
@@ -364,31 +396,18 @@ impl Window {
             "混合輸入",
             ID_MIXED_INPUT,
             258,
-            118,
+            62,
             140,
             scale,
             font.handle,
         );
-        let compatibility = create_checkbox(
-            instance,
-            parent,
-            "相容輸入",
-            ID_COMPATIBILITY,
-            28,
-            145,
-            128,
-            scale,
-            font.handle,
-        );
-        let compatibility_label =
-            create_label(instance, parent, "", 164, 143, 235, 50, scale, font.handle);
         create_label(
             instance,
             parent,
             "下次啟動",
             28,
-            199,
-            88,
+            96,
+            96,
             22,
             scale,
             font.handle,
@@ -397,8 +416,8 @@ impl Window {
             instance,
             parent,
             ID_STARTUP_MODE,
-            124,
-            195,
+            132,
+            92,
             120,
             92,
             scale,
@@ -409,7 +428,7 @@ impl Window {
             parent,
             "輸出",
             254,
-            199,
+            96,
             58,
             22,
             scale,
@@ -420,7 +439,7 @@ impl Window {
             parent,
             ID_OUTPUT_SCRIPT,
             316,
-            195,
+            92,
             80,
             92,
             scale,
@@ -431,8 +450,8 @@ impl Window {
             parent,
             "輸入寬度",
             28,
-            227,
-            88,
+            128,
+            96,
             22,
             scale,
             font.handle,
@@ -441,9 +460,9 @@ impl Window {
             instance,
             parent,
             ID_CHARACTER_WIDTH,
+            132,
             124,
-            223,
-            120,
+            74,
             92,
             scale,
             font.handle,
@@ -453,9 +472,9 @@ impl Window {
             parent,
             "Shift+Space 切換",
             ID_WIDTH_SHORTCUT,
-            254,
-            225,
-            140,
+            216,
+            126,
+            176,
             scale,
             font.handle,
         );
@@ -464,8 +483,8 @@ impl Window {
             parent,
             "模式快捷鍵",
             28,
-            255,
-            88,
+            160,
+            96,
             22,
             scale,
             font.handle,
@@ -474,13 +493,27 @@ impl Window {
             instance,
             parent,
             ID_MODE_SHORTCUT,
-            124,
-            251,
-            158,
+            132,
+            156,
+            150,
             92,
             scale,
             font.handle,
         );
+
+        let compatibility = create_checkbox(
+            instance,
+            parent,
+            "相容輸入",
+            ID_COMPATIBILITY,
+            28,
+            188,
+            128,
+            scale,
+            font.handle,
+        );
+        let compatibility_label =
+            create_label(instance, parent, "", 164, 186, 232, 70, scale, font.handle);
 
         let short_code = create_checkbox(
             instance,
@@ -488,7 +521,7 @@ impl Window {
             "顯示短根",
             ID_SHORT_CODE,
             434,
-            97,
+            34,
             140,
             scale,
             font.handle,
@@ -498,8 +531,8 @@ impl Window {
             parent,
             "顯示注音提示",
             ID_PRONUNCIATION,
-            590,
-            97,
+            602,
+            34,
             180,
             scale,
             font.handle,
@@ -509,8 +542,8 @@ impl Window {
             parent,
             "候選窗不透明度",
             434,
-            132,
-            110,
+            63,
+            154,
             22,
             scale,
             font.handle,
@@ -519,9 +552,9 @@ impl Window {
             instance,
             parent,
             ID_CANDIDATE_OPACITY,
-            550,
-            128,
-            138,
+            602,
+            60,
+            168,
             220,
             scale,
             font.handle,
@@ -531,9 +564,9 @@ impl Window {
             parent,
             "0% 完全透明；100% 完全不透明。",
             434,
-            160,
+            90,
             352,
-            24,
+            28,
             scale,
             font.handle,
         );
@@ -544,7 +577,7 @@ impl Window {
             "啟用打字音",
             ID_SOUND_ENABLED,
             434,
-            246,
+            138,
             150,
             scale,
             font.handle,
@@ -554,8 +587,8 @@ impl Window {
             parent,
             "播放音量",
             434,
-            275,
-            100,
+            172,
+            154,
             22,
             scale,
             font.handle,
@@ -564,9 +597,9 @@ impl Window {
             instance,
             parent,
             ID_SOUND_VOLUME,
-            550,
-            271,
-            138,
+            602,
+            168,
+            168,
             220,
             scale,
             font.handle,
@@ -577,9 +610,9 @@ impl Window {
             parent,
             "編輯自定詞庫",
             ID_OPEN_DICTIONARY,
-            30,
-            342,
             112,
+            266,
+            160,
             scale,
             font.handle,
         );
@@ -588,9 +621,9 @@ impl Window {
             parent,
             "開始診斷記錄",
             ID_DIAGNOSTICS,
-            156,
-            342,
-            112,
+            340,
+            266,
+            160,
             scale,
             font.handle,
         );
@@ -599,9 +632,9 @@ impl Window {
             parent,
             "關於 LiuFlow",
             ID_ABOUT,
-            282,
-            342,
-            116,
+            568,
+            266,
+            160,
             scale,
             font.handle,
         );
@@ -611,8 +644,8 @@ impl Window {
             parent,
             "完成",
             ID_FINISH,
-            612,
-            396,
+            628,
+            400,
             84,
             scale,
             font.handle,
@@ -622,15 +655,20 @@ impl Window {
             parent,
             "退出",
             ID_EXIT,
-            708,
-            396,
-            100,
+            724,
+            400,
+            84,
             scale,
             font.handle,
         );
 
+        if sections.contains(&0) {
+            return None;
+        }
+
         if [
             status_label,
+            _tools_label,
             compatibility_label,
             enabled,
             game_mode,
@@ -672,6 +710,8 @@ impl Window {
         Some(Self {
             status_label,
             compatibility_label,
+            #[cfg(test)]
+            tools_label: _tools_label,
             enabled,
             mode,
             mixed_input,
@@ -688,7 +728,10 @@ impl Window {
             sound_enabled,
             sound_volume,
             diagnostics,
+            #[cfg(test)]
+            _sections: sections,
             _font: font,
+            _heading_font: heading_font,
             last_view: None,
         })
     }
