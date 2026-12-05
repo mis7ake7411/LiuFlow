@@ -924,9 +924,11 @@ fn candidate_opacity_startup_failure_retains_the_loaded_preference_for_later_sav
     runtime.settings_warning = loaded.warning;
     apply_startup_settings(&mut runtime, &loaded.settings);
 
-    assert!(!apply_candidate_opacity(&mut runtime, 30, |_, _| {
-        Err("SetLayeredWindowAttributes failed (5)".to_owned())
-    }));
+    assert!(!candidate_settings::apply_opacity(
+        &mut runtime,
+        30,
+        |_, _| { Err("SetLayeredWindowAttributes failed (5)".to_owned()) }
+    ));
 
     assert_eq!(runtime.candidate_opacity_percent, 30);
     assert_eq!(runtime.candidate_applied_opacity_percent, None);
@@ -978,7 +980,7 @@ fn candidate_size_preferences_save_successful_changes_without_clearing_input_sta
         runtime.target,
     );
 
-    assert!(set_candidate_width_state(
+    assert!(candidate_settings::set_width_and_persist(
         &mut runtime,
         candidate::SHORT_POPUP_WIDTH
     ));
@@ -986,7 +988,9 @@ fn candidate_size_preferences_save_successful_changes_without_clearing_input_sta
         runtime.status,
         "候選窗最大寬度已設為 320 px（以 100% 縮放計）。"
     );
-    assert!(adjust_candidate_zoom_state(
+    let saved_after_width = super::super::settings_files::load(&executable).settings;
+    assert_eq!(saved_after_width.candidate_width, 320);
+    assert!(candidate_settings::adjust_zoom_and_persist(
         &mut runtime,
         Command::IncreaseZoom,
         |runtime, next| {
@@ -994,8 +998,6 @@ fn candidate_size_preferences_save_successful_changes_without_clearing_input_sta
             Ok(())
         }
     ));
-    persist_preferences(&mut runtime);
-
     assert_eq!(runtime.candidate_width, 320);
     assert_eq!(runtime.candidate_zoom_steps, 11);
     assert_eq!(runtime.candidate_zoom_preference_steps, 11);
@@ -1033,7 +1035,7 @@ fn failed_or_bounded_candidate_zoom_keeps_actual_and_saved_preferences() {
     runtime.candidate_zoom_preference_steps = 14;
     let mut attempted = Vec::new();
 
-    assert!(!adjust_candidate_zoom_state(
+    assert!(!candidate_settings::adjust_zoom_and_persist(
         &mut runtime,
         Command::IncreaseZoom,
         |runtime, next| {
@@ -1050,14 +1052,14 @@ fn failed_or_bounded_candidate_zoom_keeps_actual_and_saved_preferences() {
     assert_eq!(runtime.status, "候選視窗字型建立失敗，縮放維持原設定。");
 
     runtime.candidate_zoom_steps = candidate::MIN_ZOOM_STEPS;
-    assert!(!adjust_candidate_zoom_state(
+    assert!(!candidate_settings::adjust_zoom_and_persist(
         &mut runtime,
         Command::DecreaseZoom,
         |_, _| panic!("a bounded zoom change must not create a font")
     ));
     assert_eq!(runtime.status, "候選視窗縮放已達 30% 邊界。");
     runtime.candidate_zoom_steps = candidate::MAX_ZOOM_STEPS;
-    assert!(!adjust_candidate_zoom_state(
+    assert!(!candidate_settings::adjust_zoom_and_persist(
         &mut runtime,
         Command::IncreaseZoom,
         |_, _| panic!("a bounded zoom change must not create a font")
@@ -1080,7 +1082,7 @@ fn candidate_opacity_selection_saves_successful_values_including_zero() {
     runtime.candidate_opacity_warning = Some("previous opacity warning".to_owned());
     let mut applied = Vec::new();
 
-    assert!(select_candidate_opacity(
+    assert!(candidate_settings::select_opacity(
         &mut runtime,
         30,
         |window, percent| {
@@ -1100,7 +1102,7 @@ fn candidate_opacity_selection_saves_successful_values_including_zero() {
         30
     );
 
-    assert!(select_candidate_opacity(
+    assert!(candidate_settings::select_opacity(
         &mut runtime,
         0,
         |window, percent| {
@@ -1131,9 +1133,11 @@ fn candidate_opacity_failure_does_not_save_a_failed_ui_selection() {
     runtime.startup_mode = Mode::English;
     runtime.status = "保留既有狀態".to_owned();
 
-    assert!(!select_candidate_opacity(&mut runtime, 30, |_, _| {
-        Err("native error".to_owned())
-    }));
+    assert!(!candidate_settings::select_opacity(
+        &mut runtime,
+        30,
+        |_, _| { Err("native error".to_owned()) }
+    ));
 
     assert_eq!(runtime.candidate_opacity_percent, 100);
     assert_eq!(runtime.candidate_applied_opacity_percent, None);
@@ -1153,26 +1157,42 @@ fn candidate_opacity_cache_skips_confirmed_value_and_retries_after_failure() {
     let mut runtime = test_runtime();
     let mut calls = 0;
 
-    assert!(apply_candidate_opacity(&mut runtime, 100, |_, _| {
-        calls += 1;
-        Ok(())
-    }));
-    assert!(apply_candidate_opacity(&mut runtime, 100, |_, _| {
-        calls += 1;
-        Ok(())
-    }));
+    assert!(candidate_settings::apply_opacity(
+        &mut runtime,
+        100,
+        |_, _| {
+            calls += 1;
+            Ok(())
+        }
+    ));
+    assert!(candidate_settings::apply_opacity(
+        &mut runtime,
+        100,
+        |_, _| {
+            calls += 1;
+            Ok(())
+        }
+    ));
     assert_eq!(calls, 1);
 
-    assert!(!apply_candidate_opacity(&mut runtime, 30, |_, _| {
-        calls += 1;
-        Err("temporary failure".to_owned())
-    }));
+    assert!(!candidate_settings::apply_opacity(
+        &mut runtime,
+        30,
+        |_, _| {
+            calls += 1;
+            Err("temporary failure".to_owned())
+        }
+    ));
     assert_eq!(runtime.candidate_opacity_percent, 100);
     assert_eq!(runtime.candidate_applied_opacity_percent, None);
-    assert!(apply_candidate_opacity(&mut runtime, 30, |_, _| {
-        calls += 1;
-        Ok(())
-    }));
+    assert!(candidate_settings::apply_opacity(
+        &mut runtime,
+        30,
+        |_, _| {
+            calls += 1;
+            Ok(())
+        }
+    ));
     assert_eq!(calls, 3);
     assert_eq!(runtime.candidate_opacity_percent, 30);
     assert_eq!(runtime.candidate_applied_opacity_percent, Some(30));
@@ -1206,7 +1226,11 @@ fn candidate_opacity_application_preserves_composition_page_target_queue_and_mod
         runtime.target,
     );
 
-    assert!(apply_candidate_opacity(&mut runtime, 50, |_, _| Ok(())));
+    assert!(candidate_settings::apply_opacity(
+        &mut runtime,
+        50,
+        |_, _| Ok(())
+    ));
 
     assert_eq!(
         (

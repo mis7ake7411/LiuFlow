@@ -47,6 +47,7 @@ use super::{
     typing_sound::{self, KeySoundQueue},
 };
 
+mod candidate_settings;
 pub(in crate::platform::windows) mod compatibility;
 mod control_labels;
 mod diagnostic_controls;
@@ -510,27 +511,7 @@ pub fn run() {
         }
         RUNTIME.with(|state| *state.borrow_mut() = Some(runtime));
         super::input::compatibility::set_notification_window(main_window);
-        RUNTIME.with(|state| {
-            if let Some(runtime) = state.borrow_mut().as_mut() {
-                let requested_opacity = runtime.candidate_opacity_percent;
-                apply_candidate_opacity(runtime, requested_opacity, candidate::set_opacity);
-            }
-        });
-        let zoom_applied = RUNTIME.with(|state| {
-            let mut state = state.borrow_mut();
-            state
-                .as_mut()
-                .is_some_and(|runtime| candidate::set_zoom(runtime, requested_zoom_steps).is_ok())
-        });
-        if !zoom_applied {
-            RUNTIME.with(|state| {
-                if let Some(runtime) = state.borrow_mut().as_mut() {
-                    runtime.status =
-                        "無法套用設定的候選視窗縮放；本次使用預設縮放，設定值仍保留。".to_owned();
-                    append_current_initialization_warning(runtime);
-                }
-            });
-        }
+        candidate_settings::apply_startup_visual_settings(requested_zoom_steps);
         match focus_events::install(main_window) {
             Ok(focus_event_hook) => {
                 RUNTIME.with(|state| {
@@ -690,45 +671,6 @@ fn merge_visible_warnings(
     (!combined.is_empty()).then_some(combined)
 }
 
-fn apply_candidate_opacity(
-    runtime: &mut Runtime,
-    percent: i32,
-    apply: impl FnOnce(HWND, i32) -> Result<(), String>,
-) -> bool {
-    if runtime.candidate_applied_opacity_percent == Some(percent) {
-        return true;
-    }
-
-    match apply(runtime.candidate_window, percent) {
-        Ok(()) => {
-            runtime.candidate_opacity_percent = percent;
-            runtime.candidate_applied_opacity_percent = Some(percent);
-            runtime.candidate_opacity_warning = None;
-            true
-        }
-        Err(error) => {
-            runtime.candidate_applied_opacity_percent = None;
-            runtime.candidate_opacity_warning = Some(format!(
-                "候選視窗不透明度套用失敗：{error}；目前候選窗透明度可能無法確認。"
-            ));
-            false
-        }
-    }
-}
-
-fn select_candidate_opacity(
-    runtime: &mut Runtime,
-    percent: i32,
-    apply: impl FnOnce(HWND, i32) -> Result<(), String>,
-) -> bool {
-    if !apply_candidate_opacity(runtime, percent, apply) {
-        return false;
-    }
-    runtime.status = format!("候選視窗不透明度已設為 {percent}%。");
-    persist_preferences(runtime);
-    true
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TypingSoundSetting {
     ToggleEnabled,
@@ -851,14 +793,12 @@ fn apply_startup_settings(runtime: &mut Runtime, settings: &Settings) -> i32 {
         ModeSwitchKey::ShiftTap => ModeSwitchShortcut::ShiftTap,
         ModeSwitchKey::CtrlSpace => ModeSwitchShortcut::CtrlSpace,
     };
-    runtime.candidate_width = settings.candidate_width;
-    runtime.candidate_zoom_preference_steps = settings.candidate_zoom_steps;
+    let requested_zoom_steps = candidate_settings::apply_startup_preferences(runtime, settings);
     runtime.display_options = candidate::DisplayOptions {
         show_short_code: settings.show_short_code,
         show_pronunciation: settings.show_pronunciation,
     };
     runtime.allow_width_switch = settings.allow_width_switch;
-    runtime.candidate_opacity_percent = settings.candidate_opacity_percent;
     runtime.typing_sound_enabled = settings.typing_sound_enabled;
     runtime.typing_sound_volume_percent = settings.typing_sound_volume_percent;
     runtime
@@ -871,7 +811,7 @@ fn apply_startup_settings(runtime: &mut Runtime, settings: &Settings) -> i32 {
         &runtime.excluded_process_patterns,
         &runtime.excluded_window_title_patterns,
     );
-    settings.candidate_zoom_steps
+    requested_zoom_steps
 }
 
 fn capture_preferences(runtime: &Runtime) -> Settings {
@@ -1632,43 +1572,6 @@ fn cancel_selected_text_for_close(window: HWND) {
     unsafe { KillTimer(window, SELECTED_TEXT_TIMER_ID) };
 }
 
-fn set_candidate_width_state(runtime: &mut Runtime, width: i32) -> bool {
-    let changed = width != runtime.candidate_width;
-    runtime.candidate_width = width;
-    runtime.status = format!("候選窗最大寬度已設為 {width} px（以 100% 縮放計）。");
-    changed
-}
-
-fn adjust_candidate_zoom_state(
-    runtime: &mut Runtime,
-    command: Command,
-    set_zoom: impl FnOnce(&mut Runtime, i32) -> Result<(), ()>,
-) -> bool {
-    let current = runtime.candidate_zoom_steps;
-    let Some(next) = candidate::zoom_steps_after_command(current, command) else {
-        return false;
-    };
-    if next == current {
-        let bound = if command == Command::IncreaseZoom {
-            candidate::MAX_ZOOM_STEPS * 10
-        } else {
-            candidate::MIN_ZOOM_STEPS * 10
-        };
-        runtime.status = format!("候選視窗縮放已達 {bound}% 邊界。");
-        false
-    } else if set_zoom(runtime, next).is_ok() {
-        runtime.candidate_zoom_preference_steps = runtime.candidate_zoom_steps;
-        runtime.status = format!(
-            "候選視窗縮放已設為 {}%。",
-            runtime.candidate_zoom_steps * 10
-        );
-        true
-    } else {
-        runtime.status = "候選視窗字型建立失敗，縮放維持原設定。".to_owned();
-        false
-    }
-}
-
 fn execute_command(command: Command) {
     let mut show_about = false;
     let mut toggle_diagnostics = false;
@@ -1688,12 +1591,11 @@ fn execute_command(command: Command) {
             }
             Command::ShortWindow | Command::LongWindow => {
                 if let Some(width) = candidate::candidate_width_for_command(command) {
-                    save_preferences = set_candidate_width_state(runtime, width);
+                    candidate_settings::set_width_and_persist(runtime, width);
                 }
             }
             Command::IncreaseZoom | Command::DecreaseZoom => {
-                save_preferences =
-                    adjust_candidate_zoom_state(runtime, command, candidate::set_zoom);
+                candidate_settings::adjust_zoom_and_persist(runtime, command, candidate::set_zoom);
             }
             Command::SimplifiedOutput | Command::TraditionalOutput => {
                 runtime.status = output_script_status(runtime.engine.output_script()).to_owned();
@@ -1762,14 +1664,10 @@ fn dispatch_ui_command(command: UiCommand, window: HWND) {
         UiCommand::ToggleWidthShortcut => toggle_width_shortcut(),
         UiCommand::SetCandidateOpacity(percent) => set_candidate_opacity(percent),
         UiCommand::SetCandidateWidth(width) => update_runtime_and_refresh(|runtime| {
-            if set_candidate_width_state(runtime, width) {
-                persist_preferences(runtime);
-            }
+            candidate_settings::set_width_and_persist(runtime, width);
         }),
         UiCommand::ChangeCandidateZoom(command) => update_runtime_and_refresh(|runtime| {
-            if adjust_candidate_zoom_state(runtime, command, candidate::set_zoom) {
-                persist_preferences(runtime);
-            }
+            candidate_settings::adjust_zoom_and_persist(runtime, command, candidate::set_zoom);
         }),
         UiCommand::ToggleTypingSound => toggle_typing_sound(),
         UiCommand::SetTypingSoundVolume(percent) => set_typing_sound_volume(percent),
@@ -1812,7 +1710,7 @@ fn close_settings_window(window: HWND, explicit_exit: bool) {
 fn set_candidate_opacity(percent: i32) {
     RUNTIME.with(|state| {
         if let Some(runtime) = state.borrow_mut().as_mut() {
-            select_candidate_opacity(runtime, percent, candidate::set_opacity);
+            candidate_settings::select_opacity(runtime, percent, candidate::set_opacity);
         }
     });
     refresh_window();
