@@ -24,10 +24,16 @@ if (-not [IO.File]::Exists($powerShellExecutable)) {
     throw 'Could not resolve the current PowerShell executable for the packaging fixture.'
 }
 function Invoke-FixturePackager {
+    param([switch]$OmitPinyin)
+
     $previousErrorActionPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $output = @(& $powerShellExecutable -NoProfile -ExecutionPolicy Bypass -File $fixtureScript -DictionaryPath $dictionaryPath 2>&1)
+        $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fixtureScript, '-DictionaryPath', $dictionaryPath)
+        if (-not $OmitPinyin -and (Test-Path -LiteralPath $pinyinPath -PathType Leaf)) {
+            $arguments += @('-PinyinPath', $pinyinPath)
+        }
+        $output = @(& $powerShellExecutable @arguments 2>&1)
         $exitCode = $LASTEXITCODE
     }
     finally {
@@ -40,6 +46,7 @@ $testRoot = Join-Path $tempParent ('liuflow-package-replacement-' + [guid]::NewG
 $fixtureRoot = Join-Path $testRoot 'fixture'
 $fixtureScript = Join-Path $fixtureRoot 'scripts/package-windows.ps1'
 $dictionaryPath = Join-Path $testRoot 'new-dictionary.json'
+$pinyinPath = Join-Path $testRoot 'new-pinyi.txt'
 $portablePath = Join-Path $fixtureRoot 'target/release/portable'
 $runningProcess = $null
 try {
@@ -77,6 +84,9 @@ try {
     }
     if ([IO.File]::ReadAllText((Join-Path $portablePath 'liu.json')) -ne '{"fixture":"old"}') {
         throw 'Initial fixture package did not contain the old dictionary.'
+    }
+    if ([IO.File]::Exists((Join-Path $portablePath 'liuflow.json'))) {
+        throw 'A fresh fixture package generated liuflow.json without an existing settings file.'
     }
 
     [IO.File]::WriteAllText($dictionaryPath, '{"fixture":"new"}', [Text.Encoding]::UTF8)
@@ -161,6 +171,38 @@ try {
     $runningProcess.Dispose()
     $runningProcess = $null
 
+    [IO.File]::WriteAllText($pinyinPath, "VERSION_0.01`na b z 6 3`nㄅ ㄆ ㄗ ˊ ˇ`na 甲 乙 丙 丁 戊 己 庚`n", [Text.Encoding]::UTF8)
+    $pinyinOnlyResult = Invoke-FixturePackager
+    if ($pinyinOnlyResult.ExitCode -ne 0) {
+        throw ("A replacement with explicitly requested pinyi.txt failed." + [Environment]::NewLine + $pinyinOnlyResult.Output)
+    }
+    if ([IO.File]::Exists((Join-Path $portablePath 'liuflow.json')) -or
+        [IO.File]::ReadAllText((Join-Path $portablePath 'pinyi.txt')) -ne [IO.File]::ReadAllText($pinyinPath)) {
+        throw 'The pinyin-only replacement generated settings or omitted the explicitly requested pinyi.txt.'
+    }
+    $beforePinyinOptOutAttempt = Get-PackageSnapshot -Path $portablePath
+    $pinyinOptOutResult = Invoke-FixturePackager -OmitPinyin
+    if ($pinyinOptOutResult.ExitCode -eq 0 -or (Get-PackageSnapshot -Path $portablePath) -cne $beforePinyinOptOutAttempt) {
+        throw ("Omitting -PinyinPath replaced an existing package containing pinyi.txt." + [Environment]::NewLine + $pinyinOptOutResult.Output)
+    }
+    if ($pinyinOptOutResult.Output -notmatch '-PinyinPath' -or $pinyinOptOutResult.Output -match 'unexpected entry') {
+        throw ("Omitting -PinyinPath did not produce the targeted existing-pinyin guidance." + [Environment]::NewLine + $pinyinOptOutResult.Output)
+    }
+
+    $settingsPath = Join-Path $portablePath 'liuflow.json'
+    $settingsBytes = [byte[]]@(0xEF, 0xBB, 0xBF, 0xFF, 0x00, 0xC3)
+    [IO.File]::WriteAllBytes($settingsPath, $settingsBytes)
+    $beforeSettingsLockAttempt = Get-PackageSnapshot -Path $portablePath
+    $settingsLock = [IO.File]::Open($settingsPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    try { $settingsLockResult = Invoke-FixturePackager }
+    finally { $settingsLock.Dispose() }
+    if ($settingsLockResult.ExitCode -eq 0 -or (Get-PackageSnapshot -Path $portablePath) -cne $beforeSettingsLockAttempt) {
+        throw ("A settings-file read lock changed or replaced the old package." + [Environment]::NewLine + $settingsLockResult.Output)
+    }
+    if (@(Get-ChildItem -LiteralPath (Join-Path $fixtureRoot 'target/release') -Directory -Filter 'portable.backup-*').Count -ne 0) {
+        throw 'A locked settings-file refusal left an unnecessary backup directory.'
+    }
+
     $cleanResult = Invoke-FixturePackager
     if ($cleanResult.ExitCode -ne 0) {
         throw ("Clean replacement failed with exit code $($cleanResult.ExitCode)." + [Environment]::NewLine + $cleanResult.Output)
@@ -168,6 +210,8 @@ try {
     foreach ($requiredPath in @(
         (Join-Path $portablePath 'liuflow.exe'),
         (Join-Path $portablePath 'liu.json'),
+        (Join-Path $portablePath 'pinyi.txt'),
+        (Join-Path $portablePath 'liuflow.json'),
         (Join-Path $portablePath 'licenses/THIRD_PARTY_NOTICES.md'),
         (Join-Path $portablePath 'licenses/Apache-2.0.txt')
     )) {
@@ -176,8 +220,36 @@ try {
     if ([IO.File]::ReadAllText((Join-Path $portablePath 'liu.json')) -ne '{"fixture":"new"}') {
         throw 'Clean replacement did not publish the requested dictionary.'
     }
+    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $portablePath 'liuflow.json'))) -cne [Convert]::ToBase64String($settingsBytes)) {
+        throw 'Clean replacement did not preserve the existing liuflow.json bytes exactly.'
+    }
+    if ([IO.File]::ReadAllText((Join-Path $portablePath 'pinyi.txt')) -ne [IO.File]::ReadAllText($pinyinPath)) {
+        throw 'Clean replacement did not publish the explicitly requested pinyi.txt.'
+    }
+    $beforeSettingsPinyinOptOutAttempt = Get-PackageSnapshot -Path $portablePath
+    $settingsPinyinOptOutResult = Invoke-FixturePackager -OmitPinyin
+    if ($settingsPinyinOptOutResult.ExitCode -eq 0 -or (Get-PackageSnapshot -Path $portablePath) -cne $beforeSettingsPinyinOptOutAttempt) {
+        throw ("Omitting -PinyinPath replaced a settings package containing pinyi.txt." + [Environment]::NewLine + $settingsPinyinOptOutResult.Output)
+    }
+    if ($settingsPinyinOptOutResult.Output -notmatch '-PinyinPath' -or $settingsPinyinOptOutResult.Output -match 'unexpected entry') {
+        throw ("A settings package missing -PinyinPath did not produce the targeted existing-pinyin guidance." + [Environment]::NewLine + $settingsPinyinOptOutResult.Output)
+    }
     if (@(Get-ChildItem -LiteralPath (Join-Path $fixtureRoot 'target/release') -Directory -Filter 'portable.backup-*').Count -ne 0) {
         throw 'Clean replacement left an unnecessary backup directory.'
+    }
+
+    [IO.File]::WriteAllText($dictionaryPath, '{"fixture":"newer"}', [Text.Encoding]::UTF8)
+    [IO.File]::WriteAllBytes($settingsPath, [byte[]]@())
+    $emptySettingsResult = Invoke-FixturePackager
+    if ($emptySettingsResult.ExitCode -ne 0) {
+        throw ("Replacement with an empty existing settings file failed." + [Environment]::NewLine + $emptySettingsResult.Output)
+    }
+    if (-not [IO.File]::Exists((Join-Path $portablePath 'liuflow.json')) -or
+        ([IO.File]::ReadAllBytes((Join-Path $portablePath 'liuflow.json')).Length -ne 0)) {
+        throw 'Replacement did not preserve the existing empty liuflow.json file.'
+    }
+    if ([IO.File]::ReadAllText((Join-Path $portablePath 'liu.json')) -ne '{"fixture":"newer"}') {
+        throw 'Replacement with an empty settings file did not publish the requested dictionary.'
     }
     # An older default artifact must never replace the binary from this build.
     $alternateTarget = Join-Path $fixtureRoot 'other cargo target'
@@ -206,7 +278,18 @@ try {
     if ((Get-PackageSnapshot -Path $portablePath) -cne $beforeCustomRefusal) {
         throw ("A custom-file refusal changed the existing package." + [Environment]::NewLine + $customResult.Output)
     }
-    Write-Output 'PASS: mutex contention, a no-delete-sharing handle and a live old executable preserve the package; closing the app allows publication; the package contains the current Cargo artifact; custom files are preserved.'
+    Remove-Item -LiteralPath (Join-Path $portablePath 'custom.json') -Force -ErrorAction Stop
+    Remove-Item -LiteralPath $settingsPath -Force -ErrorAction Stop
+    New-Item -ItemType Directory -Path $settingsPath -ErrorAction Stop | Out-Null
+    $beforeSettingsDirectoryRefusal = Get-PackageSnapshot -Path $portablePath
+    $settingsDirectoryResult = Invoke-FixturePackager
+    if ($settingsDirectoryResult.ExitCode -eq 0 -or (Get-PackageSnapshot -Path $portablePath) -cne $beforeSettingsDirectoryRefusal) {
+        throw ("A directory at the liuflow.json path changed or replaced the old package." + [Environment]::NewLine + $settingsDirectoryResult.Output)
+    }
+    if (@(Get-ChildItem -LiteralPath (Join-Path $fixtureRoot 'target/release') -Directory -Filter 'portable.backup-*').Count -ne 0) {
+        throw 'A settings-directory refusal left an unnecessary backup directory.'
+    }
+    Write-Output 'PASS: mutex contention, settings-file read locks, a no-delete-sharing handle and a live old executable preserve the package; successful repacks preserve opaque settings bytes and explicit pinyi data; missing -PinyinPath, malformed settings paths, custom files and fresh packages are handled safely.'
 }
 finally {
     if ($null -ne $runningProcess) {

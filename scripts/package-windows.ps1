@@ -172,18 +172,22 @@ function Assert-PortableContents {
     if ($IncludePinyin) {
         $expectedNames += 'pinyi.txt'
     }
+    $expectedNames += 'liuflow.json'
     $expectedNames += 'licenses'
 
     if ($RequireComplete -and
-        ($entries.Count -lt 2 -or $entries.Count -gt $expectedNames.Count -or
+        ($entries.Count -lt 2 -or
             -not ($entries.Name -ccontains 'liuflow.exe') -or
             -not ($entries.Name -ccontains 'liu.json'))) {
         $entryNames = ($entries | ForEach-Object { $_.Name }) -join ', '
-        throw "Existing portable package must contain liuflow.exe, liu.json and only the explicitly requested optional files; found: $entryNames. Supply -PinyinPath explicitly when replacing a package that contains pinyi.txt."
+        throw "Existing portable package must contain liuflow.exe and liu.json; found: $entryNames"
     }
 
     foreach ($entry in $entries) {
         if (-not ($expectedNames -ccontains $entry.Name)) {
+            if ($entry.Name -ceq 'pinyi.txt' -and -not $IncludePinyin) {
+                throw "Existing portable package contains pinyi.txt. Supply -PinyinPath explicitly when replacing this package: $($entry.FullName)"
+            }
             throw "Existing portable package has an unexpected entry and was preserved: $($entry.FullName)"
         }
 
@@ -331,7 +335,18 @@ try {
         catch {
             throw "Cannot safely replace the existing portable package because liuflow.exe is running or is not writable. Close LiuFlow or make the package writable, then retry. The original package will be restored if the destination remains available. Details: $($_.Exception.Message)"
         }
+
+        $existingSettingsPath = Join-Path $backupDirectory 'liuflow.json'
+        if (Test-Path -LiteralPath $existingSettingsPath) {
+            Assert-SafeDirectChildPath -Path $existingSettingsPath -Parent $backupDirectory -Description 'Portable settings file' -ExpectedKind File
+            Assert-SafeDirectChildPath -Path $stagingDirectory -Parent $releaseDirectory -Description 'Staging directory' -ExpectedKind Directory
+            $stagedSettingsPath = Join-Path $stagingDirectory 'liuflow.json'
+            Assert-SafeDirectChildPath -Path $stagedSettingsPath -Parent $stagingDirectory -Description 'Staged settings file' -ExpectedKind File
+            [IO.File]::Copy($existingSettingsPath, $stagedSettingsPath)
+        }
     }
+
+    Assert-PortableContents -Path $stagingDirectory -RequireComplete $true -IncludePinyin ([bool]$pinyinFullPath)
 
     if (Test-Path -LiteralPath $portableDirectory) {
         throw "The portable destination appeared during replacement and was left untouched: $portableDirectory"
