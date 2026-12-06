@@ -1,10 +1,10 @@
 use super::super::{ModeSwitchShortcut, UiCommand};
 use super::{
     BN_CLICKED, CBN_SELCHANGE, ID_ABOUT, ID_CANDIDATE_MAX_WIDTH, ID_CANDIDATE_OPACITY,
-    ID_CANDIDATE_ZOOM_DECREASE, ID_CANDIDATE_ZOOM_INCREASE, ID_CHARACTER_WIDTH, ID_COMPATIBILITY,
-    ID_DIAGNOSTICS, ID_EXIT, ID_FINISH, ID_GAME_MODE, ID_INPUT_MODE, ID_MIXED_INPUT,
-    ID_MODE_SHORTCUT, ID_OPEN_DICTIONARY, ID_OUTPUT_SCRIPT, ID_PRONUNCIATION, ID_SHORT_CODE,
-    ID_SOUND_ENABLED, ID_SOUND_VOLUME, ID_STARTUP_MODE, ID_TOGGLE, ID_WIDTH_SHORTCUT, action_for,
+    ID_CANDIDATE_ZOOM_DECREASE, ID_CANDIDATE_ZOOM_INCREASE, ID_CHARACTER_WIDTH, ID_DIAGNOSTICS,
+    ID_EXIT, ID_FINISH, ID_GAME_MODE, ID_INPUT_MODE, ID_MIXED_INPUT, ID_MODE_SHORTCUT,
+    ID_OPEN_DICTIONARY, ID_OUTPUT_SCRIPT, ID_PRONUNCIATION, ID_SHORT_CODE, ID_SOUND_ENABLED,
+    ID_SOUND_VOLUME, ID_STARTUP_MODE, ID_TOGGLE, ID_WIDTH_SHORTCUT, action_for,
 };
 use liuflow::core::{
     engine::{Command, Mode, OutputScript},
@@ -27,7 +27,6 @@ fn native_controls_map_to_existing_preference_commands() {
     let button_actions = [
         (ID_TOGGLE, UiCommand::ToggleEnabled),
         (ID_MIXED_INPUT, UiCommand::ToggleMixedInput),
-        (ID_COMPATIBILITY, UiCommand::ToggleCompatibilityInput),
         (ID_GAME_MODE, UiCommand::ToggleGameMode),
         (ID_WIDTH_SHORTCUT, UiCommand::ToggleWidthShortcut),
         (ID_SHORT_CODE, UiCommand::ToggleShortCode),
@@ -50,6 +49,7 @@ fn native_controls_map_to_existing_preference_commands() {
         action_for(ID_FINISH, BN_CLICKED, None),
         Some(UiCommand::Hide)
     );
+    assert_eq!(action_for(1006, BN_CLICKED, None), None);
 }
 
 #[test]
@@ -221,12 +221,8 @@ fn assert_native_layout(parent: isize, controls: &super::Window, width: i32, hei
     let [input, options, status_group] = controls
         ._sections
         .map(|section| relative_rect(section, parent));
-    let [status, hint, tools] = [
-        controls.status_label,
-        controls.compatibility_label,
-        controls.tools_label,
-    ]
-    .map(|control| relative_rect(control, parent));
+    let [status, tools] =
+        [controls.status_label, controls.tools_label].map(|control| relative_rect(control, parent));
     let buttons = [
         super::ID_OPEN_DICTIONARY,
         super::ID_DIAGNOSTICS,
@@ -256,12 +252,6 @@ fn assert_native_layout(parent: isize, controls: &super::Window, width: i32, hei
         status.bottom - status.top >= 57,
         "status should fit three 19px lines"
     );
-    assert_control_inside(input, hint, "compatibility hint");
-    assert!(
-        hint.bottom - hint.top >= 57,
-        "compatibility hint should fit three 19px lines"
-    );
-
     assert!(((tools.top + tools.bottom) - (buttons[0].top + buttons[0].bottom)).abs() <= 2);
     assert!(buttons[0].left >= tools.right && buttons[2].right <= client.right);
     assert!(buttons[0].right < buttons[1].left && buttons[1].right < buttons[2].left);
@@ -282,7 +272,6 @@ fn assert_native_layout(parent: isize, controls: &super::Window, width: i32, hei
             super::ID_CHARACTER_WIDTH,
             super::ID_WIDTH_SHORTCUT,
             super::ID_MODE_SHORTCUT,
-            super::ID_COMPATIBILITY,
         ],
         "input settings",
     );
@@ -332,7 +321,7 @@ fn assert_native_layout(parent: isize, controls: &super::Window, width: i32, hei
     ]
     .map(|id| control_rect(parent, id));
     assert!(rows.windows(2).all(|pair| pair[0].bottom <= pair[1].top));
-    assert!(rows[3].bottom <= control_rect(parent, super::ID_COMPATIBILITY).top);
+    assert!(rows[3].bottom <= input.bottom);
     assert!(control_rect(parent, super::ID_WIDTH_SHORTCUT).left - rows[2].right >= 8);
 
     let finish = control_rect(parent, super::ID_FINISH);
@@ -403,7 +392,6 @@ fn native_settings_controls_exist_and_refresh_checks_selectors_and_dynamic_state
             super::ID_INPUT_MODE,
             super::ID_MIXED_INPUT,
             super::ID_MODE_SHORTCUT,
-            super::ID_COMPATIBILITY,
             super::ID_GAME_MODE,
             super::ID_STARTUP_MODE,
             super::ID_OUTPUT_SCRIPT,
@@ -431,8 +419,9 @@ fn native_settings_controls_exist_and_refresh_checks_selectors_and_dynamic_state
         }
 
         let mode_shortcut = GetDlgItem(parent, super::ID_MODE_SHORTCUT as i32);
-        let compatibility = GetDlgItem(parent, super::ID_COMPATIBILITY as i32);
-        assert_eq!(GetNextDlgTabItem(parent, mode_shortcut, 0), compatibility);
+        let next_tab = GetNextDlgTabItem(parent, mode_shortcut, 0);
+        assert_eq!(GetDlgItem(parent, 1006), 0);
+        assert_eq!(next_tab, GetDlgItem(parent, super::ID_SHORT_CODE as i32));
 
         for (id, expected) in [
             (super::ID_INPUT_MODE, 2),
@@ -452,8 +441,6 @@ fn native_settings_controls_exist_and_refresh_checks_selectors_and_dynamic_state
             enabled: false,
             mode: Mode::English,
             mixed_input: true,
-            compatibility_input: true,
-            compatibility_active: false,
             game_mode: true,
             startup_mode: Mode::Chinese,
             output_script: OutputScript::Simplified,

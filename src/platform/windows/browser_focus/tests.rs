@@ -1,10 +1,14 @@
 use super::{
     EditClassification, EditProperties, ElementToken, ExchangeError, TokenRegistry,
-    classify_edit_properties, exchange,
+    classify_edit_properties, classify_edit_properties_with_text_pattern, exchange,
 };
 use std::sync::mpsc::{self, SyncSender};
 use std::time::{Duration, Instant};
-use windows::Win32::UI::Accessibility::{UIA_ComboBoxControlTypeId, UIA_EditControlTypeId};
+use windows::Win32::UI::Accessibility::{
+    UIA_ButtonControlTypeId, UIA_ComboBoxControlTypeId, UIA_CustomControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_PaneControlTypeId, UIA_TextControlTypeId,
+    UIA_WindowControlTypeId,
+};
 
 fn editable_properties() -> EditProperties {
     editable_properties_for(UIA_EditControlTypeId.0 as i32)
@@ -17,6 +21,7 @@ fn editable_properties_for(control_type: i32) -> EditProperties {
         is_enabled: Some(true),
         is_password: Some(false),
         value_is_read_only: Some(false),
+        text_pattern_is_read_only: Some(false),
     }
 }
 
@@ -91,6 +96,208 @@ fn missing_required_property_fails_closed_as_unavailable() {
             classify_edit_properties(properties),
             EditClassification::Unavailable
         );
+    }
+}
+
+#[test]
+fn explicit_protected_properties_reject_even_when_other_properties_are_missing() {
+    for properties in [
+        EditProperties {
+            is_password: Some(true),
+            value_is_read_only: None,
+            ..editable_properties()
+        },
+        EditProperties {
+            is_enabled: Some(false),
+            is_password: None,
+            ..editable_properties()
+        },
+        EditProperties {
+            has_keyboard_focus: Some(false),
+            value_is_read_only: None,
+            ..editable_properties()
+        },
+        EditProperties {
+            value_is_read_only: Some(true),
+            is_enabled: None,
+            ..editable_properties()
+        },
+    ] {
+        assert_eq!(
+            classify_edit_properties(properties),
+            EditClassification::Ineligible
+        );
+    }
+}
+
+#[test]
+fn known_noneditable_uia_controls_reject_even_when_edit_properties_are_missing() {
+    assert_eq!(
+        classify_edit_properties(EditProperties {
+            control_type: Some(UIA_ButtonControlTypeId.0 as i32),
+            has_keyboard_focus: None,
+            is_enabled: None,
+            is_password: None,
+            value_is_read_only: None,
+            text_pattern_is_read_only: None,
+        }),
+        EditClassification::Ineligible
+    );
+}
+
+#[test]
+fn focused_terminal_text_and_ide_window_controls_remain_unknown_for_guarded_routing() {
+    for control_type in [
+        UIA_TextControlTypeId.0 as i32,
+        UIA_WindowControlTypeId.0 as i32,
+        UIA_CustomControlTypeId.0 as i32,
+        UIA_PaneControlTypeId.0 as i32,
+        UIA_DocumentControlTypeId.0 as i32,
+    ] {
+        assert_eq!(
+            classify_edit_properties(EditProperties {
+                control_type: Some(control_type),
+                has_keyboard_focus: Some(true),
+                is_enabled: Some(true),
+                is_password: Some(false),
+                value_is_read_only: Some(false),
+                text_pattern_is_read_only: Some(false),
+            }),
+            EditClassification::Unavailable,
+            "control type {control_type} should remain unknown until native guards are checked"
+        );
+    }
+}
+
+#[test]
+fn focused_text_and_window_controls_with_lost_focus_are_rejected() {
+    for control_type in [
+        UIA_TextControlTypeId.0 as i32,
+        UIA_WindowControlTypeId.0 as i32,
+    ] {
+        assert_eq!(
+            classify_edit_properties(EditProperties {
+                control_type: Some(control_type),
+                has_keyboard_focus: Some(false),
+                ..editable_properties()
+            }),
+            EditClassification::Ineligible
+        );
+    }
+}
+
+#[test]
+fn read_only_document_is_rejected_even_when_focus_metadata_is_missing() {
+    assert_eq!(
+        classify_edit_properties(EditProperties {
+            control_type: Some(UIA_DocumentControlTypeId.0 as i32),
+            has_keyboard_focus: None,
+            is_enabled: Some(true),
+            is_password: Some(false),
+            value_is_read_only: Some(true),
+            text_pattern_is_read_only: None,
+        }),
+        EditClassification::Ineligible
+    );
+}
+
+#[test]
+fn read_only_document_text_pattern_is_rejected_without_value_pattern() {
+    assert_eq!(
+        classify_edit_properties(EditProperties {
+            control_type: Some(UIA_DocumentControlTypeId.0 as i32),
+            has_keyboard_focus: Some(true),
+            is_enabled: Some(true),
+            is_password: Some(false),
+            value_is_read_only: None,
+            text_pattern_is_read_only: Some(true),
+        }),
+        EditClassification::Ineligible
+    );
+}
+
+#[test]
+fn text_pattern_probe_rejects_read_only_text_document_and_edit_controls() {
+    for control_type in [
+        UIA_TextControlTypeId.0 as i32,
+        UIA_DocumentControlTypeId.0 as i32,
+        UIA_EditControlTypeId.0 as i32,
+    ] {
+        let properties = EditProperties {
+            control_type: Some(control_type),
+            has_keyboard_focus: Some(true),
+            is_enabled: Some(true),
+            is_password: Some(false),
+            value_is_read_only: None,
+            text_pattern_is_read_only: None,
+        };
+        let mut access_count = 0;
+        assert_eq!(
+            classify_edit_properties_with_text_pattern(properties, || {
+                access_count += 1;
+                Some(true)
+            }),
+            EditClassification::Ineligible,
+            "control type {control_type} should reject a read-only TextPattern"
+        );
+        assert_eq!(access_count, 1);
+    }
+}
+
+#[test]
+fn text_pattern_probe_stays_lazy_for_confirmed_edit_and_known_button() {
+    let mut access_count = 0;
+    assert_eq!(
+        classify_edit_properties_with_text_pattern(editable_properties(), || {
+            access_count += 1;
+            Some(true)
+        }),
+        EditClassification::Editable
+    );
+    assert_eq!(access_count, 0);
+
+    assert_eq!(
+        classify_edit_properties_with_text_pattern(
+            EditProperties {
+                control_type: Some(UIA_ButtonControlTypeId.0 as i32),
+                has_keyboard_focus: None,
+                is_enabled: None,
+                is_password: None,
+                value_is_read_only: None,
+                text_pattern_is_read_only: None,
+            },
+            || {
+                access_count += 1;
+                Some(true)
+            }
+        ),
+        EditClassification::Ineligible
+    );
+    assert_eq!(access_count, 0);
+}
+
+#[test]
+fn writable_or_unavailable_text_pattern_keeps_unknown_control_unresolved() {
+    for read_only in [Some(false), None] {
+        let mut access_count = 0;
+        assert_eq!(
+            classify_edit_properties_with_text_pattern(
+                EditProperties {
+                    control_type: Some(UIA_TextControlTypeId.0 as i32),
+                    has_keyboard_focus: Some(true),
+                    is_enabled: Some(true),
+                    is_password: Some(false),
+                    value_is_read_only: None,
+                    text_pattern_is_read_only: None,
+                },
+                || {
+                    access_count += 1;
+                    read_only
+                }
+            ),
+            EditClassification::Unavailable
+        );
+        assert_eq!(access_count, 1);
     }
 }
 

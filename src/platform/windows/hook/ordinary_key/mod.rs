@@ -169,10 +169,7 @@ fn handle_keydown_with_focus(
         (Some(session), Some(observation), Some(elapsed)) => {
             let process_ids = observation.diagnostic_process_ids();
             session.observe(
-                diagnostics::Event::Focus(diagnostics::instrumentation::focus_state(
-                    observation,
-                    runtime.observed_compatibility_epoch.is_some(),
-                )),
+                diagnostics::Event::Focus(diagnostics::instrumentation::focus_state(observation)),
                 process_ids.0,
                 process_ids.1,
                 elapsed,
@@ -352,12 +349,9 @@ fn dispatch_command(runtime: &mut Runtime, context: EngineActionContext, command
     );
     let is_selected_command = runtime::selected_text::conversion_kind(command).is_some();
     let message_parameter = if is_selected_command {
-        if !runtime_compatibility::selection_conversion_allowed(
-            super::super::input::compatibility::is_enabled(),
-            command_focus,
-        ) {
+        if !runtime_compatibility::selection_conversion_allowed(command_focus) {
             runtime.selected_text.cancel();
-            runtime.status = "相容輸入模式不支援選取轉換；未送出文字。".to_owned();
+            runtime.status = "無法確認選取文字欄位；未送出文字。".to_owned();
             None
         } else {
             match runtime.selected_text.begin(

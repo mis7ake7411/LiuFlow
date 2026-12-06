@@ -3,7 +3,6 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
 
 use super::super::{
     input::{
-        compatibility,
         focus::{FocusTarget, current_focus_target},
         game_mode::mode_switch_allowed,
         keyboard::{
@@ -11,7 +10,7 @@ use super::super::{
             modifier_breaks_game_mode_command, reconcile_modifier_state,
         },
     },
-    runtime::{self, compatibility as runtime_compatibility},
+    runtime,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,15 +83,9 @@ pub(super) fn update_hook_modifiers(
     if runtime.game_mode {
         runtime.shift_taps.invalidate_pending();
     }
-    let compatibility_unavailable = runtime_compatibility::should_bypass_unavailable_input(
-        runtime.compatibility_input,
-        runtime.engine.enabled(),
-        compatibility::is_enabled(),
-    );
     shift_tap
         && mode_switch_allowed(runtime.engine.enabled(), runtime.game_mode)
         && runtime.mode_switch.shift_enabled()
-        && !compatibility_unavailable
 }
 
 pub(super) fn handle_ctrl_space(

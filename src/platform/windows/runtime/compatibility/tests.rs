@@ -10,8 +10,7 @@ use super::*;
 #[test]
 fn activation_requires_all_hooks_and_the_same_healthy_mouse_observer() {
     let mut transitions = Vec::new();
-    assert!(apply_preference_with_guards(
-        true,
+    assert!(apply_monitor_with_guards(
         true,
         true,
         true,
@@ -26,8 +25,7 @@ fn activation_requires_all_hooks_and_the_same_healthy_mouse_observer() {
         (true, true, false),
     ] {
         let mut transitions = Vec::new();
-        assert!(!apply_preference_with_guards(
-            true,
+        assert!(!apply_monitor_with_guards(
             engine,
             keyboard,
             focus,
@@ -39,8 +37,7 @@ fn activation_requires_all_hooks_and_the_same_healthy_mouse_observer() {
 
     let observer_healthy = Cell::new(true);
     let mut transitions = Vec::new();
-    assert!(!apply_preference_with_guards(
-        true,
+    assert!(!apply_monitor_with_guards(
         true,
         true,
         true,
@@ -56,11 +53,25 @@ fn activation_requires_all_hooks_and_the_same_healthy_mouse_observer() {
 }
 
 #[test]
+fn guard_arms_when_runtime_requirements_are_met_without_user_opt_in() {
+    let mut transitions = Vec::new();
+
+    assert!(apply_monitor_with_guards(
+        true,
+        true,
+        true,
+        || true,
+        |enabled| transitions.push(enabled),
+    ));
+
+    assert_eq!(transitions, [true]);
+}
+
+#[test]
 fn activation_fails_closed_when_the_mouse_observer_is_already_unhealthy() {
     let mut transitions = Vec::new();
 
-    assert!(!apply_preference_with_guards(
-        true,
+    assert!(!apply_monitor_with_guards(
         true,
         true,
         true,
@@ -72,13 +83,12 @@ fn activation_fails_closed_when_the_mouse_observer_is_already_unhealthy() {
 }
 
 #[test]
-fn applying_a_disabled_preference_turns_monitoring_off_without_checking_observers() {
+fn disabled_engine_turns_monitoring_off_without_checking_observers() {
     let observer_check_called = Cell::new(false);
     let mut transitions = Vec::new();
 
-    assert!(!apply_preference_with_guards(
+    assert!(!apply_monitor_with_guards(
         false,
-        true,
         true,
         true,
         || {
@@ -130,13 +140,12 @@ fn delayed_epoch_notification_keeps_a_fresh_target_and_queue_item() {
 }
 
 #[test]
-fn navigation_and_shortcuts_invalidate_only_an_active_manual_target() {
+fn navigation_and_shortcuts_invalidate_without_target_state() {
     let mut modifiers = KeyModifiers::default();
     for key in [
         VK_TAB, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_HOME, VK_END, VK_PRIOR, VK_NEXT, VK_DELETE,
     ] {
         assert!(should_invalidate_keyboard_event(
-            true,
             true,
             key as u32,
             modifiers,
@@ -144,7 +153,6 @@ fn navigation_and_shortcuts_invalidate_only_an_active_manual_target() {
         ));
         assert!(!should_invalidate_keyboard_event(
             false,
-            true,
             key as u32,
             modifiers,
             ModeSwitchShortcut::ShiftTap,
@@ -153,7 +161,6 @@ fn navigation_and_shortcuts_invalidate_only_an_active_manual_target() {
 
     for key in [VK_LMENU, VK_LWIN] {
         assert!(should_invalidate_keyboard_event(
-            true,
             true,
             key as u32,
             modifiers,
@@ -164,13 +171,11 @@ fn navigation_and_shortcuts_invalidate_only_an_active_manual_target() {
     modifiers.control = true;
     assert!(should_invalidate_keyboard_event(
         true,
-        true,
         b'A' as u32,
         modifiers,
         ModeSwitchShortcut::ShiftTap,
     ));
     assert!(!should_invalidate_keyboard_event(
-        true,
         true,
         VK_SPACE as u32,
         modifiers,
@@ -181,27 +186,23 @@ fn navigation_and_shortcuts_invalidate_only_an_active_manual_target() {
     modifiers.shift = true;
     assert!(should_invalidate_keyboard_event(
         true,
-        true,
         VK_RETURN as u32,
         modifiers,
         ModeSwitchShortcut::ShiftTap,
     ));
     assert!(!should_invalidate_keyboard_event(
         true,
-        true,
         VK_SPACE as u32,
         modifiers,
         ModeSwitchShortcut::ShiftTap,
     ));
     assert!(!should_invalidate_keyboard_event(
-        true,
         false,
         VK_TAB as u32,
         modifiers,
         ModeSwitchShortcut::ShiftTap,
     ));
     assert!(!should_invalidate_keyboard_event(
-        true,
         true,
         VK_BACK as u32,
         KeyModifiers::default(),
@@ -210,39 +211,21 @@ fn navigation_and_shortcuts_invalidate_only_an_active_manual_target() {
 }
 
 #[test]
-fn compatibility_label_reports_preference_runtime_and_field_limits() {
-    assert_eq!(status_label(false, true, false), "相容輸入：關閉");
+fn guard_warning_only_appears_when_input_is_enabled_and_monitoring_is_unavailable() {
+    assert_eq!(guard_warning(false, false), None);
+    assert_eq!(guard_warning(true, true), None);
     assert_eq!(
-        status_label(true, false, false),
-        "相容輸入：已設定，待啟用\n未知欄位無法辨識密碼／唯讀；選取轉換停用"
+        guard_warning(true, false),
+        Some("無法確認自訂欄位的焦點，只能在可辨識的文字欄位組字。")
     );
-    assert_eq!(
-        status_label(true, true, true),
-        "相容輸入：已啟用\n未知欄位無法辨識密碼／唯讀；選取轉換停用"
-    );
-    assert_eq!(
-        status_label(true, true, false).lines().next(),
-        Some("相容輸入：監測不可用")
-    );
-    assert_eq!(short_status(true, true, false), "監測不可用");
 }
 
 #[test]
-fn unavailable_preference_bypasses_input_only_while_engine_is_enabled() {
-    assert!(!should_bypass_unavailable_input(false, true, false));
-    assert!(!should_bypass_unavailable_input(true, false, false));
-    assert!(!should_bypass_unavailable_input(true, true, true));
-    assert!(should_bypass_unavailable_input(true, true, false));
-}
-
-#[test]
-fn selection_commands_require_strict_mode_and_a_strict_target() {
+fn selection_commands_require_a_confirmed_target_regardless_of_guard_state() {
     let strict = crate::platform::windows::input::focus::FocusTarget::win32(1, 2, 3);
     let manual = crate::platform::windows::input::focus::FocusTarget::compatibility(1, 2, 3, 7);
 
-    assert!(selection_conversion_allowed(false, Some(strict)));
-    assert!(!selection_conversion_allowed(true, Some(strict)));
-    assert!(!selection_conversion_allowed(false, Some(manual)));
-    assert!(!selection_conversion_allowed(true, Some(manual)));
-    assert!(!selection_conversion_allowed(true, None));
+    assert!(selection_conversion_allowed(Some(strict)));
+    assert!(!selection_conversion_allowed(Some(manual)));
+    assert!(!selection_conversion_allowed(None));
 }

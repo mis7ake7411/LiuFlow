@@ -166,8 +166,7 @@ fn compatibility_activation_survives_mouse_activity_and_a_held_button() {
     );
 
     let mut enabled = false;
-    let active = crate::platform::windows::runtime::compatibility::apply_preference_with_guards(
-        true,
+    let active = crate::platform::windows::runtime::compatibility::apply_monitor_with_guards(
         true,
         true,
         true,
@@ -192,8 +191,7 @@ fn compatibility_activation_is_disabled_if_mouse_observer_stops_during_publish()
     state.activate();
     let mut enabled = false;
 
-    let active = crate::platform::windows::runtime::compatibility::apply_preference_with_guards(
-        true,
+    let active = crate::platform::windows::runtime::compatibility::apply_monitor_with_guards(
         true,
         true,
         true,
@@ -218,8 +216,7 @@ fn compatibility_activation_is_disabled_if_mouse_worker_exits_during_publish() {
     let mut worker_exit = Some(WorkerExitInvalidation::new(Arc::clone(&state)));
     let mut enabled = false;
 
-    let active = crate::platform::windows::runtime::compatibility::apply_preference_with_guards(
-        true,
+    let active = crate::platform::windows::runtime::compatibility::apply_monitor_with_guards(
         true,
         true,
         true,

@@ -475,9 +475,212 @@ fn compatibility_focus_identity_includes_route_and_activity_epoch() {
 }
 
 #[test]
-fn compatibility_accepts_enabled_unknown_native_focus_and_rejects_protected_fields() {
+fn verified_native_and_uia_targets_remain_epoch_free() {
+    let token = browser_focus::test_element_token(10);
+
+    assert_eq!(FocusTarget::win32(1, 2, 3).compatibility_epoch(), None);
+    assert_eq!(FocusTarget::uia(1, 2, 3, token).compatibility_epoch(), None);
+}
+
+#[test]
+fn fallback_pin_survives_timeout_then_the_same_uia_field_resolves() {
+    let identity = GuardedFocusIdentity::new(1 as HWND, 2 as HWND, 3, 7);
+    let token = browser_focus::test_element_token(10);
+    let mut state = AutomaticFocusRouteState::default();
+    let first_generation = state.begin_observation();
+    assert!(state.retain_identity(first_generation, Some(identity)));
+    let fallback = state
+        .fallback_for_unknown(identity, None, first_generation)
+        .expect("guarded unknown should use the first key");
+
+    let confirmed = FocusTarget::uia(1 as HWND, 2 as HWND, 3, token);
+    let second_generation = state.begin_observation();
+    assert!(state.retain_identity(second_generation, Some(identity)));
     assert_eq!(
-        classify_compatibility_native_route(
+        state.verified_uia_target(identity, confirmed, token, second_generation),
+        Some(fallback)
+    );
+    let third_generation = state.begin_observation();
+    assert!(state.retain_identity(third_generation, Some(identity)));
+    assert_eq!(
+        state.fallback_for_unknown(identity, None, third_generation),
+        Some(fallback)
+    );
+    let fourth_generation = state.begin_observation();
+    assert!(state.retain_identity(fourth_generation, Some(identity)));
+    assert_eq!(
+        state.verified_uia_target(identity, confirmed, token, fourth_generation),
+        Some(fallback)
+    );
+}
+
+#[test]
+fn a_changed_uia_token_retires_the_fallback_pin_and_stale_target() {
+    let identity = GuardedFocusIdentity::new(1 as HWND, 2 as HWND, 3, 7);
+    let first_token = browser_focus::test_element_token(10);
+    let changed_token = browser_focus::test_element_token(11);
+    let mut state = AutomaticFocusRouteState::default();
+    let first_generation = state.begin_observation();
+    assert!(state.retain_identity(first_generation, Some(identity)));
+    let fallback = state
+        .fallback_for_unknown(identity, Some(first_token), first_generation)
+        .expect("guarded unknown should use the first key");
+
+    let changed = FocusTarget::uia(1 as HWND, 2 as HWND, 3, changed_token);
+    let changed_generation = state.begin_observation();
+    assert!(state.retain_identity(changed_generation, Some(identity)));
+    assert_eq!(
+        state.verified_uia_target(identity, changed, changed_token, changed_generation),
+        Some(changed)
+    );
+    assert_ne!(fallback, changed);
+    assert!(!focus_observation_matches(
+        FocusObservation::Editable(changed),
+        Some(fallback)
+    ));
+    let timeout_generation = state.begin_observation();
+    assert!(state.retain_identity(timeout_generation, Some(identity)));
+    assert_eq!(
+        state.fallback_for_unknown(identity, None, timeout_generation),
+        None
+    );
+}
+
+#[test]
+fn protected_uia_result_blocks_timeout_fallback_until_focus_or_epoch_changes() {
+    let identity = GuardedFocusIdentity::new(1 as HWND, 2 as HWND, 3, 7);
+    let changed_focus = GuardedFocusIdentity::new(1 as HWND, 4 as HWND, 3, 7);
+    let changed_epoch = GuardedFocusIdentity::new(1 as HWND, 2 as HWND, 3, 8);
+    let token = browser_focus::test_element_token(10);
+    let mut state = AutomaticFocusRouteState::default();
+
+    let denied_generation = state.begin_observation();
+    state.deny(identity, Some(token), denied_generation);
+    let denied_timeout_generation = state.begin_observation();
+    assert_eq!(
+        state.fallback_for_unknown(identity, None, denied_timeout_generation),
+        None
+    );
+    let changed_focus_generation = state.begin_observation();
+    let next_focus = state
+        .fallback_for_unknown(changed_focus, None, changed_focus_generation)
+        .expect("a new native focus should get a fresh route");
+    let changed_epoch_generation = state.begin_observation();
+    let next_epoch = state
+        .fallback_for_unknown(changed_epoch, None, changed_epoch_generation)
+        .expect("a new activity epoch should get a fresh route");
+    assert_ne!(next_focus, next_epoch);
+}
+
+#[test]
+fn a_focus_or_epoch_change_gets_a_new_fallback_target() {
+    let identity = GuardedFocusIdentity::new(1 as HWND, 2 as HWND, 3, 7);
+    let changed_focus = GuardedFocusIdentity::new(1 as HWND, 4 as HWND, 3, 7);
+    let changed_epoch = GuardedFocusIdentity::new(1 as HWND, 2 as HWND, 3, 8);
+    let token = browser_focus::test_element_token(10);
+    let mut state = AutomaticFocusRouteState::default();
+    let first_generation = state.begin_observation();
+    let original = state
+        .fallback_for_unknown(identity, Some(token), first_generation)
+        .expect("first focus should get a guarded route");
+
+    let changed_focus_generation = state.begin_observation();
+    let next_focus = state
+        .fallback_for_unknown(changed_focus, None, changed_focus_generation)
+        .expect("a new native focus should get a fresh route");
+    assert_ne!(original, next_focus);
+
+    let changed_epoch_generation = state.begin_observation();
+    let next_epoch = state
+        .fallback_for_unknown(changed_epoch, None, changed_epoch_generation)
+        .expect("a new activity epoch should get a fresh route");
+    assert_ne!(next_focus, next_epoch);
+}
+
+#[test]
+fn a_confirmed_uia_target_does_not_downgrade_to_a_native_fallback_on_timeout() {
+    let identity = GuardedFocusIdentity::new(1 as HWND, 2 as HWND, 3, 7);
+    let token = browser_focus::test_element_token(10);
+    let confirmed = FocusTarget::uia(1 as HWND, 2 as HWND, 3, token);
+    let mut state = AutomaticFocusRouteState::default();
+    let confirmed_generation = state.begin_observation();
+
+    assert_eq!(
+        state.verified_uia_target(identity, confirmed, token, confirmed_generation),
+        Some(confirmed)
+    );
+    let timeout_generation = state.begin_observation();
+    assert_eq!(
+        state.fallback_for_unknown(identity, None, timeout_generation),
+        None
+    );
+}
+
+#[test]
+fn a_stale_matching_recheck_reuses_the_current_fallback_decision() {
+    let identity = GuardedFocusIdentity::new(1 as HWND, 2 as HWND, 3, 7);
+    let token = browser_focus::test_element_token(10);
+    let mut state = AutomaticFocusRouteState::default();
+    let first_generation = state.begin_observation();
+    assert!(state.retain_identity(first_generation, Some(identity)));
+    let fallback = state
+        .fallback_for_unknown(identity, Some(token), first_generation)
+        .expect("initial unknown target should route on the first key");
+
+    let current_generation = state.begin_observation();
+    assert!(state.retain_identity(current_generation, Some(identity)));
+    assert_eq!(
+        state.fallback_for_unknown(identity, Some(token), current_generation),
+        Some(fallback)
+    );
+    assert_eq!(
+        state.fallback_for_unknown(identity, None, first_generation),
+        Some(fallback)
+    );
+
+    let strict_target = FocusTarget::uia(1 as HWND, 2 as HWND, 3, token);
+    assert_eq!(
+        state.verified_uia_target(identity, strict_target, token, first_generation),
+        Some(fallback)
+    );
+}
+
+#[test]
+fn a_stale_unknown_result_cannot_resurrect_a_retired_fallback_pin() {
+    let identity = GuardedFocusIdentity::new(1 as HWND, 2 as HWND, 3, 7);
+    let older_token = browser_focus::test_element_token(10);
+    let current_token = browser_focus::test_element_token(11);
+    let mut state = AutomaticFocusRouteState::default();
+    let older_generation = state.begin_observation();
+    let current_generation = state.begin_observation();
+    assert!(state.retain_identity(current_generation, Some(identity)));
+    let current_target = FocusTarget::uia(1 as HWND, 2 as HWND, 3, current_token);
+    assert_eq!(
+        state.verified_uia_target(identity, current_target, current_token, current_generation),
+        Some(current_target)
+    );
+
+    assert_eq!(
+        state.fallback_for_unknown(identity, Some(older_token), older_generation),
+        None
+    );
+    assert_eq!(
+        state.fallback_for_unknown(identity, None, current_generation),
+        None
+    );
+    assert_eq!(
+        state.memory,
+        Some(AutomaticFocusRouteMemory::ConfirmedUia {
+            identity,
+            token: current_token,
+        })
+    );
+}
+
+#[test]
+fn guarded_fallback_accepts_unknown_native_focus_only_with_healthy_identity() {
+    assert_eq!(
+        classify_guarded_fallback_native_route(
             10,
             10,
             true,
@@ -485,14 +688,14 @@ fn compatibility_accepts_enabled_unknown_native_focus_and_rejects_protected_fiel
             Some(0),
             Some(true)
         ),
-        Win32EditRoute::Editable
+        GuardedFallbackRoute::Eligible
     );
     assert_eq!(
-        classify_compatibility_native_route(10, 10, true, Some("Edit"), Some(0x20), Some(true)),
-        Win32EditRoute::Ineligible
+        classify_guarded_fallback_native_route(10, 10, true, Some("Edit"), Some(0x20), Some(true)),
+        GuardedFallbackRoute::Ineligible
     );
     assert_eq!(
-        classify_compatibility_native_route(
+        classify_guarded_fallback_native_route(
             10,
             10,
             true,
@@ -500,14 +703,21 @@ fn compatibility_accepts_enabled_unknown_native_focus_and_rejects_protected_fiel
             Some(0x0800),
             Some(true),
         ),
-        Win32EditRoute::Ineligible
+        GuardedFallbackRoute::Ineligible
     );
     assert_eq!(
-        classify_compatibility_native_route(10, 10, true, Some("Scintilla"), Some(0), Some(false)),
-        Win32EditRoute::Ineligible
+        classify_guarded_fallback_native_route(
+            10,
+            10,
+            true,
+            Some("Scintilla"),
+            Some(0),
+            Some(false),
+        ),
+        GuardedFallbackRoute::Ineligible
     );
     assert_eq!(
-        classify_compatibility_native_route(
+        classify_guarded_fallback_native_route(
             10,
             10,
             true,
@@ -515,18 +725,63 @@ fn compatibility_accepts_enabled_unknown_native_focus_and_rejects_protected_fiel
             Some(0),
             Some(false)
         ),
-        Win32EditRoute::Ineligible
+        GuardedFallbackRoute::Ineligible
     );
     assert_eq!(
-        classify_compatibility_native_route(10, 10, true, Some("VendorCanvas"), Some(0), None),
-        Win32EditRoute::Unavailable
+        classify_guarded_fallback_native_route(10, 10, true, Some("VendorCanvas"), Some(0), None),
+        GuardedFallbackRoute::Unavailable
     );
+}
+
+#[test]
+fn compatibility_fallback_rejects_known_native_noneditable_controls() {
+    for class_name in ["Button", "Static", "ComboBox", "ListBox", "SysListView32"] {
+        assert_eq!(
+            classify_guarded_fallback_native_route(
+                10,
+                10,
+                true,
+                Some(class_name),
+                Some(0),
+                Some(true),
+            ),
+            GuardedFallbackRoute::Ineligible,
+            "native class {class_name} must not enter automatic fallback"
+        );
+    }
+}
+
+#[test]
+fn native_password_readonly_disabled_and_button_guards_override_uia_positive_results() {
+    assert_eq!(
+        classify_focus_process_route(10, 20, true),
+        FocusProcessRoute::UseUia,
+        "hosted child controls still reach the native protection check"
+    );
+
+    for (class_name, style, enabled) in [
+        ("Button", 0, true),
+        ("Static", 0, true),
+        ("Edit", 0x20, true),
+        ("RichEdit20W", 0x0800, true),
+        ("Edit", 0x4000_0000, false),
+    ] {
+        assert!(
+            native_focus_is_protected(class_name, style, enabled),
+            "native {class_name} style {style:#x} enabled={enabled} must remain pass-through"
+        );
+    }
+
+    for class_name in ["TermControl", "SunAwtFrame", "Chrome_RenderWidgetHostHWND"] {
+        assert!(!native_focus_is_protected(class_name, 0, true));
+    }
+    assert!(!native_focus_is_protected("ComboBox", 0, true));
 }
 
 #[test]
 fn compatibility_route_accepts_a_foreground_child_from_another_process() {
     assert_eq!(
-        classify_compatibility_native_route(
+        classify_guarded_fallback_native_route(
             10,
             20,
             true,
@@ -534,14 +789,14 @@ fn compatibility_route_accepts_a_foreground_child_from_another_process() {
             Some(0),
             Some(true),
         ),
-        Win32EditRoute::Editable
+        GuardedFallbackRoute::Eligible
     );
 }
 
 #[test]
 fn compatibility_route_rejects_an_unrelated_foreign_process_focus() {
     assert_eq!(
-        classify_compatibility_native_route(
+        classify_guarded_fallback_native_route(
             10,
             20,
             false,
@@ -549,8 +804,31 @@ fn compatibility_route_rejects_an_unrelated_foreign_process_focus() {
             Some(0),
             Some(true),
         ),
-        Win32EditRoute::Unavailable
+        GuardedFallbackRoute::Unavailable
     );
+}
+
+#[test]
+fn guarded_fallback_rejects_missing_native_identity_or_focus_classification() {
+    for (foreground_pid, focused_pid, belongs, class_name, enabled) in [
+        (0, 10, true, Some("TermControl"), Some(true)),
+        (10, 0, true, Some("TermControl"), Some(true)),
+        (10, 10, false, Some("TermControl"), Some(true)),
+        (10, 10, true, None, Some(true)),
+        (10, 10, true, Some("TermControl"), None),
+    ] {
+        assert_eq!(
+            classify_guarded_fallback_native_route(
+                foreground_pid,
+                focused_pid,
+                belongs,
+                class_name,
+                Some(0),
+                enabled,
+            ),
+            GuardedFallbackRoute::Unavailable
+        );
+    }
 }
 
 #[test]

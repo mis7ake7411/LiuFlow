@@ -8,18 +8,16 @@ use crate::platform::windows::input::{
     keyboard::{KeyModifiers, is_modifier_key},
 };
 
-use super::{ModeSwitchShortcut, Runtime, clear_pending_commits};
+use super::{ModeSwitchShortcut, Runtime};
 
-pub(in crate::platform::windows) fn apply_preference_with_guards(
-    preference_enabled: bool,
+pub(in crate::platform::windows) fn apply_monitor_with_guards(
     engine_enabled: bool,
     keyboard_hook_installed: bool,
     focus_hook_installed: bool,
     mut mouse_observer_is_healthy: impl FnMut() -> bool,
     mut set_enabled: impl FnMut(bool),
 ) -> bool {
-    if !preference_enabled
-        || !engine_enabled
+    if !engine_enabled
         || !keyboard_hook_installed
         || !focus_hook_installed
         || !mouse_observer_is_healthy()
@@ -51,19 +49,10 @@ pub(in crate::platform::windows) fn epoch_changed(
     observed_epoch != current_epoch
 }
 
-pub(in crate::platform::windows) fn should_bypass_unavailable_input(
-    preference_enabled: bool,
-    engine_enabled: bool,
-    compatibility_active: bool,
-) -> bool {
-    preference_enabled && engine_enabled && !compatibility_active
-}
-
 pub(in crate::platform::windows) fn selection_conversion_allowed(
-    compatibility_active: bool,
     target: Option<super::FocusTarget>,
 ) -> bool {
-    !compatibility_active && target.is_none_or(|target| target.compatibility_epoch().is_none())
+    target.is_some_and(|target| target.compatibility_epoch().is_none())
 }
 
 fn retain_current_targets<T>(
@@ -75,13 +64,12 @@ fn retain_current_targets<T>(
 }
 
 pub(in crate::platform::windows) fn should_invalidate_keyboard_event(
-    compatibility_active: bool,
     is_down: bool,
     virtual_key: u32,
     modifiers: KeyModifiers,
     mode_switch: ModeSwitchShortcut,
 ) -> bool {
-    if !compatibility_active || !is_down {
+    if !is_down {
         return false;
     }
 
@@ -127,89 +115,51 @@ pub(in crate::platform::windows) fn should_invalidate_keyboard_event(
 
 pub(in crate::platform::windows) fn cancel_for_navigation(
     runtime: &mut Runtime,
-    compatibility_active: bool,
     is_down: bool,
     virtual_key: u32,
     modifiers: KeyModifiers,
 ) -> bool {
-    if !should_invalidate_keyboard_event(
-        compatibility_active,
-        is_down,
-        virtual_key,
-        modifiers,
-        runtime.mode_switch,
-    ) {
+    if !should_invalidate_keyboard_event(is_down, virtual_key, modifiers, runtime.mode_switch) {
         return false;
     }
 
-    input_compatibility::record_activity();
+    if input_compatibility::is_enabled() {
+        input_compatibility::record_activity();
+    }
     cancel_navigation_state(runtime, input_compatibility::capture_epoch())
 }
 
 pub(super) fn cancel_navigation_state(runtime: &mut Runtime, current_epoch: Option<u64>) -> bool {
-    let had_manual_target = runtime
+    let had_fallback_target = runtime
         .target
         .is_some_and(|target| target.compatibility_epoch().is_some());
-    let had_untracked_composition = runtime.target.is_none() && runtime.engine.code().is_some();
-    let changed = synchronize_epoch_for(runtime, current_epoch);
-    if had_manual_target || had_untracked_composition {
-        let enabled = runtime.engine.enabled();
-        runtime.engine.set_enabled(enabled);
-        runtime.target = None;
+    let removed_fallback = runtime
+        .pending_commits
+        .retain_targets(|target| target.compatibility_epoch().is_none());
+    let cancelled_fallback_send = runtime
+        .send_queue
+        .retain_target(|target| target.compatibility_epoch().is_none());
+    synchronize_epoch_for(runtime, current_epoch);
+    if had_fallback_target {
+        if runtime.target.is_some() {
+            let enabled = runtime.engine.enabled();
+            runtime.engine.set_enabled(enabled);
+            runtime.target = None;
+        }
         runtime.selected_text.cancel();
     }
-    runtime.status = "目標程式正在導覽；相容組字與待送內容已取消。".to_owned();
-    changed || had_manual_target || had_untracked_composition
-}
-
-pub(in crate::platform::windows) fn short_status(
-    preference_enabled: bool,
-    engine_enabled: bool,
-    compatibility_active: bool,
-) -> &'static str {
-    if !preference_enabled {
-        "關閉"
-    } else if !engine_enabled {
-        "待啟用"
-    } else if compatibility_active {
-        "已啟用"
-    } else {
-        "監測不可用"
+    if had_fallback_target || removed_fallback > 0 || cancelled_fallback_send {
+        runtime.status = if had_fallback_target {
+            "自訂欄位焦點已變更；該欄位的組字與待送文字已取消。".to_owned()
+        } else {
+            "焦點已變更；自訂欄位的待送文字已取消。".to_owned()
+        };
     }
+    removed_fallback > 0 || had_fallback_target || cancelled_fallback_send
 }
 
-pub(in crate::platform::windows) fn status_label(
-    preference_enabled: bool,
-    engine_enabled: bool,
-    compatibility_active: bool,
-) -> String {
-    let state = if preference_enabled && !engine_enabled {
-        "已設定，待啟用"
-    } else {
-        short_status(preference_enabled, engine_enabled, compatibility_active)
-    };
-    let first_line = format!("相容輸入：{state}");
-    if preference_enabled {
-        format!("{first_line}\n未知欄位無法辨識密碼／唯讀；選取轉換停用")
-    } else {
-        first_line
-    }
-}
-
-pub(in crate::platform::windows) fn toggle_preference_state(runtime: &mut Runtime) {
-    runtime.compatibility_input = !runtime.compatibility_input;
-    let enabled = runtime.engine.enabled();
-    runtime.engine.set_enabled(enabled);
-    runtime.target = None;
-    runtime.focus_passthrough.reset();
-    clear_pending_commits(runtime);
-    runtime.game_mode_commands.reset();
-    runtime.shift_taps.invalidate_pending();
-}
-
-pub(in crate::platform::windows) fn apply_preference(runtime: &mut Runtime) -> bool {
-    let active = apply_preference_with_guards(
-        runtime.compatibility_input,
+pub(in crate::platform::windows) fn update_guard_monitor(runtime: &mut Runtime) -> bool {
+    let active = apply_monitor_with_guards(
         runtime.engine.enabled(),
         runtime.hook != 0,
         runtime.focus_event_hook.is_installed(),
@@ -218,6 +168,11 @@ pub(in crate::platform::windows) fn apply_preference(runtime: &mut Runtime) -> b
     );
     synchronize_epoch(runtime);
     active && input_compatibility::is_enabled()
+}
+
+pub(super) fn guard_warning(engine_enabled: bool, guard_active: bool) -> Option<&'static str> {
+    (engine_enabled && !guard_active)
+        .then_some("無法確認自訂欄位的焦點，只能在可辨識的文字欄位組字。")
 }
 
 pub(in crate::platform::windows) fn disable(runtime: &mut Runtime) {
@@ -256,7 +211,7 @@ pub(super) fn synchronize_epoch_for(runtime: &mut Runtime, current_epoch: Option
     let cancelled_active = runtime.send_queue.retain_target(|target| {
         target_epoch_is_current(target.compatibility_epoch(), current_epoch)
     });
-    changed || stale_target || removed > 0 || cancelled_active
+    stale_target || removed > 0 || cancelled_active
 }
 
 #[cfg(test)]

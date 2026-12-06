@@ -1,4 +1,4 @@
 /.tools/
 /docs/
 /.idea/
-/target/
+target/
