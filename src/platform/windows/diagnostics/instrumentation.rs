@@ -5,29 +5,19 @@ use crate::platform::windows::{
     send_text::{PreparationError, SendError},
 };
 
-pub(in crate::platform::windows) fn focus_state(
-    observation: FocusObservation,
-    compatibility_mode: bool,
-) -> FocusState {
-    let compatibility = match observation {
-        FocusObservation::Editable(target) | FocusObservation::Ineligible(target) => {
-            target.compatibility_epoch().is_some()
+pub(in crate::platform::windows) fn focus_state(observation: FocusObservation) -> FocusState {
+    match observation {
+        FocusObservation::Editable(target) if target.compatibility_epoch().is_some() => {
+            FocusState::CompatibilityEditable
         }
-        FocusObservation::Unavailable { .. }
-        | FocusObservation::Timeout { .. }
-        | FocusObservation::NoTarget { .. } => compatibility_mode,
-    };
-    match (compatibility, observation) {
-        (false, FocusObservation::Editable(_)) => FocusState::StrictEditable,
-        (false, FocusObservation::Ineligible(_)) => FocusState::StrictIneligible,
-        (false, FocusObservation::Unavailable { .. }) => FocusState::StrictUnavailable,
-        (false, FocusObservation::Timeout { .. }) => FocusState::StrictTimeout,
-        (false, FocusObservation::NoTarget { .. }) => FocusState::StrictNoTarget,
-        (true, FocusObservation::Editable(_)) => FocusState::CompatibilityEditable,
-        (true, FocusObservation::Ineligible(_)) => FocusState::CompatibilityIneligible,
-        (true, FocusObservation::Unavailable { .. }) => FocusState::CompatibilityUnavailable,
-        (true, FocusObservation::Timeout { .. }) => FocusState::CompatibilityTimeout,
-        (true, FocusObservation::NoTarget { .. }) => FocusState::CompatibilityNoTarget,
+        FocusObservation::Editable(_) => FocusState::StrictEditable,
+        FocusObservation::Ineligible(target) if target.compatibility_epoch().is_some() => {
+            FocusState::CompatibilityIneligible
+        }
+        FocusObservation::Ineligible(_) => FocusState::StrictIneligible,
+        FocusObservation::Unavailable { .. } => FocusState::StrictUnavailable,
+        FocusObservation::Timeout { .. } => FocusState::StrictTimeout,
+        FocusObservation::NoTarget { .. } => FocusState::StrictNoTarget,
     }
 }
 

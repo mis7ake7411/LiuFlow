@@ -151,6 +151,36 @@ fn stale_worker_result_cannot_clear_commits_for_the_new_target() {
 }
 
 #[test]
+fn navigation_cancels_fallback_send_while_strict_composition_remains_active() {
+    let mut runtime = test_runtime();
+    runtime.observed_compatibility_epoch = Some(7);
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    let strict = FocusTarget::win32(1, 2, 3);
+    let fallback = FocusTarget::compatibility(1, 2, 3, 7);
+    runtime.target = Some(strict);
+
+    let (_completion_sender, completion_receiver) = mpsc::channel::<worker::Completion>();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    runtime.send_queue.active = Some(ActiveSend {
+        id: 1,
+        target: fallback,
+        cancelled: Arc::clone(&cancelled),
+        receiver: completion_receiver,
+    });
+
+    assert!(super::super::compatibility::cancel_navigation_state(
+        &mut runtime,
+        Some(8),
+    ));
+
+    assert!(cancelled.load(Ordering::Acquire));
+    assert!(runtime.send_queue.is_active());
+    assert_eq!(runtime.engine.code(), Some("a"));
+    assert_eq!(runtime.target, Some(strict));
+}
+
+#[test]
 fn selection_waits_for_older_text_and_rechecks_the_ticket_before_reading() {
     let _guard = RuntimeGuard;
     let mut runtime = test_runtime();

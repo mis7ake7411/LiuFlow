@@ -6,10 +6,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{RUNTIME, Runtime, refresh_window, wide};
-use crate::platform::windows::{
-    diagnostics::{Event, FinishReport, ModeState, Session},
-    input::compatibility,
-};
+use crate::platform::windows::diagnostics::{Event, FinishReport, ModeState, Session};
 
 struct Notice {
     message: String,
@@ -125,13 +122,6 @@ pub(super) fn observe_modes(runtime: &mut Runtime) {
             ModeState::Locked
         } else {
             ModeState::Unlocked
-        },
-        if !runtime.compatibility_input {
-            ModeState::CompatibilityOff
-        } else if compatibility::is_enabled() {
-            ModeState::CompatibilityOn
-        } else {
-            ModeState::CompatibilityUnavailable
         },
     ];
     let previous = runtime.last_diagnostic_modes.replace(modes);

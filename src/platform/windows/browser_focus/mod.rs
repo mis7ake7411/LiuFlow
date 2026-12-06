@@ -8,9 +8,12 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, UIA_ComboBoxControlTypeId, UIA_EditControlTypeId,
-    UIA_ValuePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+    IUIAutomationTreeWalker, IUIAutomationValuePattern, UIA_AppBarControlTypeId,
+    UIA_ButtonControlTypeId, UIA_ComboBoxControlTypeId, UIA_CustomControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_IsReadOnlyAttributeId,
+    UIA_PaneControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
+    UIA_WindowControlTypeId,
 };
 use windows_sys::Win32::Foundation::HWND;
 
@@ -24,7 +27,13 @@ const MAX_CACHED_ELEMENTS: usize = 64;
 const MAX_ANCESTRY_DEPTH: usize = 64;
 const PROBE_REPLY_TIMEOUT: Duration = Duration::from_millis(25);
 const WORKER_START_TIMEOUT: Duration = Duration::from_millis(500);
-
+const GUARDED_UNKNOWN_CONTROL_TYPES: &[i32] = &[
+    UIA_TextControlTypeId.0 as i32,
+    UIA_CustomControlTypeId.0 as i32,
+    UIA_DocumentControlTypeId.0 as i32,
+    UIA_WindowControlTypeId.0 as i32,
+    UIA_PaneControlTypeId.0 as i32,
+];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ElementToken(u64);
 
@@ -37,6 +46,7 @@ pub(super) const fn test_element_token(value: u64) -> ElementToken {
 pub(super) enum ProbeResult {
     Editable(ElementToken),
     Ineligible(ElementToken),
+    Unknown(ElementToken),
     Unavailable,
     Timeout,
 }
@@ -48,6 +58,7 @@ struct EditProperties {
     is_enabled: Option<bool>,
     is_password: Option<bool>,
     value_is_read_only: Option<bool>,
+    text_pattern_is_read_only: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,38 +69,71 @@ enum EditClassification {
 }
 
 fn classify_edit_properties(properties: EditProperties) -> EditClassification {
-    let (
-        Some(control_type),
-        Some(has_keyboard_focus),
-        Some(is_enabled),
-        Some(is_password),
-        Some(value_is_read_only),
-    ) = (
-        properties.control_type,
-        properties.has_keyboard_focus,
-        properties.is_enabled,
-        properties.is_password,
-        properties.value_is_read_only,
-    )
-    else {
+    if properties.has_keyboard_focus == Some(false)
+        || properties.is_enabled == Some(false)
+        || properties.is_password == Some(true)
+        || properties.value_is_read_only == Some(true)
+        || properties.text_pattern_is_read_only == Some(true)
+    {
+        return EditClassification::Ineligible;
+    }
+
+    let Some(control_type) = properties.control_type else {
         return EditClassification::Unavailable;
     };
+    if is_supported_value_edit_control_type(control_type) {
+        return match (
+            properties.has_keyboard_focus,
+            properties.is_enabled,
+            properties.is_password,
+            properties.value_is_read_only,
+        ) {
+            (Some(true), Some(true), Some(false), Some(false)) => EditClassification::Editable,
+            _ => EditClassification::Unavailable,
+        };
+    }
 
-    if is_supported_value_edit_control_type(control_type)
-        && has_keyboard_focus
-        && is_enabled
-        && !is_password
-        && !value_is_read_only
-    {
-        EditClassification::Editable
+    if is_guarded_unknown_control_type(control_type) {
+        EditClassification::Unavailable
     } else {
         EditClassification::Ineligible
+    }
+}
+
+fn classify_edit_properties_with_text_pattern(
+    mut properties: EditProperties,
+    read_text_pattern_is_read_only: impl FnOnce() -> Option<bool>,
+) -> EditClassification {
+    match classify_edit_properties(properties) {
+        EditClassification::Editable => EditClassification::Editable,
+        EditClassification::Ineligible => EditClassification::Ineligible,
+        EditClassification::Unavailable => {
+            properties.text_pattern_is_read_only = read_text_pattern_is_read_only();
+            classify_edit_properties(properties)
+        }
     }
 }
 
 fn is_supported_value_edit_control_type(control_type: i32) -> bool {
     control_type == UIA_EditControlTypeId.0 as i32
         || control_type == UIA_ComboBoxControlTypeId.0 as i32
+}
+
+fn is_guarded_unknown_control_type(control_type: i32) -> bool {
+    // Text and container controls are also used for focused terminal/editor
+    // surfaces, so they need the native focus guard before they can be editable.
+    GUARDED_UNKNOWN_CONTROL_TYPES.contains(&control_type)
+        || !(UIA_ButtonControlTypeId.0 as i32..=UIA_AppBarControlTypeId.0 as i32)
+            .contains(&control_type)
+}
+
+fn text_pattern_is_read_only(focused: &IUIAutomationElement) -> Option<bool> {
+    let pattern =
+        unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+            .ok()?;
+    let range = unsafe { pattern.DocumentRange() }.ok()?;
+    let value = unsafe { range.GetAttributeValue(UIA_IsReadOnlyAttributeId) }.ok()?;
+    selection::VariantGuard(value).as_bool()
 }
 
 struct TokenRegistry<E> {
@@ -320,12 +364,9 @@ fn probe_one(
         Err(()) => return ProbeResult::Unavailable,
     }
 
-    let Ok(control_type) = (unsafe { focused.CurrentControlType() }) else {
-        return ProbeResult::Unavailable;
-    };
-    if !is_supported_value_edit_control_type(control_type.0 as i32) {
-        return ProbeResult::Ineligible(token);
-    }
+    let control_type = unsafe { focused.CurrentControlType() }
+        .ok()
+        .map(|value| value.0 as i32);
 
     let has_keyboard_focus = unsafe { focused.CurrentHasKeyboardFocus() }
         .ok()
@@ -341,17 +382,20 @@ fn probe_one(
             .and_then(|pattern| unsafe { pattern.CurrentIsReadOnly() })
             .ok()
             .map(|value| value.0 != 0);
-
-    match classify_edit_properties(EditProperties {
-        control_type: Some(control_type.0 as i32),
-        has_keyboard_focus,
-        is_enabled,
-        is_password,
-        value_is_read_only,
-    }) {
+    match classify_edit_properties_with_text_pattern(
+        EditProperties {
+            control_type,
+            has_keyboard_focus,
+            is_enabled,
+            is_password,
+            value_is_read_only,
+            text_pattern_is_read_only: None,
+        },
+        || text_pattern_is_read_only(&focused),
+    ) {
         EditClassification::Editable => ProbeResult::Editable(token),
         EditClassification::Ineligible => ProbeResult::Ineligible(token),
-        EditClassification::Unavailable => ProbeResult::Unavailable,
+        EditClassification::Unavailable => ProbeResult::Unknown(token),
     }
 }
 

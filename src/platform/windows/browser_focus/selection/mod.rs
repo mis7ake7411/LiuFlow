@@ -608,10 +608,10 @@ fn read_only_attribute(
     Ok(is_read_only)
 }
 
-struct VariantGuard(VARIANT);
+pub(super) struct VariantGuard(pub(super) VARIANT);
 
 impl VariantGuard {
-    fn as_bool(&self) -> Option<bool> {
+    pub(super) fn as_bool(&self) -> Option<bool> {
         let fields = unsafe {
             let value = &self.0.Anonymous.Anonymous;
             &*(value as *const std::mem::ManuallyDrop<VARIANT_0_0> as *const VARIANT_0_0)

@@ -9,11 +9,11 @@ use liuflow::core::{
 use std::{
     fs,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LSHIFT;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LSHIFT, VK_TAB};
 
 #[test]
 fn foreground_diagnostics_classify_only_the_observed_policy_decision() {
@@ -89,7 +89,6 @@ pub(in crate::platform::windows) fn test_runtime() -> Runtime {
         executable_path: PathBuf::new(),
         dictionary_path: PathBuf::new(),
         startup_mode: Mode::Chinese,
-        compatibility_input: false,
         observed_compatibility_epoch: None,
         display_options: candidate::DisplayOptions::default(),
         allow_width_switch: true,
@@ -171,23 +170,20 @@ fn failed_tray_readd_reveals_only_a_hidden_control_window() {
 }
 
 #[test]
-fn tray_readd_failure_preserves_manual_input_state() {
+fn tray_readd_failure_preserves_engine_state() {
     for enabled in [false, true] {
         let mut runtime = test_runtime();
         runtime.engine.set_enabled(enabled);
         runtime.engine.toggle_mode();
         runtime.engine.set_mixed_input(true);
-        runtime.compatibility_input = true;
         let mode = runtime.engine.mode();
         let mixed_input = runtime.engine.mixed_input();
-        let compatibility_input = runtime.compatibility_input;
 
         assert!(!record_tray_update_result(&mut runtime, true, Err(5)));
 
         assert_eq!(runtime.engine.enabled(), enabled);
         assert_eq!(runtime.engine.mode(), mode);
         assert_eq!(runtime.engine.mixed_input(), mixed_input);
-        assert_eq!(runtime.compatibility_input, compatibility_input);
         assert!(runtime.tray_status.is_some());
     }
 }
@@ -298,78 +294,6 @@ fn compatibility_epoch_change_resets_gestures_without_composition_but_delayed_no
 }
 
 #[test]
-fn compatibility_toggle_clears_transient_state_and_preserves_preference_mode_and_keyups() {
-    let mut runtime = test_runtime();
-    runtime.engine.set_enabled(true);
-    runtime.engine.set_output_script(OutputScript::Simplified);
-    runtime.engine.set_mixed_input(true);
-    runtime.character_width = CharacterWidth::Full;
-    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
-    let target = FocusTarget::compatibility(1, 2, 3, 7);
-    runtime.target = Some(target);
-    runtime
-        .pending_commits
-        .enqueue(
-            PendingCommit {
-                target,
-                text: "待送文字".to_owned(),
-            },
-            || Ok(()),
-        )
-        .unwrap();
-    let selected_cancelled = seed_selected_operation(&mut runtime);
-    assert!(
-        !runtime
-            .shift_taps
-            .update(VK_LSHIFT, true, 10, &mut runtime.modifier_keys_down,)
-    );
-    assert!(runtime.game_mode_commands.begin_lock_suffix(
-        1,
-        Some(target),
-        Key::Character('l'),
-        b'L' as u16,
-    ));
-    assert_eq!(
-        runtime.ctrl_space_keys.update(true, true, true),
-        crate::platform::windows::input::keyboard::CtrlSpaceAction::ToggleMode
-    );
-    runtime.command_key_repeat.begin(b'B' as usize);
-    runtime.swallowed_keys[b'A' as usize] = true;
-    runtime.focus_passthrough.block_after_passthrough(
-        crate::platform::windows::input::focus::FocusObservation::Unavailable { foreground: 1 },
-        10,
-    );
-
-    compatibility::toggle_preference_state(&mut runtime);
-
-    assert!(runtime.compatibility_input);
-    assert!(runtime.engine.enabled());
-    assert_eq!(runtime.engine.mode(), Mode::Chinese);
-    assert_eq!(runtime.engine.output_script(), OutputScript::Simplified);
-    assert!(runtime.engine.mixed_input());
-    assert_eq!(runtime.character_width, CharacterWidth::Full);
-    assert_eq!(runtime.engine.code(), None);
-    assert_eq!(runtime.target, None);
-    assert!(runtime.pending_commits.pop_front().is_none());
-    assert!(selected_cancelled.load(Ordering::Acquire));
-    assert!(!runtime.game_mode_commands.is_lock_pending());
-    assert!(
-        !runtime
-            .shift_taps
-            .update(VK_LSHIFT, false, 20, &mut runtime.modifier_keys_down,)
-    );
-    assert!(runtime.command_key_repeat.release(b'B' as usize));
-    assert!(runtime.swallowed_keys[b'A' as usize]);
-    assert_eq!(
-        runtime.ctrl_space_keys.update(false, false, false),
-        crate::platform::windows::input::keyboard::CtrlSpaceAction::Consume
-    );
-    assert!(!runtime.focus_passthrough.must_pass_through(
-        crate::platform::windows::input::focus::FocusObservation::Unavailable { foreground: 1 }
-    ));
-}
-
-#[test]
 fn compatibility_navigation_cancels_manual_composition_but_preserves_strict_input() {
     for (target, expected_cancel) in [
         (FocusTarget::compatibility(1, 2, 3, 7), true),
@@ -403,6 +327,141 @@ fn compatibility_navigation_cancels_manual_composition_but_preserves_strict_inpu
             assert!(runtime.pending_commits.pop_front().is_some());
             assert!(!selected_cancelled.load(Ordering::Acquire));
         }
+    }
+}
+
+#[test]
+fn navigation_leaves_strict_composition_and_status_untouched() {
+    let _monitor_lock = COMPATIBILITY_MONITOR_TEST_LOCK.lock().unwrap();
+    let _monitor = CompatibilityMonitorRestore::activate();
+    let epoch = crate::platform::windows::input::compatibility::capture_epoch().unwrap();
+    let mut runtime = test_runtime();
+    runtime.observed_compatibility_epoch = Some(epoch);
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    let strict = FocusTarget::win32(1, 2, 3);
+    runtime.target = Some(strict);
+    runtime.status = "keep strict state".to_owned();
+
+    assert!(!compatibility::cancel_for_navigation(
+        &mut runtime,
+        true,
+        VK_TAB as u32,
+        crate::platform::windows::input::keyboard::KeyModifiers::default(),
+    ));
+
+    let next_epoch = crate::platform::windows::input::compatibility::capture_epoch().unwrap();
+    assert_ne!(next_epoch, epoch);
+    assert_eq!(runtime.observed_compatibility_epoch, Some(next_epoch));
+    assert_eq!(runtime.engine.code(), Some("a"));
+    assert_eq!(runtime.target, Some(strict));
+    assert_eq!(runtime.status, "keep strict state");
+}
+
+#[test]
+fn navigation_advances_epoch_without_composition_or_visible_cleanup() {
+    let _monitor_lock = COMPATIBILITY_MONITOR_TEST_LOCK.lock().unwrap();
+    let _monitor = CompatibilityMonitorRestore::activate();
+    let epoch = crate::platform::windows::input::compatibility::capture_epoch().unwrap();
+    let mut runtime = test_runtime();
+    runtime.observed_compatibility_epoch = Some(epoch);
+    let strict = FocusTarget::win32(1, 2, 3);
+    runtime.target = Some(strict);
+    runtime.status = "keep strict state".to_owned();
+
+    assert!(!compatibility::cancel_for_navigation(
+        &mut runtime,
+        true,
+        VK_TAB as u32,
+        crate::platform::windows::input::keyboard::KeyModifiers::default(),
+    ));
+
+    let next_epoch = crate::platform::windows::input::compatibility::capture_epoch().unwrap();
+    assert_ne!(next_epoch, epoch);
+    assert_eq!(runtime.observed_compatibility_epoch, Some(next_epoch));
+    assert_eq!(runtime.engine.code(), None);
+    assert_eq!(runtime.target, Some(strict));
+    assert_eq!(runtime.status, "keep strict state");
+}
+
+#[test]
+fn strict_only_epoch_change_does_not_request_a_candidate_refresh() {
+    let mut runtime = test_runtime();
+    runtime.observed_compatibility_epoch = Some(7);
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    let strict = FocusTarget::win32(1, 2, 3);
+    runtime.target = Some(strict);
+    runtime.status = "keep strict state".to_owned();
+
+    assert!(!compatibility::synchronize_epoch_for(&mut runtime, Some(8)));
+
+    assert_eq!(runtime.observed_compatibility_epoch, Some(8));
+    assert_eq!(runtime.engine.code(), Some("a"));
+    assert_eq!(runtime.target, Some(strict));
+    assert_eq!(runtime.status, "keep strict state");
+}
+
+#[test]
+fn navigation_cancels_queued_fallback_while_preserving_strict_composition() {
+    let _monitor_lock = COMPATIBILITY_MONITOR_TEST_LOCK.lock().unwrap();
+    let _monitor = CompatibilityMonitorRestore::activate();
+    let epoch = crate::platform::windows::input::compatibility::capture_epoch().unwrap();
+    let mut runtime = test_runtime();
+    runtime.observed_compatibility_epoch = Some(epoch);
+    runtime.engine.set_enabled(true);
+    assert_eq!(runtime.engine.process(Key::Character('a')), Action::Updated);
+    let strict = FocusTarget::win32(1, 2, 3);
+    let fallback = FocusTarget::compatibility(1, 2, 3, epoch);
+    runtime.target = Some(strict);
+    runtime.status = "keep strict status until fallback work is cancelled".to_owned();
+    for (target, text) in [(fallback, "fallback"), (strict, "strict")] {
+        runtime
+            .pending_commits
+            .enqueue(
+                PendingCommit {
+                    target,
+                    text: text.to_owned(),
+                },
+                || Ok(()),
+            )
+            .unwrap();
+    }
+
+    assert!(compatibility::cancel_for_navigation(
+        &mut runtime,
+        true,
+        VK_TAB as u32,
+        crate::platform::windows::input::keyboard::KeyModifiers::default(),
+    ));
+
+    let next_epoch = crate::platform::windows::input::compatibility::capture_epoch().unwrap();
+    assert_ne!(next_epoch, epoch);
+    assert_eq!(runtime.engine.code(), Some("a"));
+    assert_eq!(runtime.target, Some(strict));
+    assert_eq!(runtime.pending_commits.pop_front().unwrap().text, "strict");
+    assert!(runtime.pending_commits.pop_front().is_none());
+    assert!(runtime.status.contains("自訂欄位"));
+}
+
+struct CompatibilityMonitorRestore(bool);
+
+static COMPATIBILITY_MONITOR_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+impl CompatibilityMonitorRestore {
+    fn activate() -> Self {
+        use crate::platform::windows::input::compatibility as input_compatibility;
+
+        let was_enabled = input_compatibility::is_enabled();
+        input_compatibility::set_enabled(false);
+        input_compatibility::set_enabled(true);
+        Self(was_enabled)
+    }
+}
+
+impl Drop for CompatibilityMonitorRestore {
+    fn drop(&mut self) {
+        crate::platform::windows::input::compatibility::set_enabled(self.0);
     }
 }
 
@@ -799,12 +858,11 @@ fn app_command_message_ids_round_trip_without_accepting_unknown_ids() {
         (Command::OpenCustomDictionary, 8),
         (Command::SelectedCodesToText, 9),
         (Command::SelectedTextToCodes, 10),
-        (Command::ToggleCompatibilityInput, 11),
     ] {
         assert_eq!(command_message_id(command), id);
         assert_eq!(command_from_message_id(id), Some(command));
     }
-    for unknown_id in [0, 13, usize::MAX] {
+    for unknown_id in [0, 11, 13, usize::MAX] {
         assert_eq!(command_from_message_id(unknown_id), None);
     }
 }
@@ -1307,7 +1365,6 @@ fn changed_preferences_save_and_reload_without_persisting_current_input_mode() {
     runtime.candidate_opacity_percent = 30;
     runtime.typing_sound_enabled = true;
     runtime.typing_sound_volume_percent = 70;
-    runtime.compatibility_input = true;
     runtime.excluded_process_patterns = vec![r#"  C:\測試\"我的程式"\client.exe  "#.to_owned()];
     runtime.excluded_window_title_patterns = vec!["  remote desktop  ".to_owned()];
     persist_preferences(&mut runtime);
@@ -1319,7 +1376,6 @@ fn changed_preferences_save_and_reload_without_persisting_current_input_mode() {
             startup_mode: Mode::English,
             output_script: OutputScript::Simplified,
             mixed_input: true,
-            compatibility_input: true,
             mode_switch: ModeSwitchKey::CtrlSpace,
             candidate_width: 500,
             candidate_zoom_steps: 14,
@@ -1341,7 +1397,6 @@ fn changed_preferences_save_and_reload_without_persisting_current_input_mode() {
 
     let mut restarted = test_runtime();
     apply_startup_settings(&mut restarted, &reloaded.settings);
-    assert!(restarted.compatibility_input);
     assert!(!restarted.engine.enabled());
 }
 

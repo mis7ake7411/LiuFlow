@@ -48,6 +48,33 @@ fn ordinary_character_keydown_updates_composition_and_swallows_key() {
 }
 
 #[test]
+fn guarded_custom_field_composes_the_first_key_and_keeps_it_for_the_next_lookup() {
+    let mut runtime = test_runtime();
+    runtime.engine =
+        Engine::new(Dictionary::from_json_str(r#"{"chardefs":{"a":["甲"],"ab":["乙"]}}"#).unwrap());
+    runtime.engine.set_enabled(true);
+    let target = FocusTarget::compatibility(1, 2, 3, 9);
+
+    for (key, code, candidate) in [(b'A', "a", "甲"), (b'B', "ab", "乙")] {
+        assert!(handle_keydown_with_focus(
+            &mut runtime,
+            key.into(),
+            event(),
+            KeyboardEventOrigin::Physical,
+            || FocusObservation::Editable(target),
+            || Some(target),
+        ));
+        assert!(super::super::game_mode::release_key(
+            &mut runtime,
+            key.into()
+        ));
+        assert_eq!(runtime.target, Some(target));
+        assert_eq!(runtime.engine.code(), Some(code));
+        assert_eq!(runtime.engine.candidates().unwrap(), &[candidate]);
+    }
+}
+
+#[test]
 fn commit_keydown_rechecks_focus_before_enqueueing_text() {
     let mut runtime = enabled_period_runtime();
     let target = FocusTarget::win32(1, 2, 3);

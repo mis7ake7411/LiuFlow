@@ -17,7 +17,6 @@ pub struct Settings {
     pub startup_mode: Mode,
     pub output_script: OutputScript,
     pub mixed_input: bool,
-    pub compatibility_input: bool,
     pub mode_switch: ModeSwitchKey,
     pub candidate_width: i32,
     pub candidate_zoom_steps: i32,
@@ -37,7 +36,6 @@ impl Default for Settings {
             startup_mode: Mode::Chinese,
             output_script: OutputScript::Traditional,
             mixed_input: false,
-            compatibility_input: false,
             mode_switch: ModeSwitchKey::ShiftTap,
             candidate_width: 380,
             candidate_zoom_steps: 10,
@@ -112,16 +110,13 @@ impl Settings {
             ));
         }
 
+        // Version 1 settings may still contain the former manual routing preference.
+        optional_bool(object, "compatibility_input", false)?;
         let defaults = Self::default();
         let settings = Self {
             startup_mode: parse_startup_mode(object, defaults.startup_mode)?,
             output_script: parse_output_script(object, defaults.output_script)?,
             mixed_input: optional_bool(object, "mixed_input", defaults.mixed_input)?,
-            compatibility_input: optional_bool(
-                object,
-                "compatibility_input",
-                defaults.compatibility_input,
-            )?,
             mode_switch: parse_mode_switch(object, defaults.mode_switch)?,
             candidate_width: optional_i32(object, "candidate_width", defaults.candidate_width)?,
             candidate_zoom_steps: optional_i32(
@@ -228,9 +223,8 @@ impl Settings {
             })?;
 
         Ok(format!(
-            "{{\n  \"version\": {SETTINGS_VERSION},\n  \"startup_mode\": \"{startup_mode}\",\n  \"output_script\": \"{output_script}\",\n  \"mixed_input\": {},\n  \"compatibility_input\": {},\n  \"mode_switch\": \"{mode_switch}\",\n  \"candidate_width\": {},\n  \"candidate_zoom_steps\": {},\n  \"show_short_code\": {},\n  \"show_pronunciation\": {},\n  \"allow_width_switch\": {},\n  \"candidate_opacity_percent\": {},\n  \"typing_sound_enabled\": {},\n  \"typing_sound_volume_percent\": {},\n  \"excluded_process_patterns\": {excluded_process_patterns},\n  \"excluded_window_title_patterns\": {excluded_window_title_patterns}\n}}",
+            "{{\n  \"version\": {SETTINGS_VERSION},\n  \"startup_mode\": \"{startup_mode}\",\n  \"output_script\": \"{output_script}\",\n  \"mixed_input\": {},\n  \"mode_switch\": \"{mode_switch}\",\n  \"candidate_width\": {},\n  \"candidate_zoom_steps\": {},\n  \"show_short_code\": {},\n  \"show_pronunciation\": {},\n  \"allow_width_switch\": {},\n  \"candidate_opacity_percent\": {},\n  \"typing_sound_enabled\": {},\n  \"typing_sound_volume_percent\": {},\n  \"excluded_process_patterns\": {excluded_process_patterns},\n  \"excluded_window_title_patterns\": {excluded_window_title_patterns}\n}}",
             self.mixed_input,
-            self.compatibility_input,
             self.candidate_width,
             self.candidate_zoom_steps,
             self.show_short_code,

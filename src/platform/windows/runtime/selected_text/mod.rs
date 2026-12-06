@@ -483,7 +483,7 @@ impl StartError {
     pub(in crate::platform::windows) fn message(self) -> &'static str {
         match self {
             Self::UnsupportedCommand => "無法辨識選取轉換命令；命令文字未送出。",
-            Self::CompatibilityTarget => "相容輸入模式不支援選取轉換；未送出文字。",
+            Self::CompatibilityTarget => "無法確認選取文字欄位；未送出文字。",
             Self::WorkerUnavailable => "選取轉換背景工作不可用；原文未變更。",
             Self::MissingTarget => "沒有可用的原欄位；選取文字未送出。",
             Self::MouseUnavailable => "無法確認目前選取狀態；選取文字未送出。",

@@ -202,7 +202,6 @@ pub(super) fn tooltip(
     character_width: CharacterWidth,
     mixed_input: bool,
     output_script: OutputScript,
-    compatibility_status: &str,
 ) -> String {
     let enabled = if enabled { "已啟用" } else { "已停用" };
     let mode = match mode {
@@ -219,7 +218,7 @@ pub(super) fn tooltip(
         OutputScript::Simplified => "簡體輸出",
     };
     format!(
-        "LiuFlow｜{enabled}｜{mode}｜{character_width}｜混合輸入：{mixed_input}｜{output_script}｜相容輸入：{compatibility_status}"
+        "LiuFlow｜{enabled}｜{mode}｜{character_width}｜混合輸入：{mixed_input}｜{output_script}"
     )
 }
 

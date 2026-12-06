@@ -18,7 +18,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::{ModeSwitchShortcut, Runtime, UiCommand, compatibility};
+use super::{ModeSwitchShortcut, Runtime, UiCommand};
 
 #[cfg(test)]
 mod tests;
@@ -28,7 +28,6 @@ pub(super) const ID_EXIT: usize = 1002;
 pub(super) const ID_INPUT_MODE: usize = 1003;
 pub(super) const ID_MIXED_INPUT: usize = 1004;
 pub(super) const ID_MODE_SHORTCUT: usize = 1005;
-pub(super) const ID_COMPATIBILITY: usize = 1006;
 pub(super) const ID_GAME_MODE: usize = 1007;
 pub(super) const ID_STARTUP_MODE: usize = 1008;
 pub(super) const ID_OUTPUT_SCRIPT: usize = 1009;
@@ -154,8 +153,6 @@ struct View {
     enabled: bool,
     mode: Mode,
     mixed_input: bool,
-    compatibility_input: bool,
-    compatibility_active: bool,
     game_mode: bool,
     startup_mode: Mode,
     output_script: OutputScript,
@@ -178,8 +175,6 @@ impl View {
             enabled: runtime.engine.enabled(),
             mode: runtime.engine.mode(),
             mixed_input: runtime.engine.mixed_input(),
-            compatibility_input: runtime.compatibility_input,
-            compatibility_active: super::super::input::compatibility::is_enabled(),
             game_mode: runtime.game_mode,
             startup_mode: runtime.startup_mode,
             output_script: runtime.engine.output_script(),
@@ -196,14 +191,6 @@ impl View {
             diagnostics: super::diagnostic_controls::recording_state(runtime),
         }
     }
-
-    fn compatibility_status(self) -> String {
-        compatibility::status_label(
-            self.compatibility_input,
-            self.enabled,
-            self.compatibility_active,
-        )
-    }
 }
 
 #[derive(Default)]
@@ -213,7 +200,6 @@ pub(super) struct Refresh {
     enabled_controls: Vec<(HWND, bool)>,
     focus_fallbacks: Vec<(HWND, HWND)>,
     candidate_zoom_label: Option<(HWND, String)>,
-    compatibility_status: Option<(HWND, String)>,
     diagnostics_label: Option<(HWND, String)>,
 }
 
@@ -242,9 +228,6 @@ impl Refresh {
         if let Some((control, label)) = self.candidate_zoom_label {
             unsafe { SetWindowTextW(control, wide(&label).as_ptr()) };
         }
-        if let Some((control, status)) = self.compatibility_status {
-            unsafe { SetWindowTextW(control, wide(&status).as_ptr()) };
-        }
         if let Some((control, label)) = self.diagnostics_label {
             unsafe { SetWindowTextW(control, wide(&label).as_ptr()) };
         }
@@ -253,14 +236,12 @@ impl Refresh {
 
 pub(super) struct Window {
     pub(super) status_label: HWND,
-    pub(super) compatibility_label: HWND,
     #[cfg(test)]
     tools_label: HWND,
     pub(super) enabled: HWND,
     pub(super) mode: HWND,
     pub(super) mixed_input: HWND,
     pub(super) mode_switch: HWND,
-    pub(super) compatibility: HWND,
     game_mode: HWND,
     startup_mode: HWND,
     output_script: HWND,
@@ -292,14 +273,12 @@ impl Window {
     fn empty(font: ControlFont, heading_font: ControlFont) -> Self {
         Self {
             status_label: 0,
-            compatibility_label: 0,
             #[cfg(test)]
             tools_label: 0,
             enabled: 0,
             mode: 0,
             mixed_input: 0,
             mode_switch: 0,
-            compatibility: 0,
             game_mode: 0,
             startup_mode: 0,
             output_script: 0,
@@ -378,9 +357,6 @@ impl Window {
         controls.label("模式快捷鍵", 28, 160, 96, 22);
         self.mode_switch = controls.combo(ID_MODE_SHORTCUT, 132, 156, 150, 92);
 
-        self.compatibility = controls.checkbox("相容輸入", ID_COMPATIBILITY, 28, 188, 128);
-        self.compatibility_label = controls.label("", 164, 186, 232, 70);
-
         ![
             self.enabled,
             self.game_mode,
@@ -391,8 +367,6 @@ impl Window {
             self.character_width,
             self.width_shortcut,
             self.mode_switch,
-            self.compatibility,
-            self.compatibility_label,
         ]
         .contains(&0)
     }
@@ -471,15 +445,6 @@ impl Window {
         }
         if changed(previous, |v| v.mixed_input, current.mixed_input) {
             refresh.checks.push((self.mixed_input, current.mixed_input));
-        }
-        if changed(
-            previous,
-            |v| v.compatibility_input,
-            current.compatibility_input,
-        ) {
-            refresh
-                .checks
-                .push((self.compatibility, current.compatibility_input));
         }
         if changed(
             previous,
@@ -584,14 +549,6 @@ impl Window {
                 .combos
                 .push((self.sound_volume, current.typing_sound_volume_percent / 10));
         }
-        if previous.map_or(true, |old| {
-            old.compatibility_input != current.compatibility_input
-                || old.enabled != current.enabled
-                || old.compatibility_active != current.compatibility_active
-        }) {
-            refresh.compatibility_status =
-                Some((self.compatibility_label, current.compatibility_status()));
-        }
         if previous.map_or(true, |old| old.diagnostics != current.diagnostics) {
             refresh.diagnostics_label = Some((
                 self.diagnostics,
@@ -603,7 +560,6 @@ impl Window {
             || !refresh.combos.is_empty()
             || !refresh.enabled_controls.is_empty()
             || refresh.candidate_zoom_label.is_some()
-            || refresh.compatibility_status.is_some()
             || refresh.diagnostics_label.is_some())
         .then_some(refresh)
     }
@@ -641,7 +597,6 @@ pub(super) fn action_for(
             ID_TOGGLE => Some(UiCommand::ToggleEnabled),
             ID_EXIT => Some(UiCommand::Exit),
             ID_MIXED_INPUT => Some(UiCommand::ToggleMixedInput),
-            ID_COMPATIBILITY => Some(UiCommand::ToggleCompatibilityInput),
             ID_GAME_MODE => Some(UiCommand::ToggleGameMode),
             ID_WIDTH_SHORTCUT => Some(UiCommand::ToggleWidthShortcut),
             ID_SHORT_CODE => Some(UiCommand::ToggleShortCode),

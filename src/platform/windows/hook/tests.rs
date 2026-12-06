@@ -20,20 +20,20 @@ fn diagnostic_focus_state_keeps_strict_and_compatibility_results_distinct() {
     let strict_unknown = FocusObservation::Timeout { foreground: 0x1100 };
 
     assert_eq!(
-        super::super::diagnostics::instrumentation::focus_state(strict, false),
+        super::super::diagnostics::instrumentation::focus_state(strict),
         super::super::diagnostics::FocusState::StrictEditable
     );
     assert_eq!(
-        super::super::diagnostics::instrumentation::focus_state(compatible, false),
+        super::super::diagnostics::instrumentation::focus_state(compatible),
         super::super::diagnostics::FocusState::CompatibilityEditable
     );
     assert_eq!(
-        super::super::diagnostics::instrumentation::focus_state(compatible_ineligible, false),
+        super::super::diagnostics::instrumentation::focus_state(compatible_ineligible),
         super::super::diagnostics::FocusState::CompatibilityIneligible
     );
     assert_eq!(
-        super::super::diagnostics::instrumentation::focus_state(strict_unknown, true),
-        super::super::diagnostics::FocusState::CompatibilityTimeout
+        super::super::diagnostics::instrumentation::focus_state(strict_unknown),
+        super::super::diagnostics::FocusState::StrictTimeout
     );
 }
 

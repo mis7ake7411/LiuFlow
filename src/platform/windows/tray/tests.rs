@@ -191,9 +191,8 @@ fn tooltip_includes_enabled_mode_and_mixed_input_state() {
             CharacterWidth::Half,
             false,
             OutputScript::Traditional,
-            "關閉"
         ),
-        "LiuFlow｜已啟用｜中文模式｜半形｜混合輸入：關閉｜繁體輸出｜相容輸入：關閉"
+        "LiuFlow｜已啟用｜中文模式｜半形｜混合輸入：關閉｜繁體輸出"
     );
     assert_eq!(
         tooltip(
@@ -202,9 +201,8 @@ fn tooltip_includes_enabled_mode_and_mixed_input_state() {
             CharacterWidth::Full,
             true,
             OutputScript::Simplified,
-            "已啟用"
         ),
-        "LiuFlow｜已停用｜英文模式｜全形｜混合輸入：開啟｜簡體輸出｜相容輸入：已啟用"
+        "LiuFlow｜已停用｜英文模式｜全形｜混合輸入：開啟｜簡體輸出"
     );
 }
 
@@ -216,7 +214,6 @@ fn tooltip_roundtrips_through_the_fixed_native_buffer() {
         CharacterWidth::Half,
         false,
         OutputScript::Traditional,
-        "監測不可用",
     );
     let mut buffer = [0u16; 128];
     assert!(tooltip.encode_utf16().count() <= 127);

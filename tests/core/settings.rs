@@ -12,7 +12,6 @@ fn missing_optional_fields_use_the_documented_defaults() {
     assert_eq!(settings.startup_mode, Mode::Chinese);
     assert_eq!(settings.output_script, OutputScript::Traditional);
     assert!(!settings.mixed_input);
-    assert!(!settings.compatibility_input);
     assert_eq!(settings.mode_switch, ModeSwitchKey::ShiftTap);
     assert_eq!(settings.candidate_width, 380);
     assert_eq!(settings.candidate_zoom_steps, 10);
@@ -22,10 +21,10 @@ fn missing_optional_fields_use_the_documented_defaults() {
     assert_eq!(settings.candidate_opacity_percent, 100);
     assert!(!settings.typing_sound_enabled);
     assert!(
-        settings
+        !settings
             .to_json_string()
             .expect("default settings should serialize")
-            .contains("\"compatibility_input\": false")
+            .contains("compatibility_input")
     );
     assert_eq!(settings.typing_sound_volume_percent, 30);
     assert!(settings.excluded_process_patterns.is_empty());
@@ -33,15 +32,16 @@ fn missing_optional_fields_use_the_documented_defaults() {
 }
 
 #[test]
-fn compatibility_input_preference_round_trips() {
-    let settings = Settings::from_json_str(r#"{"version":1,"compatibility_input":true}"#)
-        .expect("the compatibility preference should load");
-    let json = settings
-        .to_json_string()
-        .expect("the compatibility preference should serialize");
-
-    assert!(json.contains("\"compatibility_input\": true"));
-    assert_eq!(Settings::from_json_str(&json).unwrap(), settings);
+fn retired_compatibility_preference_preserves_other_preferences_on_upgrade() {
+    for previous in [true, false] {
+        let legacy =
+            format!(r#"{{"version":1,"compatibility_input":{previous},"mixed_input":true}}"#);
+        let settings = Settings::from_json_str(&legacy).unwrap();
+        assert!(settings.mixed_input);
+        let json = settings.to_json_string().unwrap();
+        assert!(!json.contains("compatibility_input"));
+        assert_eq!(Settings::from_json_str(&json).unwrap(), settings);
+    }
 }
 
 #[test]
@@ -61,7 +61,6 @@ fn all_nondefault_values_round_trip_as_stable_pretty_json() {
         startup_mode: Mode::English,
         output_script: OutputScript::Simplified,
         mixed_input: true,
-        compatibility_input: true,
         mode_switch: ModeSwitchKey::CtrlSpace,
         candidate_width: 500,
         candidate_zoom_steps: 30,
@@ -87,7 +86,6 @@ fn all_nondefault_values_round_trip_as_stable_pretty_json() {
             "  \"startup_mode\": \"english\",\n",
             "  \"output_script\": \"simplified\",\n",
             "  \"mixed_input\": true,\n",
-            "  \"compatibility_input\": true,\n",
             "  \"mode_switch\": \"ctrl_space\",\n",
             "  \"candidate_width\": 500,\n",
             "  \"candidate_zoom_steps\": 30,\n",

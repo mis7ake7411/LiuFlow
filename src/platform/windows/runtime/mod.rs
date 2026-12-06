@@ -80,7 +80,6 @@ const COMMAND_ID_TRADITIONAL_OUTPUT: usize = 7;
 const COMMAND_ID_OPEN_CUSTOM_DICTIONARY: usize = 8;
 const COMMAND_ID_SELECTED_CODES_TO_TEXT: usize = 9;
 const COMMAND_ID_SELECTED_TEXT_TO_CODES: usize = 10;
-const COMMAND_ID_TOGGLE_COMPATIBILITY_INPUT: usize = 11;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ModeSwitchShortcut {
@@ -109,7 +108,6 @@ pub(super) enum UiCommand {
     ToggleCharacterWidth,
     SetCharacterWidth(CharacterWidth),
     ToggleWidthShortcut,
-    ToggleCompatibilityInput,
     SetCandidateOpacity(i32),
     SetCandidateWidth(i32),
     ChangeCandidateZoom(Command),
@@ -148,7 +146,6 @@ pub(super) fn command_message_id(command: Command) -> WPARAM {
         Command::OpenCustomDictionary => COMMAND_ID_OPEN_CUSTOM_DICTIONARY,
         Command::SelectedCodesToText => COMMAND_ID_SELECTED_CODES_TO_TEXT,
         Command::SelectedTextToCodes => COMMAND_ID_SELECTED_TEXT_TO_CODES,
-        Command::ToggleCompatibilityInput => COMMAND_ID_TOGGLE_COMPATIBILITY_INPUT,
     }
 }
 
@@ -165,7 +162,6 @@ fn command_from_message_id(message_id: WPARAM) -> Option<Command> {
         COMMAND_ID_OPEN_CUSTOM_DICTIONARY => Some(Command::OpenCustomDictionary),
         COMMAND_ID_SELECTED_CODES_TO_TEXT => Some(Command::SelectedCodesToText),
         COMMAND_ID_SELECTED_TEXT_TO_CODES => Some(Command::SelectedTextToCodes),
-        COMMAND_ID_TOGGLE_COMPATIBILITY_INPUT => Some(Command::ToggleCompatibilityInput),
         _ => None,
     }
 }
@@ -207,13 +203,12 @@ fn should_reveal_main_window_after_tray_readd(tray_added: bool, window_visible: 
 
 pub(super) struct Runtime {
     pub(super) diagnostics: Option<super::diagnostics::Session>,
-    last_diagnostic_modes: Option<[super::diagnostics::ModeState; 4]>,
+    last_diagnostic_modes: Option<[super::diagnostics::ModeState; 3]>,
     pub(super) engine: Engine,
     pub(super) selected_text: selected_text::State,
     pub(super) executable_path: PathBuf,
     pub(super) dictionary_path: PathBuf,
     pub(super) startup_mode: Mode,
-    pub(super) compatibility_input: bool,
     pub(super) observed_compatibility_epoch: Option<u64>,
     pub(super) display_options: candidate::DisplayOptions,
     pub(super) allow_width_switch: bool,
@@ -444,7 +439,6 @@ pub fn run() {
             executable_path,
             dictionary_path: dictionary_path.clone(),
             startup_mode: Mode::Chinese,
-            compatibility_input: false,
             observed_compatibility_epoch: None,
             display_options: candidate::DisplayOptions::default(),
             allow_width_switch: true,
@@ -556,12 +550,14 @@ fn current_tooltip(runtime: &Runtime) -> String {
         runtime.character_width,
         runtime.engine.mixed_input(),
         runtime.engine.output_script(),
-        compatibility::short_status(
-            runtime.compatibility_input,
-            runtime.engine.enabled(),
-            super::input::compatibility::is_enabled(),
-        ),
     );
+    if let Some(warning) = compatibility::guard_warning(
+        runtime.engine.enabled(),
+        super::input::compatibility::is_enabled(),
+    ) {
+        tooltip.push('｜');
+        tooltip.push_str(warning);
+    }
     match diagnostic_controls::recording_state(runtime) {
         tray::RecordingState::Off => {}
         tray::RecordingState::Recording => tooltip.push_str("｜診斷記錄中"),
@@ -788,7 +784,6 @@ fn apply_startup_settings(runtime: &mut Runtime, settings: &Settings) -> i32 {
     runtime.engine.set_output_script(settings.output_script);
     runtime.engine.set_mixed_input(settings.mixed_input);
     runtime.startup_mode = settings.startup_mode;
-    runtime.compatibility_input = settings.compatibility_input;
     runtime.mode_switch = match settings.mode_switch {
         ModeSwitchKey::ShiftTap => ModeSwitchShortcut::ShiftTap,
         ModeSwitchKey::CtrlSpace => ModeSwitchShortcut::CtrlSpace,
@@ -817,7 +812,6 @@ fn apply_startup_settings(runtime: &mut Runtime, settings: &Settings) -> i32 {
 fn capture_preferences(runtime: &Runtime) -> Settings {
     Settings {
         startup_mode: runtime.startup_mode,
-        compatibility_input: runtime.compatibility_input,
         output_script: runtime.engine.output_script(),
         mixed_input: runtime.engine.mixed_input(),
         mode_switch: match runtime.mode_switch {
@@ -1040,19 +1034,24 @@ unsafe extern "system" fn window_proc(
             0
         }
         super::input::compatibility::WM_COMPATIBILITY_CHANGED => {
-            RUNTIME.with(|state| {
+            let should_refresh = RUNTIME.with(|state| {
                 if let Some(runtime) = state.borrow_mut().as_mut() {
-                    compatibility::synchronize_epoch(runtime);
-                    if runtime.compatibility_input
-                        && runtime.engine.enabled()
-                        && !super::input::compatibility::is_enabled()
-                    {
-                        runtime.status =
-                            "相容輸入監測已停止；按鍵已交回目前使用中的程式。".to_owned();
+                    let mut changed = compatibility::synchronize_epoch(runtime);
+                    if runtime.engine.enabled() && !super::input::compatibility::is_enabled() {
+                        let active = compatibility::update_guard_monitor(runtime);
+                        if let Some(warning) = compatibility::guard_warning(true, active) {
+                            if runtime.status != warning {
+                                runtime.status = warning.to_owned();
+                                changed = true;
+                            }
+                        }
                     }
+                    changed
+                } else {
+                    false
                 }
             });
-            if !hook::request_candidate_refresh(window) {
+            if should_refresh && !hook::request_candidate_refresh(window) {
                 refresh_window();
             }
             0
@@ -1576,7 +1575,6 @@ fn execute_command(command: Command) {
     let mut show_about = false;
     let mut toggle_diagnostics = false;
     let mut open_custom_dictionary = false;
-    let mut toggle_compatibility = false;
     RUNTIME.with(|state| {
         let mut state = state.borrow_mut();
         let Some(runtime) = state.as_mut() else {
@@ -1604,7 +1602,6 @@ fn execute_command(command: Command) {
             Command::OpenCustomDictionary => {
                 open_custom_dictionary = true;
             }
-            Command::ToggleCompatibilityInput => toggle_compatibility = true,
             Command::SelectedCodesToText | Command::SelectedTextToCodes => {}
             Command::ToggleDiagnostics => toggle_diagnostics = true,
         }
@@ -1612,9 +1609,6 @@ fn execute_command(command: Command) {
             persist_preferences(runtime);
         }
     });
-    if toggle_compatibility {
-        return toggle_compatibility_input();
-    }
     if toggle_diagnostics {
         return diagnostic_controls::toggle();
     }
@@ -1647,7 +1641,6 @@ fn dispatch_ui_command(command: UiCommand, window: HWND) {
             unsafe { SetForegroundWindow(window) };
         }
         UiCommand::ToggleEnabled => toggle_enabled(),
-        UiCommand::ToggleCompatibilityInput => toggle_compatibility_input(),
         UiCommand::ToggleGameMode => toggle_game_mode(),
         UiCommand::SetInputMode(mode) => select_input_mode(mode),
         UiCommand::SetOutputScript(script) => select_output_script(script),
@@ -2084,20 +2077,18 @@ fn toggle_enabled() {
                     runtime.engine.set_enabled(true);
                     runtime.target = None;
                     runtime.focus_passthrough.reset();
-                    let mouse_ready = runtime.selected_text.start_mouse_guard().is_ok();
-                    let compatibility_active = compatibility::apply_preference(runtime);
-                    runtime.status = if runtime.compatibility_input && !compatibility_active {
-                        "已啟用；相容輸入監測不可用，請確認焦點與滑鼠監測。".to_owned()
-                    } else if !mouse_ready {
-                        "已啟用；滑鼠選取監測不可用，選取轉換無法使用。一般文字輸入仍可使用。"
-                            .to_owned()
-                    } else if !runtime.selected_text.worker_available() {
-                        "已啟用；選取轉換背景工作不可用。一般文字輸入仍可使用。".to_owned()
-                    } else if uia_ready {
-                        "已啟用。請在可編輯文字欄位輸入英文字碼。".to_owned()
-                    } else {
-                        "已啟用；瀏覽器欄位探測不可用，一般文字欄仍可輸入。".to_owned()
-                    };
+                    let _mouse_ready = runtime.selected_text.start_mouse_guard().is_ok();
+                    let guard_active = compatibility::update_guard_monitor(runtime);
+                    runtime.status =
+                        if let Some(warning) = compatibility::guard_warning(true, guard_active) {
+                            warning.to_owned()
+                        } else if !runtime.selected_text.worker_available() {
+                            "已啟用；選取轉換背景工作不可用。一般文字輸入仍可使用。".to_owned()
+                        } else if uia_ready {
+                            "已啟用。請在可編輯文字欄位輸入英文字碼。".to_owned()
+                        } else {
+                            "已啟用；瀏覽器欄位探測不可用，一般文字欄仍可輸入。".to_owned()
+                        };
                 }
                 Err(error) => {
                     set_uia_ready(false);
@@ -2105,28 +2096,6 @@ fn toggle_enabled() {
                 }
             }
         }
-    });
-    refresh_window();
-}
-
-fn toggle_compatibility_input() {
-    RUNTIME.with(|state| {
-        let mut state = state.borrow_mut();
-        let Some(runtime) = state.as_mut() else {
-            return;
-        };
-        compatibility::toggle_preference_state(runtime);
-        let active = compatibility::apply_preference(runtime);
-        persist_preferences(runtime);
-        runtime.status = if !runtime.compatibility_input {
-            "相容輸入已關閉。".to_owned()
-        } else if runtime.engine.enabled() && active {
-            "相容輸入已啟用。".to_owned()
-        } else if runtime.engine.enabled() {
-            "相容輸入監測不可用；設定已保留，按鍵暫時直接交給目前使用中的程式。".to_owned()
-        } else {
-            "相容輸入已設定；啟用 LiuFlow 後套用。".to_owned()
-        };
     });
     refresh_window();
 }

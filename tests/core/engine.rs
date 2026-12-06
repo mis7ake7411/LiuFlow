@@ -207,23 +207,16 @@ fn comma_commands_dispatch_on_the_final_character_and_clear_composition() {
 }
 
 #[test]
-fn compatibility_input_command_dispatches_on_final_character_and_clears_composition() {
+fn retired_adapt_command_follows_unknown_reserved_command_behavior() {
     let mut engine = engine();
     let input = ",,,adapt";
 
-    for (index, character) in input.chars().enumerate() {
-        let action = engine.process(Key::Character(character));
-        if index + 1 == input.len() {
-            assert_eq!(
-                action,
-                Action::Command(Command::ToggleCompatibilityInput),
-                "{input}"
-            );
-        } else {
-            assert_eq!(action, Action::Updated, "{input} at {index}");
-        }
+    for character in input.chars() {
+        assert_eq!(engine.process(Key::Character(character)), Action::Updated);
     }
 
+    assert_eq!(engine.code(), Some(input));
+    engine.process(Key::Escape);
     assert_eq!(engine.code(), None);
 }
 

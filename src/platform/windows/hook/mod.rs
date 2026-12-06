@@ -208,13 +208,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             return false;
         };
         let modifiers = key_modifiers(virtual_key, event.flags, &runtime.modifier_keys_down);
-        runtime_compatibility::cancel_for_navigation(
-            runtime,
-            super::input::compatibility::is_enabled(),
-            is_down,
-            virtual_key,
-            modifiers,
-        )
+        runtime_compatibility::cancel_for_navigation(runtime, is_down, virtual_key, modifiers)
     });
     if navigation_cancelled {
         RUNTIME.with(|state| {
@@ -283,24 +277,6 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             runtime.shift_taps.invalidate_pending();
         }
     });
-
-    let compatibility_unavailable = RUNTIME.with(|state| {
-        state.borrow().as_ref().is_some_and(|runtime| {
-            runtime_compatibility::should_bypass_unavailable_input(
-                runtime.compatibility_input,
-                runtime.engine.enabled(),
-                super::input::compatibility::is_enabled(),
-            )
-        })
-    });
-    if compatibility_unavailable {
-        let consumed = consume_bypassed_key(virtual_key, is_down);
-        return if consumed {
-            1
-        } else {
-            unsafe { CallNextHookEx(0, code, wparam, lparam) }
-        };
-    }
 
     if virtual_key as u16 == VK_SPACE {
         let ctrl_space_action = RUNTIME.with(|state| {
